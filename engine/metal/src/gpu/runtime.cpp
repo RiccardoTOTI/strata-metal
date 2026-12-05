@@ -305,9 +305,11 @@ Error free_alloc(void* p) {
     const uint64_t g = a->gpu;
     r.by_cpu.erase((uintptr_t) a->cpu);
     r.by_gpu.erase(g);
-    r.rs->removeAllocation(b);
-    r.rs->commit();
-    b->release();
+    if (b) {
+        r.rs->removeAllocation(b);
+        r.rs->commit();
+        b->release();
+    }
     return kSuccess;
 }
 
@@ -328,15 +330,29 @@ uint64_t purge_device_allocations(size_t min_bytes) {
     Runtime& r = rt();
     device_synchronize();
     std::lock_guard<std::mutex> lk(r.mu);
-    uint64_t n = 0;
+    const uint64_t before = r.dev->currentAllocatedSize();
+    uint64_t n = 0, kept_dev = 0, kept_host = 0;
     for (auto& [gpu, a] : r.by_gpu) {
-        if (a.host || a.purged || a.bytes < min_bytes) continue;
-        r.rs->removeAllocation(a.buf);
-        a.buf->setPurgeableState(MTL::PurgeableStateEmpty);
+        if (a.purged) continue;
+        // Host allocations >= 256 MiB on Metal are exclusively CUDA's NativeEmbed table (~1 GB),
+        // which the Metal decode window never reads (it reads token_embd.weight directly from its wrapped GGUF).
+        if (a.host && a.bytes < (256u << 20)) { kept_host += a.bytes; continue; }
+        if (!a.host && a.bytes < min_bytes) { kept_dev += a.bytes; continue; }
+        if (a.buf) {
+            r.rs->removeAllocation(a.buf);
+            a.buf->setPurgeableState(MTL::PurgeableStateEmpty);
+            a.buf->release();
+            a.buf = nullptr;
+        }
         a.purged = true;
         n += a.bytes;
     }
     r.rs->commit();
+    const uint64_t after = r.dev->currentAllocatedSize();
+    if (n > 0) {
+        std::fprintf(stderr, "strata metal purge: freed %.2f GB (MTL currentAllocatedSize %.2f -> %.2f GB; kept dev %.2f GB, host %.2f GB)\n",
+                     n / 1e9, before / 1e9, after / 1e9, kept_dev / 1e9, kept_host / 1e9);
+    }
     return n;
 }
 

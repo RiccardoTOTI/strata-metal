@@ -425,6 +425,7 @@ private:
     std::vector<int>* cut_l_ = nullptr;             // encoding: the physical layer of each streaming cut
     const std::vector<int>* run_cut_l_ = nullptr;   // running: the same, read by at_cut
     bool loop_open(std::string& err);
+    void loop_ensure_rows(int rows);
     int loop_gi(int l) const;
     int loop_qi(int l) const;
     std::vector<std::pair<int, int>> gdn_slots() const;
@@ -437,11 +438,14 @@ private:
     void loop_materialize(std::vector<mtl::Dispatch>& ds, int l, int ntok);
     void loop_copy(std::vector<mtl::Dispatch>& ds, const mtl::Buffer& src, const mtl::Buffer& dst, int ntok);
     void loop_gnorm(std::vector<mtl::Dispatch>& ds, const mtl::Buffer& x, size_t w_off, const mtl::Buffer& out, bool rms, int ntok);
+    void loop_entry_on(std::vector<mtl::Dispatch>& ds, const mtl::Buffer& Rbuf, int p, int ntok);
+    void loop_mixer_on(std::vector<mtl::Dispatch>& ds, const mtl::Buffer& Rbuf, int p, int step, int ntok);
     void loop_entry(std::vector<mtl::Dispatch>& ds, int p, int ntok);
     void loop_mixer(std::vector<mtl::Dispatch>& ds, int p, int step, int ntok);
     void loop_layers(std::vector<mtl::Dispatch>& ds, int Tn, int64_t pos0);
 public:
     bool looped() const { return lp_ != nullptr; }
+    bool loop_prompt_ok() const;
 private:
     // ---- DFlash2 (dflash2.inc)
     struct Df2;
@@ -504,7 +508,8 @@ private:
     mtl::Buffer sxm4_, sxmd_;
     void* sxm_map_ = nullptr;
     size_t sxm_len_ = 0;
-    size_t st_gst_ = 0, st_hist_ = 0, st_kq_ = 0, st_sc_ = 0, st_tail_ = 0, st_dead_ = 0, st_pooled_ = 0, st_ple_ = 0;   // bytes between sets
+    bool kv_v4_ = false; // K8V4 mode: int8 K + 4-bit V (auto on for >=200K contexts, or STRATA_METAL_KV_V4=1)
+    size_t st_gst_ = 0, st_hist_ = 0, st_kq_ = 0, st_vq_ = 0, st_sc_ = 0, st_tail_ = 0, st_dead_ = 0, st_pooled_ = 0, st_ple_ = 0;   // bytes between sets
     // --vision: the slots' own M-RoPE tables side by side (set idx at idx * st_mrope_), so a batch row rotates by its own
     // slot's table (rinfo_ row word 3: its offset in ints); allocated with the slots, only when the table is set
     mtl::Buffer mropeBig_;
@@ -849,6 +854,14 @@ bool Window::init(const strata::core::ModelGeometry& g, strata::core::SessionSta
         return false;
     }
     if (!f_.open(shard1, err)) return false;
+    // Purge unused CUDA-shaped host device allocations (pack dense pool, native projections, native head,
+    // expert cache, and CUDA-side SessionState KV buffers) before Metal wraps the model and allocates its own KV,
+    // freeing several GiB of unified GPU working set even in resident (STRATA_METAL_STREAM=0) mode.
+    if (!(std::getenv("STRATA_METAL_KEEP_HOST_WEIGHTS") && std::string(std::getenv("STRATA_METAL_KEEP_HOST_WEIGHTS")) == "1")) {
+        const uint64_t g = strata::gpu::purge_device_allocations(4u << 20);
+        if (g > 0)
+            std::fprintf(stderr, "strata metal: %.2f GB of unused host-side device allocations given back before window init\n", g / 1e9);
+    }
     cx_ = std::make_unique<mtl::Context>();
     if (const auto it = f_.meta_str.find("qwen4exp.strata_experts"); it != f_.meta_str.end()) {
         sx_on_ = true;
@@ -914,11 +927,15 @@ bool Window::init(const strata::core::ModelGeometry& g, strata::core::SessionSta
     n_vocab_ = (int64_t) T("output.weight").shape[1];
     if (const gguf::Tensor* e0 = f_.find("blk.0.ffn_gate_exps.weight")) gyro_dense_ = e0->type >= 144;
     {
+        const char* ev4 = std::getenv("STRATA_METAL_KV_V4");
+        kv_v4_ = ev4 ? (std::atoi(ev4) != 0) : (max_cells >= 200000);
+    }
+    {
         using namespace strata_metal;
         auto cc = [&](const MslLib& L) { return cx_->compile(L.files, L.prelude); };
         lib_ = cc(lib_core(metal_f16(), kq_down_prelude(f_)));
         lgdn_ = cc(lib_gdn());
-        lqsa_ = cc(lib_qsa());
+        lqsa_ = cc(lib_qsa(kv_v4_));
         lsmp_ = cc(lib_sample());
         lple_ = cc(lib_ple(engine_msl_dir()));
         if (sx_on_) lsx_ = cx_->compile({"sk_codes.metal", "q4m_moe.metal"}, "");
@@ -949,13 +966,20 @@ bool Window::init(const strata::core::ModelGeometry& g, strata::core::SessionSta
     bigs_ok_ = g_slot_cap > 0;
     const size_t NSET = 1 + (size_t) std::max(0, g_slot_cap);
     auto R256 = [](size_t b) { return (b + 255) / 256 * 256; };
-    st_gst_ = R256(GST_B); st_hist_ = R256(HIST_B); st_kq_ = R256((size_t) MAXC * G_QKV * G_QD);
+    const size_t v_row_b = kv_v4_ ? (size_t) G_QKV * (G_QD / 2) : (size_t) G_QKV * G_QD;
+    st_gst_ = R256(GST_B); st_hist_ = R256(HIST_B); st_kq_ = R256((size_t) MAXC * G_QKV * G_QD); st_vq_ = R256((size_t) MAXC * v_row_b);
     st_sc_ = R256(2 * (size_t) MAXC * G_QKV * 4); st_tail_ = R256(TAIL_B); st_dead_ = R256(DEAD_B);
     st_pooled_ = R256(4 * (size_t) MB * G_ID); st_ple_ = R256(PLEH_B);
+    auto AL = [&](size_t bytes) { return cx_->alloc_lazy(bytes); };
     // the set-0 view of a new buffer of `bytes` per set (or a plain buffer when there are no batch slots)
     auto SV = [&](std::vector<mtl::Buffer>& bigs, size_t bytes, size_t stride, size_t per = 1, size_t which = 0) {
         if (!bigs_ok_) { bigs.push_back(mtl::Buffer()); return A(bytes); }
         if (which == 0) bigs.push_back(A(stride * per * NSET));
+        return view_of(bigs.back(), which * stride, bytes);
+    };
+    auto SVL = [&](std::vector<mtl::Buffer>& bigs, size_t bytes, size_t stride, size_t per = 1, size_t which = 0) {
+        if (!bigs_ok_) { bigs.push_back(mtl::Buffer()); return AL(bytes); }
+        if (which == 0) bigs.push_back(AL(stride * per * NSET));
         return view_of(bigs.back(), which * stride, bytes);
     };
     if (bigs_ok_) { pleBig_ = A(st_ple_ * NSET); pleHist_ = view_of(pleBig_, 0, PLEH_B); } else pleHist_ = A(PLEH_B);
@@ -1040,13 +1064,13 @@ bool Window::init(const strata::core::ModelGeometry& g, strata::core::SessionSta
             ghist_[0].push_back(SV(hbBig_, HIST_B, st_hist_, 2, 0));   // [set][parity]: the two parities side by side
             ghist_[1].push_back(SV(hbBig_, HIST_B, st_hist_, 2, 1));
         } else {
-            kq_.push_back(SV(kqBig_, (size_t) MAXC * G_QKV * G_QD, st_kq_));
-            vq_.push_back(SV(vqBig_, (size_t) MAXC * G_QKV * G_QD, st_kq_));
-            ksc_.push_back(SV(kscBig_, 2 * (size_t) MAXC * G_QKV * 4, st_sc_));
-            vsc_.push_back(SV(vscBig_, 2 * (size_t) MAXC * G_QKV * 4, st_sc_));
+            kq_.push_back(SVL(kqBig_, (size_t) MAXC * G_QKV * G_QD, st_kq_));
+            vq_.push_back(SVL(vqBig_, (size_t) MAXC * v_row_b, st_vq_));
+            ksc_.push_back(SVL(kscBig_, 2 * (size_t) MAXC * G_QKV * 4, st_sc_));
+            vsc_.push_back(SVL(vscBig_, 2 * (size_t) MAXC * G_QKV * 4, st_sc_));
             tail_.push_back(SV(tailBig_, TAIL_B, st_tail_));
             dead_.push_back(SV(deadBig_, DEAD_B, st_dead_));
-            pooled_.push_back(SV(pooledBig_, 4 * (size_t) MB * G_ID, st_pooled_));
+            pooled_.push_back(SVL(pooledBig_, 4 * (size_t) MB * G_ID, st_pooled_));
         }
     }
     for (size_t k = (size_t) G_NGDN; k < NGS; ++k) {   // the looped core's extra passes: GDN slots, then QSA slots
@@ -1055,13 +1079,13 @@ bool Window::init(const strata::core::ModelGeometry& g, strata::core::SessionSta
         ghist_[1].push_back(SV(hbBig_, HIST_B, st_hist_, 2, 1));
     }
     for (int k = 0; k < loop_extra_qsa(); ++k) {
-        kq_.push_back(SV(kqBig_, (size_t) MAXC * G_QKV * G_QD, st_kq_));
-        vq_.push_back(SV(vqBig_, (size_t) MAXC * G_QKV * G_QD, st_kq_));
-        ksc_.push_back(SV(kscBig_, 2 * (size_t) MAXC * G_QKV * 4, st_sc_));
-        vsc_.push_back(SV(vscBig_, 2 * (size_t) MAXC * G_QKV * 4, st_sc_));
+        kq_.push_back(SVL(kqBig_, (size_t) MAXC * G_QKV * G_QD, st_kq_));
+        vq_.push_back(SVL(vqBig_, (size_t) MAXC * v_row_b, st_vq_));
+        ksc_.push_back(SVL(kscBig_, 2 * (size_t) MAXC * G_QKV * 4, st_sc_));
+        vsc_.push_back(SVL(vscBig_, 2 * (size_t) MAXC * G_QKV * 4, st_sc_));
         tail_.push_back(SV(tailBig_, TAIL_B, st_tail_));
         dead_.push_back(SV(deadBig_, DEAD_B, st_dead_));
-        pooled_.push_back(SV(pooledBig_, 4 * (size_t) MB * G_ID, st_pooled_));
+        pooled_.push_back(SVL(pooledBig_, 4 * (size_t) MB * G_ID, st_pooled_));
     }
     bind_session(ss);
     // ---- the HC read in Q8_0 (the owner's default on Metal, as STRATA_HC_Q8 on gfx12): the BF16 down / up / inject
@@ -1154,9 +1178,9 @@ bool Window::init(const strata::core::ModelGeometry& g, strata::core::SessionSta
     }
     ple_hist_.assign((size_t) strata::kernels::NG_HIST * strata::kernels::NG_HC_DIM, 0.0f);
     last_norm_.assign((size_t) MAXT * strata::kernels::NG_HC_DIM, 0.0f);
-    std::fprintf(stderr, "strata metal: decode window on %s: %s %s (%.1f GB), %d cells, PLE %s, ready in %.0f ms\n",
+    std::fprintf(stderr, "strata metal: decode window on %s: %s %s (%.1f GB), %d cells, KV %s, PLE %s, cx_alloc=%.2f GiB, ready in %.0f ms\n",
                  cx_->device_name().c_str(), shard1.c_str(), stream_ ? "streamed from the SSD (experts)" : "wrapped",
-                 f_.file_bytes / 1e9, MAXC, ple_on_ ? "on" : "OFF", now_ms() - t0);
+                 f_.file_bytes / 1e9, MAXC, kv_v4_ ? "k8v4" : "int8", ple_on_ ? "on" : "OFF", cx_->allocated() / 1073741824.0, now_ms() - t0);
     return true;
 }
 
@@ -2483,8 +2507,9 @@ void Window::alloc_set(SeqSet& o, bool real, int idx) {
             o.gh1.push_back(view_of(hbBig_[i], ((size_t) idx * 2 + 1) * st_hist_, HIST_B));
         }
         for (size_t j = 0; j < kq_.size(); ++j) {
+            const size_t v_row_b = kv_v4_ ? (size_t) G_QKV * (G_QD / 2) : (size_t) G_QKV * G_QD;
             o.kq.push_back(view_of(kqBig_[j], (size_t) idx * st_kq_, MAXC * G_QKV * G_QD));
-            o.vq.push_back(view_of(vqBig_[j], (size_t) idx * st_kq_, MAXC * G_QKV * G_QD));
+            o.vq.push_back(view_of(vqBig_[j], (size_t) idx * st_vq_, MAXC * v_row_b));
             o.ksc.push_back(view_of(kscBig_[j], (size_t) idx * st_sc_, 2 * MAXC * G_QKV * 4));
             o.vsc.push_back(view_of(vscBig_[j], (size_t) idx * st_sc_, 2 * MAXC * G_QKV * 4));
             o.tail.push_back(view_of(tailBig_[j], (size_t) idx * st_tail_, TAIL_B));
@@ -2606,7 +2631,7 @@ bool Window::slot_copy(bool into_slot, int b, int64_t upto, bool kv_only, std::s
     }
     for (size_t j = 0; j < kq_.size(); ++j) {
         cp(kq_[j], o.kq[j], cells * G_QKV * G_QD);
-        cp(vq_[j], o.vq[j], cells * G_QKV * G_QD);
+        cp(vq_[j], o.vq[j], cells * (kv_v4_ ? G_QKV * (G_QD / 2) : G_QKV * G_QD));
         cp(ksc_[j], o.ksc[j], cells * G_QKV * 8);
         cp(vsc_[j], o.vsc[j], cells * G_QKV * 8);
         cp(pooled_[j], o.pooled[j], ((cells + 3) / 4 + 2) * G_ID * 4);
@@ -2872,9 +2897,11 @@ bool Window::mtp_load(const std::string& gguf_path, int max_t, std::string& err)
         return x;
     };
     XEn_ = act(N); XHn_ = act(N);
-    mkq_.push_back(A((size_t) MAXC * G_QKV * G_QD)); mvq_.push_back(A((size_t) MAXC * G_QKV * G_QD));
-    mksc_.push_back(A(2 * (size_t) MAXC * G_QKV * 4)); mvsc_.push_back(A(2 * (size_t) MAXC * G_QKV * 4));
-    mtail_.push_back(A(TAIL_B)); mdead_.push_back(A(DEAD_B)); mpooled_.push_back(A(4 * (size_t) MB * G_ID));
+    auto AL = [&](size_t bytes) { return cx_->alloc_lazy(bytes); };
+    const size_t mv_row_b = kv_v4_ ? (size_t) G_QKV * (G_QD / 2) : (size_t) G_QKV * G_QD;
+    mkq_.push_back(AL((size_t) MAXC * G_QKV * G_QD)); mvq_.push_back(AL((size_t) MAXC * mv_row_b));
+    mksc_.push_back(AL(2 * (size_t) MAXC * G_QKV * 4)); mvsc_.push_back(AL(2 * (size_t) MAXC * G_QKV * 4));
+    mtail_.push_back(A(TAIL_B)); mdead_.push_back(A(DEAD_B)); mpooled_.push_back(AL(4 * (size_t) MB * G_ID));
     {
         std::string vp;
         // the subset setup put beside the draft layer (--draft-vocab: <mtp>/rt/draft_vocab.bin, as CUDA reads it),
@@ -3398,7 +3425,7 @@ bool Window::prompt_gemm_init(std::string& err) {
         auto cc = [&](const MslLib& L) { return cx_->compile(L.files, L.prelude); };
         p.lib = cc(lib_prompt(kq_down_prelude(f_)));
         p.lgdn = cc(lib_prompt_gdn());
-        p.lqsa = cc(lib_prompt_qsa());
+        p.lqsa = cc(lib_prompt_qsa(kv_v4_));
     }
     p.k4 = ::coop_k4(*cx_);
     const char* eg = std::getenv("STRATA_METAL_PROMPT_EXPERTS");   // v2 | v3 (default: v3 with the M5's layout)
@@ -4086,9 +4113,8 @@ bool prompt_run_rows(const int64_t* tokens, int64_t n, int64_t pos0,
                      const std::function<bool(const float*, int64_t, int64_t, std::string&)>& on_chunk, std::string& err) {
     if (g_window == nullptr) { err = "metal prompt: the decode window is not up yet"; return false; }
     static const bool windows_env = std::getenv("STRATA_METAL_PROMPT") && std::string(std::getenv("STRATA_METAL_PROMPT")) == "window";
-    // shortcut: a looped core (--loop-adapter) reads its prompt in decode windows (MAXT rows each, slower); the prompt
-    // chain and the prompt GEMMs have no extra passes yet - port prompt_chain.inc when long prompts matter
-    const bool windows = windows_env || g_window->looped();
+    // A looped core with zero layer LoRAs (Open-Channel v4) runs the batched Metal prompt chain; adapters with layer LoRAs fall back to decode windows.
+    const bool windows = windows_env || (g_window->looped() && !g_window->loop_prompt_ok());
     static const int64_t min_rows = std::getenv("STRATA_METAL_PROMPT_MIN") ? std::atoll(std::getenv("STRATA_METAL_PROMPT_MIN")) : 32;
     if (!windows && !g_window->streaming() && n >= min_rows) return g_window->prompt(tokens, n, pos0, on_chunk, err);
     if (!windows && g_window->streaming()) {
@@ -4133,8 +4159,8 @@ bool mtp_draft(int T, const int32_t* tokens, int64_t p, int a, int max_steps, in
     return ok;
 }
 
-#include "prompt_chain.inc"
 #include "loop.inc"
+#include "prompt_chain.inc"
 #include "dflash2.inc"
 
 }  // namespace strata::metal_engine

@@ -124,7 +124,7 @@ kernel void qsa_attn_mm(device const half* qh [[buffer(0)]], device const char* 
                     const auto ix = rv.get_multidimensional_index(i);   // (cell, dim)
                     const int c = c0 + ix[0], d = d0 + ix[1], id = cid[c];
                     const uint row = uint(max(id, 0)) * QKV + g;   // clamped, as in the S fill above
-                    const float v = float(vq[row * QD + d]) * float(vs[c][d >> 6]);
+                    const float v = load_vq_elem(vq, row, uint(d)) * float(vs[c][d >> 6]);
                     rv[i] = id >= 0 ? half(v) : half(0.0f);
                 }
                 tPh = tP.template slice<32, 16>(c0, 0);
@@ -351,7 +351,7 @@ kernel void qsa_flash(device const half* qh [[buffer(0)]], device const char* kq
                 const auto ix = rv.get_multidimensional_index(i);   // (cell, dim)
                 const int c = c0 + ix[0], d = d0 + ix[1], id = cid[c];
                 const uint row = uint(max(id, 0)) * QKV + g;   // clamped, as in qsa_attn_mm
-                const float v = float(vq[row * QD + d]) * float(vsc[row * 4 + sg]);
+                const float v = load_vq_elem(vq, row, uint(d)) * float(vsc[row * 4 + sg]);
                 rv[i] = id >= 0 ? half(v) : half(0.0f);
             }
             tPh = tP.template slice<32, 16>(c0, 0);

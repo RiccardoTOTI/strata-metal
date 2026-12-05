@@ -62,12 +62,12 @@ bool Window::pc_setup(int C) {
     PromptBufs& b = pb_;
     if (b.C >= C) return true;
     const double t0 = now_ms();
-    if (b.C == 0) {
+    if (b.lib < 0) {
         using namespace strata_metal;
         auto cc = [&](const MslLib& L) { return cx_->compile(L.files, L.prelude); };
         b.lib = cc(lib_prompt(kq_down_prelude(f_)));
         b.lgdn = cc(lib_prompt_gdn());
-        b.lqsa = cc(lib_prompt_qsa());
+        b.lqsa = cc(lib_prompt_qsa(kv_v4_));
         b.k4 = coop_k4();
     }
     // pc_chunk's GPU submissions complete before it returns. Only scratch buffers are replaced;
@@ -181,6 +181,7 @@ bool Window::pc_setup(int C) {
     b.Wpk = F16((size_t) G_HCD * N); b.Wpv = F16((size_t) N * N);
     // b.meta's gate/up and down grids are mm_scan's to write, one layer's worth per layer, from the plan (pc_chunk):
     // the v2 tile is the layer's quant type's, so one grid for the whole chunk cannot be right (src/moe_tiles.h)
+    if (lp_) loop_ensure_rows(C);
     std::fprintf(stderr, "strata metal: prompt kernels (mac-kern's prompt chain) for chunks of %d rows, %s, ready in %.0f ms\n",
                  C, b.k4 ? "matrix-unit register operands (COOP_K4)" : "the older expert / attention kernels (no M5 layout)",
                  now_ms() - t0);
@@ -355,11 +356,21 @@ bool Window::pc_chunk(const int64_t* tokens, int nT, int64_t pos0, std::string& 
         cur_inj = 1 - cur_inj;
     };
     const int hp = hp_;
-    int gi = 0, qi = 0;
-    for (int l = 0; l < G_NL; ++l) {
+    bool pending = false;
+    auto pc_materialize = [&](int l) {
+        if (!pending) return;
+        const gguf::Tensor& tn = T("blk." + std::to_string(l) + ".hc_attn_norm.weight");
+        GrArgs a{N, HC, LR, (uint32_t) nT, 1u, eps_};
+        D(P_(b.lib, "gr_norm"), {mtl::Arg::B(b.R), mtl::Arg::B(b.bo), mtl::Arg::B(b.inj[cur_inj]),
+                                 mtl::Arg::B(W_, tn.offset), mtl::Arg::B(b.xn), mtl::Arg::V(a)},
+          HC, nT, 256);
+        pending = false;
+    };
+    auto run_layer = [&](int l) {
         const std::string bl = "blk." + std::to_string(l) + ".";
-        hc_read(bl + "hc_attn", l > 0 && !(l == 1 && ple_on_));
+        hc_read(bl + "hc_attn", pending);
         if (l % G_QI != G_QI - 1) {
+            const int gi = loop_gi(l);
             dq(T(bl + "ssm_out.weight"), b.Wout);
             PcGdnPArgs ga{(uint32_t) nT, G_HK, G_HV, G_CONV, eps_, 0};
             if (b.fused) {
@@ -405,8 +416,8 @@ bool Window::pc_chunk(const int64_t* tokens, int nT, int64_t pos0, std::string& 
                                           mtl::Arg::B(b.ygh), mtl::Arg::B(b.yg), mtl::Arg::V(ga)},
                   G_HV, nT, 128);
             gemm(b.ygh, b.Wout, b.bo, nT, N, G_ZV);
-            ++gi;
         } else {
+            const int qi = loop_qi(l);
             dq(T(bl + "attn_q.weight"), b.Wq);
             dq(T(bl + "attn_k.weight"), b.Wk);
             dq(T(bl + "attn_v.weight"), b.Wv);
@@ -459,7 +470,6 @@ bool Window::pc_chunk(const int64_t* tokens, int nT, int64_t pos0, std::string& 
                 act16(b.XQ, b.xqh, (size_t) nT * G_QOUT);
             }
             gemm(b.xqh, b.Wout, b.bo, nT, N, G_QOUT);
-            ++qi;
         }
         // ---- MoE
         hc_read(bl + "hc_ffn", true);
@@ -630,7 +640,8 @@ bool Window::pc_chunk(const int64_t* tokens, int nT, int64_t pos0, std::string& 
         const uint32_t oa[2] = {(uint32_t) nT, N};
         D(P_(b.lib, "moe_out"), {mtl::Arg::B(b.yr), mtl::Arg::B(b.ys), mtl::Arg::B(b.sgv), mtl::Arg::B(b.bo), mtl::Arg::V(oa)},
           (nT * N + 255) / 256, 1, 256);
-        if (taps_on_ && tap_slot_[l] >= 0) tap_dispatch(ds, l, b.R, b.bo, b.inj[cur_inj], tap_pro_buf(b.C + MAXT), nT);   // DFlash2
+        if (taps_on_ && tap_slot_[l] >= 0 && loop_tap_here(l)) tap_dispatch(ds, l, b.R, b.bo, b.inj[cur_inj], tap_pro_buf(b.C + MAXT), nT);   // DFlash2
+        pending = true;
         if (l == 0 && ple_on_) {
             // layer 0's FFN write applied to R, then the PLE block (as the window: msl/ple.metal over nT rows)
             GrArgs a{N, HC, LR, (uint32_t) nT, 1u, eps_};
@@ -654,11 +665,41 @@ bool Window::pc_chunk(const int64_t* tokens, int nT, int64_t pos0, std::string& 
             D(P(lple_, "ple_conv_add", {}, "ple_conv_add"),
               {mtl::Arg::B(pleHist_), mtl::Arg::B(b.normW), kw_arg(), mtl::Arg::B(b.gated),
                mtl::Arg::B(b.R), mtl::Arg::V(pa2)}, HC * N / 256, nT, 256);
+            pending = false;
         }
+    };
+    if (!lp_) {
+        pass_ = 0;
+        for (int l = 0; l < G_NL; ++l) run_layer(l);
+    } else {
+        LoopA& L = *lp_;
+        ds.reserve(5000);
+        pass_ = 0;
+        for (int l = 0; l < L.core_end; ++l) {
+            run_layer(l);
+            if (l == L.core_start - 1) { pc_materialize(l); nb_ = false; loop_copy(ds, b.R, L.anchor, nT); }
+        }
+        pc_materialize(L.core_end - 1);
+        for (int p = 1; p < L.T; ++p) {
+            nb_ = false;
+            loop_copy(ds, b.R, L.mprev, nT);
+            pass_ = p;
+            for (int l = L.core_start; l < L.core_end; ++l) {
+                if (l == L.core_start) { nb_ = false; loop_entry_on(ds, b.R, p, nT); }
+                nb_ = false;
+                loop_mixer_on(ds, b.R, p, l - L.core_start, nT);
+                nb_ = false;
+                pending = false;
+                run_layer(l);
+                pc_materialize(l);
+            }
+        }
+        pass_ = 0;
+        for (int l = L.core_end; l < G_NL; ++l) run_layer(l);
     }
     // every row's final residual (the last write applied): the drafter's prompt rows
     {
-        GrArgs a{N, HC, LR, (uint32_t) nT, 1u, eps_};
+        GrArgs a{N, HC, LR, (uint32_t) nT, pending ? 1u : 0u, eps_};
         D(P_(b.lib, "gr_norm"), {mtl::Arg::B(b.R), mtl::Arg::B(b.bo), mtl::Arg::B(b.inj[cur_inj]),
                                 mtl::Arg::B(W_, T("output_hc_norm.weight").offset), mtl::Arg::B(b.xn), mtl::Arg::V(a)}, HC, nT, 256);
     }
@@ -706,9 +747,10 @@ bool Window::pc_chunk(const int64_t* tokens, int nT, int64_t pos0, std::string& 
 
 bool Window::prompt(const int64_t* tokens, int64_t n, int64_t pos0,
                     const std::function<bool(const float*, int64_t, int64_t, std::string&)>& on_chunk, std::string& err) {
-    static const int C = [] {
+    const int C = [&] {
         const char* e = std::getenv("STRATA_METAL_PROMPT_CHUNK");
-        return std::max(64, std::min(8192, e ? std::atoi(e) : 2048));
+        const int def_c = max_cells_ >= 200000 ? 256 : (max_cells_ >= 131072 ? 512 : 2048);
+        return std::max(64, std::min(8192, e ? std::atoi(e) : def_c));
     }();
     if (!pc_setup((int) std::min<int64_t>(C, std::max<int64_t>(n, 64)))) { err = "metal prompt: setup failed"; return false; }
     const double t0 = now_ms();
@@ -733,5 +775,26 @@ bool Window::prompt(const int64_t* tokens, int64_t n, int64_t pos0,
         std::fprintf(stderr, "strata metal: prompt %lld tokens in %.1f ms (GPU %.1f ms, host rows %.1f ms [+%.1f ms beside the GPU; embeddings %.1f, PLE %.1f], drafter rows %.1f ms) "
                              "-> %.1f tok/s\n", (long long) n, now_ms() - t0, pb_.gpu_ms, pb_.host_ms, pb_.hidden_ms, pb_.emb_ms, pb_.ple_ms, pb_.mtp_ms,
                      1000.0 * (double) n / (now_ms() - t0));
+    // At very large contexts (e.g. 256K on 24 GB unified memory), release temporary prompt scratch buffers
+    // once prefill finishes (keeping compiled shader libraries warm) so decode stays strictly inside the GPU working set.
+    if (max_cells_ >= 200000) {
+        mtp_wait();
+        for (auto& buffer : pb_.owned) cx_->free(buffer);
+        pb_ = PromptBufs{pb_.lib, pb_.lgdn, pb_.lqsa, pb_.k4};
+        if (sxp_rows_ > 0) {
+            cx_->free(sxp_xr_); cx_->free(sxp_gu_); cx_->free(sxp_act_); cx_->free(sxp_ye_); cx_->free(sxp_g_);
+            sxp_rows_ = 0;
+        }
+        if (lp_) {
+            // Shrink LoopA scratch back down to MAXT for decode (frees ~16-64 MB)
+            LoopA& L = *lp_;
+            if (L.rows_cap > MAXT) {
+                cx_->free(L.anchor); cx_->free(L.mprev); cx_->free(L.ns); cx_->free(L.na);
+                cx_->free(L.rms); cx_->free(L.rms_ns); cx_->free(L.rms_d); cx_->free(L.tmp);
+                L.rows_cap = 0;
+                loop_ensure_rows(MAXT);
+            }
+        }
+    }
     return true;
 }

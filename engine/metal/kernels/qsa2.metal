@@ -66,7 +66,7 @@ kernel void qsa_attn2(device const float* qcur [[buffer(0)]], device const char*
             v[c] = 0.0f;
             if (c < m) {
                 const uint rowi = uint(cid[cb + c]) * QKV + uint(g);
-                v[c] = float(vq[rowi * QD + tid]) * float(vsc[rowi * 4 + (tid >> 6)]);
+                v[c] = load_vq_elem(vq, rowi, tid) * float(vsc[rowi * 4 + (tid >> 6)]);
             }
         }
         for (int c = 0; c < m; ++c)
@@ -276,7 +276,7 @@ kernel void qsa_attn3(device const float* qcur [[buffer(0)]], device const char*
             v[c] = 0.0f;
             if (c < m) {
                 const uint rowi = uint(cid[cb + c]) * QKV + uint(g);
-                v[c] = float(vq[rowi * QD + tid]) * float(vsc[rowi * 4 + (tid >> 6)]);
+                v[c] = load_vq_elem(vq, rowi, tid) * float(vsc[rowi * 4 + (tid >> 6)]);
             }
         }
         for (int c = 0; c < m; ++c)

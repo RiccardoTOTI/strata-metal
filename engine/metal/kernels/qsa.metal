@@ -88,8 +88,17 @@ struct QsaArgs {
 };
 
 // cache layout per layer
-//   kq/vq [cell][kv head][256] int8, ks/vs [cell][kv head][4] half
+//   kq [cell][kv head][256] int8, vq [cell][kv head][256] int8 (or [128] packed int4 when STRATA_KV_V4), ks/vs [cell][kv head][4] half
 //   tail [4][128] f32 (slot = cell % 4), dead [128], pooled [max_cells / 4 + 1][128]
+static inline float load_vq_elem(device const char* vq, uint rowi, uint d) {
+#ifdef STRATA_KV_V4
+    const uchar b = ((device const uchar*)vq)[rowi * (QD / 2) + (d >> 1)];
+    const int q = int((d & 1u) ? (b >> 4) : (b & 0xFu)) - 8;
+    return float(q);
+#else
+    return float(vq[rowi * QD + d]);
+#endif
+}
 
 static inline float tg_sum256(float v, threadgroup float* part, ushort sg, ushort lane, ushort nsg) {
     v = simd_sum(v);
@@ -179,7 +188,13 @@ kernel void qsa_prep(device const float* qfull [[buffer(0)]], device const float
     device const int* mt = mtab;
     if (qsa_rows) {
         const ulong sl = rinfo[8 + 4 * t];
-        kqr = kq + sl * rinfo[0]; vqr = vq + sl * rinfo[0]; kscr = ksc + sl * rinfo[1]; vscr = vsc + sl * rinfo[1];
+        kqr = kq + sl * rinfo[0];
+#ifdef STRATA_KV_V4
+        vqr = vq + sl * (rinfo[0] >> 1);
+#else
+        vqr = vq + sl * rinfo[0];
+#endif
+        kscr = ksc + sl * rinfo[1]; vscr = vsc + sl * rinfo[1];
         mt = mtab + rinfo[8 + 4 * t + 3];
     }
     if (r < QH) {
@@ -197,13 +212,34 @@ kernel void qsa_prep(device const float* qfull [[buffer(0)]], device const float
         threadgroup_barrier(mem_flags::mem_threadgroup);
         const int g = tid >> 6;
         m = max(amax[2 * g], amax[2 * g + 1]);
+        const uint rowi = cell * QKV + uint(h);
+#ifdef STRATA_KV_V4
+        if (isv) {
+            // 4-bit symmetric signed int4 [-7..+7] packed 2 nibbles/byte (+8 bias), fp16 scale per 64 values
+            const half sh = half(m / 7.0f);
+            const float sf = float(sh);
+            int q = 0;
+            if (sf > 0.0f) q = clamp(int(rint(x / sf)), -7, 7);
+            const int q_other = simd_shuffle_xor(q, 1);
+            if ((tid & 1u) == 0u)
+                ((device uchar*)vqr)[rowi * (QD / 2) + (tid >> 1)] = uchar((q + 8) | ((q_other + 8) << 4));
+            if ((tid & 63) == 0) vscr[rowi * 4 + g] = sh;
+        } else {
+            const half sh = half(m / 127.0f);
+            const float sf = float(sh);
+            int q = 0;
+            if (sf > 0.0f) q = clamp(int(rint(x / sf)), -127, 127);
+            kqr[rowi * QD + tid] = char(q);
+            if ((tid & 63) == 0) kscr[rowi * 4 + g] = sh;
+        }
+#else
         const half sh = half(m / 127.0f);
         const float sf = float(sh);
         int q = 0;
         if (sf > 0.0f) q = clamp(int(rint(x / sf)), -127, 127);
-        const uint rowi = cell * QKV + uint(h);
         (isv ? vqr : kqr)[rowi * QD + tid] = char(q);
         if ((tid & 63) == 0) (isv ? vscr : kscr)[rowi * 4 + g] = sh;
+#endif
     } else {
         const int h = r - QH - 2 * QKV;
         const float x = tid < ID ? iqraw[(t * IH + h) * ID + tid] : 0.0f;
@@ -346,7 +382,16 @@ kernel void qsa_attn(device const float* qcur [[buffer(0)]], device const char* 
     threadgroup int cid[QCH];
     const int chunk = int(tg.x), g = int(tg.y), t = int(tg.z);
     const uint n_kv = (qsa_rows ? rinfo[8 + 4 * t + 1] : a.pos0 + uint(t)) + 1, width = min(n_kv, uint(QBUDGET));
-    if (qsa_rows) { const ulong sl = rinfo[8 + 4 * t]; kq += sl * rinfo[0]; vq += sl * rinfo[0]; ksc += sl * rinfo[1]; vsc += sl * rinfo[1]; }
+    if (qsa_rows) {
+        const ulong sl = rinfo[8 + 4 * t];
+        kq += sl * rinfo[0];
+#ifdef STRATA_KV_V4
+        vq += sl * (rinfo[0] >> 1);
+#else
+        vq += sl * rinfo[0];
+#endif
+        ksc += sl * rinfo[1]; vsc += sl * rinfo[1];
+    }
     const int c0 = chunk * QCH;
     const int nchunks = (QBUDGET + QCH - 1) / QCH;
     device float* pp = part + ((uint(t) * nchunks + chunk) * QH) * (QD + 2);
@@ -396,7 +441,7 @@ kernel void qsa_attn(device const float* qcur [[buffer(0)]], device const char* 
     for (int h = 0; h < HPG; ++h) acc[h] = 0.0f;
     for (int c = 0; c < nc; ++c) {
         const uint rowi = uint(cid[c]) * QKV + uint(g);
-        const float v = float(vq[rowi * QD + tid]) * float(vsc[rowi * 4 + (tid >> 6)]);
+        const float v = load_vq_elem(vq, rowi, tid) * float(vsc[rowi * 4 + (tid >> 6)]);
         for (int h = 0; h < HPG; ++h) acc[h] = fma(s[h][c], v, acc[h]);
     }
     for (int h = 0; h < HPG; ++h) {
