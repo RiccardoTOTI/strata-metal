@@ -127,3 +127,6 @@ node_modules/
 
 # scratch folder of local audit scripts (never committed)
 _tmp_audit/
+
+# downloaded Apple metal-cpp headers (created by presets/qwen4-looped-metal/setup.sh)
+/metal-cpp-dl/

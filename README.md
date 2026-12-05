@@ -25,6 +25,8 @@
 
 **Free, open source, and yours to run.** Use Strata on your desktop or with your favorite coding tools. No account needed.
 
+> **Apple Silicon Metal 4 Fork (`feat/looped-v4-t3-metal`):** One-command installer & launcher for **Qwen4-35B-A3B `UD-IQ4_XS` (4-bit) + Looped v4 (`T=3`, 72 layers, 256K `K8V4`, `~23 tok/s` decode / `~325 tok/s` prefill on 24 GB M4 Pro)** → see [presets/qwen4-looped-metal/README.md](presets/qwen4-looped-metal/README.md).
+
 ## Models
 
 We recommend **ISTA-DASLab first**, then **Unsloth** and other providers, where a compatible model fits.
