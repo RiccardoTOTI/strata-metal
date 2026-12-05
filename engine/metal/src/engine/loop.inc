@@ -613,17 +613,34 @@ void Window::loop_entry_on(std::vector<mtl::Dispatch>& ds, const mtl::Buffer& Rb
     loop_gnorm(ds, L.mprev, L.we_ns, L.ns, false, ntok);
     nb_ = true;   // beside: the two norms are independent
     loop_gnorm(ds, L.anchor, L.we_na, L.na, true, ntok);
+    static const bool loop_mm = [] { const char* e = std::getenv("STRATA_METAL_LOOP_MM"); return !(e && std::string(e) == "0"); }();
+    const int mmlib = pg_ ? pg_->lib : pb_.lib;
+    const bool use_mm = loop_mm && ntok >= 32 && mmlib >= 0;
     mtl::Dispatch d1, d2;
-    d1.p = P(L.lib, "loop_ws_a", {}, "loop_ws_a");
-    d1.args = {mtl::Arg::B(L.ns), mtl::Arg::B(L.na), mtl::Arg::B(L.W, L.we_a), mtl::Arg::B(L.tmp), mtl::Arg::V(a)};
-    d1.grid[0] = (uint32_t) L.entry_rank; d1.grid[1] = (uint32_t) ntok; d1.tg[0] = 256;
+    if (use_mm) {
+        PgGemm ga{ntok, L.entry_rank, HC * N, 0};
+        d1.p = P(mmlib, "gemm_f32_ws_64_64_4", {}, "pg:gemm_f32_ws_64_64_4");
+        d1.args = {mtl::Arg::B(L.ns), mtl::Arg::B(L.na), mtl::Arg::B(L.W, L.we_a), mtl::Arg::B(L.tmp), mtl::Arg::V(ga)};
+        d1.grid[0] = (uint32_t) (L.entry_rank + 63) / 64; d1.grid[1] = (uint32_t) (ntok + 63) / 64; d1.tg[0] = 128;
+    } else {
+        d1.p = P(L.lib, "loop_ws_a", {}, "loop_ws_a");
+        d1.args = {mtl::Arg::B(L.ns), mtl::Arg::B(L.na), mtl::Arg::B(L.W, L.we_a), mtl::Arg::B(L.tmp), mtl::Arg::V(a)};
+        d1.grid[0] = (uint32_t) L.entry_rank; d1.grid[1] = (uint32_t) ntok; d1.tg[0] = 256;
+    }
     nb_ = false;
     push(ds, d1);
     if (L.v4 && L.rms_mode != 0u) {
         mtl::Dispatch db, rn, rd, bl;
-        db.p = P(L.lib, "loop_delta_b", {}, "loop_delta_b");
-        db.args = {mtl::Arg::B(L.tmp), mtl::Arg::B(L.W, L.we_b), mtl::Arg::B(L.na), mtl::Arg::V(a)};
-        db.grid[0] = (uint32_t) (HC * N + 255) / 256; db.grid[1] = (uint32_t) ntok; db.tg[0] = 256;
+        if (use_mm) {
+            PgGemm gb{ntok, HC * N, L.entry_rank, 0};
+            db.p = P(mmlib, "gemm_f32_64_64_4", {}, "pg:gemm_f32_64_64_4");
+            db.args = {mtl::Arg::B(L.tmp), mtl::Arg::B(L.W, L.we_b), mtl::Arg::B(L.na), mtl::Arg::V(gb)};
+            db.grid[0] = (uint32_t) (HC * N + 63) / 64; db.grid[1] = (uint32_t) (ntok + 63) / 64; db.tg[0] = 128;
+        } else {
+            db.p = P(L.lib, "loop_delta_b", {}, "loop_delta_b");
+            db.args = {mtl::Arg::B(L.tmp), mtl::Arg::B(L.W, L.we_b), mtl::Arg::B(L.na), mtl::Arg::V(a)};
+            db.grid[0] = (uint32_t) (HC * N + 255) / 256; db.grid[1] = (uint32_t) ntok; db.tg[0] = 256;
+        }
         nb_ = false;
         push(ds, db);
         rn.p = P(L.lib, "loop_stream_rms", {}, "loop_stream_rms");
@@ -688,18 +705,35 @@ void Window::loop_mixer_on(std::vector<mtl::Dispatch>& ds, const mtl::Buffer& Rb
     }
     nb_ = false;
     loop_gnorm(ds, L.mprev, m.norm, L.ns, false, ntok);
+    static const bool loop_mm = [] { const char* e = std::getenv("STRATA_METAL_LOOP_MM"); return !(e && std::string(e) == "0"); }();
+    const int mmlib = pg_ ? pg_->lib : pb_.lib;
+    const bool use_mm = loop_mm && ntok >= 32 && mmlib >= 0;
     mtl::Dispatch d1, d2;
     struct { uint32_t in_dim, out_dim, rank, x_stride, y_stride; } la{(uint32_t) (HC * N), 0, (uint32_t) L.mixer_rank, (uint32_t) (HC * N), 0};
-    d1.p = P(L.lib, "loop_lora_a", {}, "loop_lora_a");
-    d1.args = {mtl::Arg::B(L.ns), mtl::Arg::B(L.W, m.a), mtl::Arg::B(L.tmp), mtl::Arg::V(la)};
-    d1.grid[0] = (uint32_t) L.mixer_rank; d1.grid[1] = (uint32_t) ntok; d1.tg[0] = 256;
+    if (use_mm) {
+        PgGemm ga{ntok, L.mixer_rank, HC * N, 0};
+        d1.p = P(mmlib, "gemm_f32_64_64_4", {}, "pg:gemm_f32_64_64_4");
+        d1.args = {mtl::Arg::B(L.ns), mtl::Arg::B(L.W, m.a), mtl::Arg::B(L.tmp), mtl::Arg::V(ga)};
+        d1.grid[0] = (uint32_t) (L.mixer_rank + 63) / 64; d1.grid[1] = (uint32_t) (ntok + 63) / 64; d1.tg[0] = 128;
+    } else {
+        d1.p = P(L.lib, "loop_lora_a", {}, "loop_lora_a");
+        d1.args = {mtl::Arg::B(L.ns), mtl::Arg::B(L.W, m.a), mtl::Arg::B(L.tmp), mtl::Arg::V(la)};
+        d1.grid[0] = (uint32_t) L.mixer_rank; d1.grid[1] = (uint32_t) ntok; d1.tg[0] = 256;
+    }
     nb_ = false;
     push(ds, d1);
     if (L.v4 && (L.rms_mode & 2u) != 0u) {
         mtl::Dispatch db, rx, rd, bl;
-        db.p = P(L.lib, "loop_delta_b", {}, "loop_delta_b");
-        db.args = {mtl::Arg::B(L.tmp), mtl::Arg::B(L.W, m.b), mtl::Arg::B(L.na), mtl::Arg::V(a)};
-        db.grid[0] = (uint32_t) (HC * N + 255) / 256; db.grid[1] = (uint32_t) ntok; db.tg[0] = 256;
+        if (use_mm) {
+            PgGemm gb{ntok, HC * N, L.mixer_rank, 0};
+            db.p = P(mmlib, "gemm_f32_64_64_4", {}, "pg:gemm_f32_64_64_4");
+            db.args = {mtl::Arg::B(L.tmp), mtl::Arg::B(L.W, m.b), mtl::Arg::B(L.na), mtl::Arg::V(gb)};
+            db.grid[0] = (uint32_t) (HC * N + 63) / 64; db.grid[1] = (uint32_t) (ntok + 63) / 64; db.tg[0] = 128;
+        } else {
+            db.p = P(L.lib, "loop_delta_b", {}, "loop_delta_b");
+            db.args = {mtl::Arg::B(L.tmp), mtl::Arg::B(L.W, m.b), mtl::Arg::B(L.na), mtl::Arg::V(a)};
+            db.grid[0] = (uint32_t) (HC * N + 255) / 256; db.grid[1] = (uint32_t) ntok; db.tg[0] = 256;
+        }
         nb_ = false;
         push(ds, db);
         rx.p = P(L.lib, "loop_stream_rms", {}, "loop_stream_rms");

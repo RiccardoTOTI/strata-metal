@@ -339,6 +339,36 @@ int ExpertStream::victim(int ci) {
     Cls& k = cls_[(size_t) ci];
     // Not evictable: a slot with a read queued or running (state != 0, its bytes are being written), and a slot the
     // GPU was handed within the last fence_lag_ + 1 handshakes (stream.h: set_fence_lag).
+    // During Looped prompt streaming (mode_ == 2), prefer evicting non-core / x.pre slots (choosing the lowest-frequency
+    // non-core slot in a bounded scan from tail, so we neither hold mu_ across 4K slots nor blindly evict top-ranked
+    // decode non-core experts), before ever touching a core expert [core_lo_, core_hi_).
+    if (mode_ == 2 && core_w_ > 1 && core_hi_ > core_lo_) {
+        int best_nc = -1;
+        uint64_t best_nc_sc = UINT64_MAX;
+        int seen_nc = 0;
+        const int max_nc_scan = std::max(lfu_scan_, 16);
+        int steps = 0;
+        for (int s = k.tail; s >= 0 && seen_nc < max_nc_scan && steps < 768; s = slots_[(size_t) s].prev, ++steps) {
+            Slot& x = slots_[(size_t) s];
+            if (x.state.load() != 0 || x.pin + (uint64_t) fence_lag_ >= stamp_) continue;
+            if (x.layer < 0 || x.pre) { best_nc = s; break; }
+            if (x.layer < core_lo_ || x.layer >= core_hi_) {
+                const uint64_t sc = (uint64_t) freq_[(size_t) x.layer * NE + x.e] + 1ULL;
+                if (sc < best_nc_sc) { best_nc_sc = sc; best_nc = s; }
+                ++seen_nc;
+            }
+        }
+        if (best_nc >= 0) {
+            Slot& x = slots_[(size_t) best_nc];
+            if (x.layer >= 0) {
+                const int key = x.layer * NE + x.e;
+                where_[(size_t) key] = -1;
+                smap_.as<uint32_t>()[key] = 0xFFFFFFFFu;
+            }
+            x.layer = x.e = -1;
+            return best_nc;
+        }
+    }
     if (lfu_scan_ > 0) {
         int best = -1;
         uint64_t best_score = UINT64_MAX;
@@ -726,8 +756,18 @@ bool ExpertStream::make_arena(mtl::Context& cx, uint64_t budget, const std::stri
         uint64_t pinned = 0;
         int failed = 0;
         for (const auto& c : chunks_) {
-            if (mlock(c.ptr, c.bytes) == 0) pinned += c.bytes;
-            else ++failed;
+            if (mlock(c.ptr, c.bytes) == 0) { pinned += c.bytes; continue; }
+            // Retry in 64 MiB stripes after a brief yield so macOS VM reclamation can finish after a restart.
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            if (mlock(c.ptr, c.bytes) == 0) { pinned += c.bytes; continue; }
+            constexpr size_t kStripe = 64ull << 20;
+            bool any_fail = false;
+            for (size_t off = 0; off < c.bytes; off += kStripe) {
+                const size_t len = std::min(kStripe, c.bytes - off);
+                if (mlock((uint8_t*) c.ptr + off, len) == 0) pinned += len;
+                else any_fail = true;
+            }
+            if (any_fail) ++failed;
         }
         if (wire_steps)
             std::fprintf(stderr, "strata metal stream: the arena wired (mlock) step by step as it filled: %.1f GB in %.0f ms during the "
@@ -883,7 +923,8 @@ void ExpertStream::begin_layer(int l, int T, int topk, const int32_t* ids, const
                     promote_slot(s);   // a queued read-ahead becomes urgent
                     wait.push_back(s);
                 }
-                if (!(prompt && x.pre)) lru_front(s);   // a prompt's streamed experts stay at the LRU tail
+                const bool is_core = (core_w_ > 1 && l >= core_lo_ && l < core_hi_);
+                if (!(prompt && x.pre) || is_core) lru_front(s);   // core experts stay at LRU head; non-core prompt experts at tail
                 x.pre = false;
                 continue;
             }
@@ -893,7 +934,8 @@ void ExpertStream::begin_layer(int l, int T, int topk, const int32_t* ids, const
             if (s < 0) { std::fprintf(stderr, "strata metal stream: no free slot (layer %d)\n", l); std::exit(6); }
             submit(s, l, e, true);
             slots_[(size_t) s].pin = stamp_;
-            if (!prompt) lru_front(s);
+            const bool is_core_m = (core_w_ > 1 && l >= core_lo_ && l < core_hi_);
+            if (!prompt || is_core_m) lru_front(s);
             wait.push_back(s);
             any_miss = true;
         }
@@ -1016,6 +1058,10 @@ uint8_t* ExpertStream::standalone_region(uint64_t bytes) {
 void ExpertStream::hold_region(bool hold) {
     std::unique_lock<std::mutex> g(mu_);
     if (hold) {
+#ifdef MADV_FREE_REUSE
+        if (standalone_bytes_ > 0 && region_ != nullptr)
+            ::madvise(region_, (size_t) standalone_bytes_, MADV_FREE_REUSE);
+#endif
         // nothing may be reading into those slots: the queued read-aheads are dropped, the running ones waited for
         std::vector<int> drop;
         for (const Job& j : pre_q_)
@@ -1040,8 +1086,13 @@ void ExpertStream::hold_region(bool hold) {
             slots_[(size_t) s].state = 0;
             if (!retired_[(size_t) s]) lru_back(s);   // a retired slot's memory serves the prompt only
         }
-        if (standalone_bytes_ > 0 && region_ != nullptr)
+        if (standalone_bytes_ > 0 && region_ != nullptr) {
+#ifdef MADV_FREE_REUSABLE
+            ::madvise(region_, (size_t) standalone_bytes_, MADV_FREE_REUSABLE);
+#else
             ::madvise(region_, (size_t) standalone_bytes_, MADV_FREE);
+#endif
+        }
     }
 }
 
