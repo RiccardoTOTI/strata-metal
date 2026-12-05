@@ -1,255 +1,102 @@
-<p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="app/host/public/brand/strata-lockup-dark.svg">
-    <img src="app/host/public/brand/strata-lockup-light.svg" alt="Strata" width="340">
-  </picture>
-</p>
+# Strata — Apple Silicon Metal 4 Fork (`Qwen4-35B-A3B` 4-bit + Looped v4 `T=3`)
 
-<h3 align="center">Run powerful AI on your own computer.</h3>
-<p align="center">Chat, code and work with images, locally.</p>
+**72-logical-layer 4-bit `Qwen4-35B-A3B` (`UD-IQ4_XS` + Open-Channel Looped v4 `T=3`) with native 256K (`262 144`) `K8V4` context, single-read NVMe SSD expert streaming, and persistent subagent prefix caching — running comfortably on a 24 GB Apple Silicon Mac.**
 
-<p align="center">
-  <a href="#models">Models</a> · <a href="#install"><b>Install</b></a> ·
-  <a href="#hardware">Hardware</a> · <a href="#tools">Tools</a> ·
-  <a href="#help">Help</a> · <a href="#support-strata">Support</a>
-</p>
+This is a performance-focused Metal 4 fork of [Niko1221/Strata](https://github.com/Niko1221/Strata) (`v0.2.28`, original README preserved in [README.upstream.md](README.upstream.md)). Every optimization in this fork is **100% lossless** (verified bit-exact on decode and numerically lossless on prefill) and tailored for everyday **24 GB+ Apple Silicon Macs** (tested on **MacBook Pro Apple M4 Pro, 16-core GPU, 24 GB Unified Memory, macOS 26+/27**).
 
-<p align="center">
-  <a href="https://github.com/Niko1221/Strata/releases/latest"><img src="https://img.shields.io/github/v/release/Niko1221/Strata?label=download&color=0ab887" alt="Download Strata"></a>
-  <a href="LICENSE"><img src="https://img.shields.io/github/license/Niko1221/Strata" alt="MIT license"></a>
-  <a href="https://github.com/sponsors/Niko1221"><img src="https://img.shields.io/badge/Sponsor-EA4AAA?logo=githubsponsors&logoColor=fff" alt="Sponsor Strata on GitHub Sponsors"></a>
-  <a href="https://buymeacoffee.com/strataengine"><img src="https://img.shields.io/badge/Buy_me_a_coffee-FFDD00?logo=buymeacoffee&logoColor=000" alt="Support Strata on Buy Me a Coffee"></a>
-</p>
+---
 
-<p align="center"><sub><b>English</b> · <a href="docs/lang/README.zh-CN.md">简体中文</a> · <a href="docs/lang/README.ja.md">日本語</a> · <a href="docs/lang/README.de.md">Deutsch</a> · <a href="docs/lang/README.fr.md">Français</a> · <a href="docs/lang/README.es.md">Español</a> · <a href="docs/lang/README.pt-BR.md">Português</a> · <a href="docs/lang/README.pl.md">Polski</a></sub></p>
+## Before vs. After (Apple M4 Pro 16-core, 24 GB RAM)
 
-**Free, open source, and yours to run.** Use Strata on your desktop or with your favorite coding tools. No account needed.
+All measurements on `Qwen4-35B-A3B UD-IQ4_XS` + `Looped v4 T=3` (**72 logical layers**, `core=[12,28)`), native **`262 144` `K8V4`** context, `--spec 2` suffix drafting, inside the `18.8 GB` macOS working-set cap (`15.6 GB` footprint, zero swap):
 
-> **Apple Silicon Metal 4 Fork (`feat/looped-v4-t3-metal`):** One-command installer & launcher for **Qwen4-35B-A3B `UD-IQ4_XS` (4-bit) + Looped v4 (`T=3`, 72 layers, 256K `K8V4`, `~23 tok/s` decode / `~325 tok/s` prefill on 24 GB M4 Pro)** → see [presets/qwen4-looped-metal/README.md](presets/qwen4-looped-metal/README.md).
+| Metric | Baseline (`6.5 GB` LRU) | Wave 1 (`STRX` + Core-LFU) | Wave 2 (Split-MoE + F16) | **Wave 3 (Current)** | Total Gain |
+|---|---:|---:|---:|---:|---:|
+| **Long Prefill (9 790 tok, 72L)** | 178.9 tok/s (`54.7 s`) | 213.5 tok/s (`45.9 s`) | 254.0 tok/s (`38.5 s`) | **325.3 tok/s (`30.1 s`)** | **+81.8%** (`-24.6 s`) |
+| *Equivalent 40-layer prefill* | *322 tok/s* | *384 tok/s* | *457 tok/s* | ***~586 tok/s*** *(peak `635`)* | **+82%** |
+| **Short Prefill (247 tok)** | 68.7 tok/s | 79.6 tok/s | 70.7 tok/s | **90.1 tok/s** | **+31.1%** |
+| **Decode: RU Prose** | 19.2 tok/s | 21.0 tok/s | 23.6 tok/s | **23.1 tok/s** | **+20.3%** |
+| **Decode: Python Code** | 15.9 tok/s | 18.3 tok/s | 21.0 tok/s | **20.8 tok/s** | **+30.8%** |
+| **Decode: Math (CoT)** | 17.6 tok/s | 19.8 tok/s | 22.2 tok/s | **22.4 tok/s** | **+27.3%** |
+| **Decode: Logic / Rust** | 19.2 tok/s | 21.8 tok/s | 24.6 tok/s | **24.7 tok/s** | **+28.6%** |
+| **Decode @ 10K ctx (cold)** | 17.7 tok/s | 20.3 tok/s | 22.8 tok/s | **22.8 tok/s** | **+28.8%** |
+| **Decode @ 10K ctx (cached turn)** | 18.7 tok/s (`1.70 s` TTFT) | 20.8 tok/s (`1.69 s`) | 21.8 tok/s (`1.50 s`) | **22.7 tok/s (`1.59 s`)** | **+21.4%** |
+| **Mean Decode (6 benchmarks)** | 18.05 tok/s | 20.33 tok/s | 22.67 tok/s | **22.75 tok/s** | **+26.0%** |
+| **Subagent Prefix Reuse (9.8K sys)** | `44.5 s` TTFT | `1.18 s` RAM / `1.40 s` SSD | `1.18 s` / `1.40 s` | **`1.18 s` RAM / `1.40 s` SSD** | **31–37× faster** |
+| **Decode SSD Traffic / Step** | ~114.8 MB/win | 57.0 MB/win | 48.3 MB/win | **48.7 MB/win (`95.5%` hit)** | **-58% SSD I/O** |
+| **Total SSD Moved (7-prompt suite)** | — | 328.5 GB | 191.8 GB | **149.9 GB** | **-54.4% vs W1** |
 
-## Models
+---
 
-We recommend **ISTA-DASLab first**, then **Unsloth** and other providers, where a compatible model fits.
+## What Was Built in This Fork (Diff vs. Upstream `Strata v0.2.28`)
 
-<details>
-<summary><img src="docs/media/models/qwen.svg" width="22" alt="" align="middle"> &nbsp;<b>Qwen4-35B-A3B</b></summary>
+### 1. Open-Channel Looped v4 (`T=3`, 72 Logical Layers) on Metal + 256K `K8V4` on 24 GB RAM
+- **Files:** `engine/metal/src/engine/loop.inc`, `engine/metal/src/engine/window.cpp`, `engine/metal/src/gpu/runtime.cpp`
+- Full `v4` open-channel recurrence (`core=[12,28)`, 3 passes = 72 logical layers) in both decode windows and streaming `prompt_chunk` prefill, plus `T=3` `K8V4` KV cache, core-wrap prefetch, and early purge of unused host-side Metal allocations (`8.59 GB` freed before window init) so **256K context fits cleanly on 24 GB unified memory**.
 
-| Pack | Size | Made for |
-| --- | --- | --- |
-| **Strata Compact** | 11.49 GB | 12 GiB graphics card |
-| **Strata Balanced** | 22.64 GB | 24 GiB graphics card |
-| **Strata Ultra** | 28.08 GB | 32 GiB graphics card |
+### 2. Bit-Exact Split-MoE SSD Overlap + Metal 4 Dual-`MTLSharedEvent` Race Fix + F16 Streaming Decode
+- **Files:** `engine/metal/src/engine/window.cpp`, `engine/metal/src/mtl_rt.mm`
+- **Split-MoE overlap (`STRATA_METAL_SPLIT_MOE=1`):** runs the entire **shared expert** across `[Cut 1, Wait 1)` while `begin_layer()` submits SSD misses, runs all **resident routed experts** across `[Wait 1, Wait 2)` while `finish_layer()` completes SSD reads, and dispatches only the newly arrived experts after `Wait 2` (hardware no-op when 0 misses). Verified **`BIT-EXACT PARITY: True`** against non-split decode.
+- **Dual unidirectional `MTLSharedEvent`s + multi-CB chunking (`kMaxCutsPerCb = 48`):** eliminates an Apple Silicon Metal 4 bidirectional event race on fast 0-miss cuts (`kIOGPUCommandBufferCallbackErrorTimeout` on 144-cut `T=3` graphs).
+- **F16 dense GEMV + `Q6_K` LM head (`STRATA_METAL_F16=1`)** unlocked for streaming decode + **`STRATA_METAL_SEG_FILL=cut`** to keep GPU clocks up across 72 cuts.
 
-**Unsloth:** UD-Q4_K_XL, UD-IQ4_XS, UD-IQ3_XXS.
+### 3. M4 Pro Prefill Turbo (`178.9 → 325.3 tok/s` on 72L = `~586 tok/s` 40L Equivalent)
+- **Files:** `engine/metal/kernels/moe_mm.metal`, `engine/metal/kernels/dense_mm.metal`, `engine/metal/kernels/qsa_prompt.metal`, `engine/metal/src/engine/loop.inc`, `engine/metal/src/engine/window.cpp`
+- **FP32 `matmul2d` Looped v4 Mixers (`gemm_f32_64_64_4`, `gemm_f32_ws_64_64_4`):** kernel profiling (`PG-KPROF`) revealed that scalar decode-style mixer kernels burned `616 ms/chunk` (`~3.1 s` on 9.8K prefill) despite representing only `1.2%` of FLOPs. Moving them to FP32 `matmul2d` for `n_tok >= 32` cut them to **`~18 ms` (34× faster)** with full FP32 accuracy.
+- **M4-Native Ragged Multi-Subtile MoE GEMMs (`v2-r4`):** `mm_gu2_r` (`IQ4_XS` `64×32×4`, parallel 64+64 gate/up decode) and `mm_down2_r` (`Q4_K` `64×64×2`) reuse `mm_scan6` (`MS = 4`) so each expert weight is dequantized **1× per 64 tokens instead of 4×**, with a **fused `64×64` fast path** when `nsub == 4` and zero `coop_k4` (M5-only) dependency — cutting `Q4_K` down GEMM from `1 028 ms → 525 ms` (**1.96× faster**, `4.7 TFLOPS` incl. dequant).
+- **TG-Staged `qsa_flash` + 32-Lane SIMD Parallel Online Softmax:** replaces scalar per-element `!coop_k4` K/V loads with coalesced `char4` K (2 cells/lane) + `uchar4` int4 V staged into idle `sp[sg]` (`0` extra TG memory) and parallelizes online softmax across all 4 simdgroups (`-1.0 s/chunk` at full QSA budget, `-140 MB` scratch RAM).
+- **Fused `gdn_scanf_8`** (fixes `"Apple M4 Pro"` chip match + fuses GDN scan & post), prompt `at_cut()` overlap with MoE planning + shared expert, and full-chunk wrap `layer 0` prefetch (`missed` rate `1.47% → 0.32%`).
 
-Every pack starts on a 6 GiB graphics card or a Mac with 16 GiB, and runs faster with more memory.
+### 4. `STRX` Auto-Shape, Core-Weighted LFU, Core-Pinned Prompt Eviction & macOS Memory Hygiene
+- **Files:** `engine/metal/tools/stream_experts.py`, `engine/metal/src/engine/stream.h`, `engine/metal/src/engine/stream.cpp`
+- **Auto-shape `STRX` (`40×256`):** packs each expert's `(gate, up, down)` into a single contiguous `F_NOCACHE` NVMe read (`4.38 GB/s` peak on M4 Pro).
+- **Core-Weighted LFU + `STRP` Profile Collector (`STRATA_METAL_DUMP_PROFILE`):** protects the `[12,28)` core experts executed 3× per token; `7.2 GB` wired (`mlock`) arena holds `4 225` slots (> all `4 096` core experts).
+- **Core-Pinned Prompt Eviction:** keeps core experts at LRU head during prefill (`44.5% → 64.6%` prompt arena hit rate, `-22%` total SSD wear).
+- **Standalone Prefill Scratch + Darwin `MADV_FREE_REUSABLE` / `MADV_FREE_REUSE` + 64 MiB Stripe `mlock` Retry:** steals `0` arena slots during `2048`-token prefill (`2.12 GB`), immediately reclaims scratch from macOS `phys_footprint` after prefill, and reliably wires all `7.2 GB` even right after restart.
 
-[Strata packs on Hugging Face](https://huggingface.co/strata-engine/Qwen4-35B-A3B-Strata)
+### 5. Direct-to-SSD Persistent Conversation & Subagent Prefix Cache
+- **Files:** `engine/src/program/generate.cpp`, `engine/src/program/conversation_state.cpp`, `engine/src/program/conversation_spill.cpp`
+- `ConversationSpill::put_streamed` + `spill_direct()` writes large checkpoints straight to SSD across server restarts (`6 144 MiB` persistent tier).
+- Fixed Qwen4 `root_at` boundary detection past the 15-token `Reasoning effort` header and preserved the root system-prompt checkpoint alongside the deepest turn — giving subagents **37.6× faster TTFT in RAM (`1.18 s`)** and **31.5× faster TTFT from SSD even after a full restart (`1.40 s`)**.
 
-</details>
+---
 
-<details>
-<summary><img src="docs/media/models/qwen.svg" width="22" alt="" align="middle"> &nbsp;<b>Qwen3.8-Flash-Next</b></summary>
+## Quick Start (One Command on Apple Silicon, macOS 26+)
 
-| Provider | Choices |
-| --- | --- |
-| **ISTA-DASLab · recommended** | Q2\_0, IQ2\_XS, IQ3\_XXS, IQ3\_S. [Coder: IQ1\_M](docs/MODELS.md#coder) for coding. |
-| **Unsloth** | UD-IQ4\_XS, UD-Q4\_K\_XL, UD-Q5\_K\_XL, UD-Q6\_K\_XL, Q8\_0 |
-| **Gyro · agentionai** | [Gyro-S, Gyro-M](https://huggingface.co/agentionai/Qwen3.8-Flash-Next-Gyro-GGUF). Lower memory use but slower. |
-| **Other options** | [Swift 1.5](docs/MODELS.md#swift-15), [NVFP4](docs/NVFP4.md), [OrcaRouter](docs/ORCA.md) |
+```bash
+git clone https://github.com/qoder3/Strata.git
+cd Strata
 
-[Compare sizes, memory needs and compatibility](docs/MODELS.md).
+# 1. Build Metal engine (q4_lite), download UD-IQ4_XS + PLE-Q4 + Looped v4 T=3,
+#    build trunk40.gguf + pack + STRX + RAM-tuned config.json
+./presets/qwen4-looped-metal/setup.sh
 
-</details>
+# 2. Start OpenAI-compatible server on http://127.0.0.1:10101/v1
+./presets/qwen4-looped-metal/run.sh start
 
-<details>
-<summary><img src="docs/media/models/hunyuan.svg" width="22" alt="" align="middle"> &nbsp;<b>Tencent Hy4-Flash</b></summary>
-
-| Pack | Your RAM | Graphics card |
-| --- | --- | --- |
-| **SQ-64** | 64 GiB | 8, 12 or 16 GiB |
-| **SQ-96** | 96 GiB | 8 or 12 GiB |
-| **SQ-128** | 128 GiB | 8 or 12 GiB |
-
-The number in the name is the RAM the pack is made for.
-
-[Hy4-Flash packs on Hugging Face](https://huggingface.co/strata-engine/Hy4-Flash-Strata)
-
-</details>
-
-<details>
-<summary><img src="docs/media/models/qwen.svg" width="22" alt="" align="middle"> &nbsp;<b>Qwen3.6-35B-A3B · Ornith-1.5-35B-A3B</b></summary>
-
-**Unsloth:** UD-Q4_K_XL, UD-Q6_K_XL, Q8_0. These are the currently documented packs for this model.
-
-**Ornith AI (MIT):** Q4_K_M, Q5_K_M, Q6_K, Q8_0. The same architecture and engine path as Qwen3.6-35B-A3B. Catalog entry from eSPiYa's patch.
-
-[Model guide and compatibility](docs/QWEN36.md) · [Ornith sizes and setup](docs/MODELS.md#ornith-15-35b-a3b)
-
-</details>
-
-<details>
-<summary><picture><source media="(prefers-color-scheme: dark)" srcset="docs/media/models/thinking-machines-white.png"><img src="docs/media/models/thinking-machines.png" height="22" alt="Thinking Machines" align="middle"></picture> &nbsp;<b>Inkling 2 Mini</b></summary>
-
-| Provider | Choices |
-| --- | --- |
-| **Strata** | SQ-20 (19.37 GB), SQ-15 (14.35 GB), SQ-10 (10.47 GB) |
-| **GSQ-RCO** | IQ3\_S (11.43 GB) |
-| **Unsloth** | UD-Q4\_K\_XL (17.63 GB) |
-
-SQ-20 is made for a 24 GiB graphics card, SQ-15 for 16 GiB and SQ-10 for 12 GiB. A 4 GiB card is enough to start.
-
-[Strata packs on Hugging Face](https://huggingface.co/strata-engine/Inkling-2-Mini-Strata) · [GSQ-RCO GGUF file](https://huggingface.co/ISTA-DASLab/Inkling-2-Mini-GSQ-RCO-GGUF) · [Unsloth GGUF files](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF)
-
-</details>
-
-<a id="the-other-sizes"></a>
-
-Not sure what fits? [Choose a model for your computer](docs/MODELS.md#pick-by-memory).
-
-## Install
-
-<a id="option-a-the-strata-app"></a>
-
-### Desktop app
-
-**[Download Strata for Windows, Linux or Mac →](https://github.com/Niko1221/Strata/releases/latest)**
-
-Install the app, choose a model, and start chatting. There is one installer for each system. On first start the app
-downloads the engine for your graphics card. [Help with the installer](docs/INSTALL.md#the-app).
-
-<sub>Files: `Strata-0.2.28-windows-x64-setup.exe` · `Strata-0.2.28-linux-x86_64.AppImage` · `Strata-0.2.28-macos-arm64.dmg`</sub>
-
-<p align="center">
-  <img src="docs/media/app-chat.png" width="900" alt="Strata desktop app with a chat and live code preview side by side">
-  <br><sub>Chat, files and a live preview in one window.</sub>
-</p>
-
-<a id="option-b-the-terminal-one-line"></a>
-
-### Terminal app
-
-Prefer the terminal? Install Strata, then run **`strata launch`**.
-
-<details open>
-<summary><b>Install commands</b></summary>
-
-**Linux / Mac**
-
-```sh
-curl -fsSL --connect-timeout 15 --max-time 120 https://github.com/Niko1221/Strata/releases/latest/download/install.sh -o install.sh && sh install.sh
+# 3. Check status & memory pressure
+./presets/qwen4-looped-metal/run.sh status
 ```
 
-**Windows PowerShell**
+Already have the GGUF / PLE / loop adapter on disk? Symlink them instead of re-downloading, or inspect every planned command with `--dry-run`:
 
-```powershell
-irm -TimeoutSec 120 https://github.com/Niko1221/Strata/releases/latest/download/install.ps1 | iex
+```bash
+./presets/qwen4-looped-metal/setup.sh --dry-run
 ```
 
-On Windows, open a new terminal afterwards. Then:
+For full requirements, custom `STRP` routing profiles, environment knobs, and Z-Code / OpenAI client setup, see **[presets/qwen4-looped-metal/README.md](presets/qwen4-looped-metal/README.md)**.
 
-```sh
-strata launch
-```
+---
 
-Follow the prompts to download and start a model. [Terminal guide](docs/TERMINAL_LAUNCH.md).
+## Engineering Notes: What We Tested and Intentionally Left Off
 
-</details>
+- **LoopSpec (`T=1/T=2 → T=3` self-speculative drafting):** despite `97.4%` (`T=1→3`) / `100.0%` (`T=2→3`) teacher-forced agreement, drafting is `0.67×–0.78×` slower on SSD-streamed MoE because each draft step still pays SSD misses while multi-token verification scales linearly with misses. Free suffix drafting (`--spec 2`) stays ON.
+- **Adaptive Tail-Skip (`STRATA_METAL_TAIL_SKIP`):** implemented in Split-MoE with exact renormalization, left `0.0` (lossless) by default because Qwen4's top-8 router weights are flat (`~0.08–0.18`), so safe thresholds (`0.03–0.05`) skip `< 1.6%` of misses with no latency gain.
+- **Chunked WY/UT GDN (`gdn_cprep2 + gdn_cstate2`):** wired (`STRATA_METAL_GDN_CHUNK=1`) and benchmarked at `461.6 ms` vs `212.5 ms` for `gdn_scanr_4_8` / `gdn_scanf_8` on 16-core M4 Pro (2.17× slower), so fused `gdn_scanf_8` is default.
+- **`PROMPT_CHUNK=4096` on 24 GB Mac:** `4.0 GB` standalone scratch pushes total footprint over the `18.8 GB` cap into macOS swap; `2048` (`2.12 GB`) is the swap-free sweet spot on 24 GB (`render_config.py` automatically enables `4096` on 48+ GB Macs).
 
-<p align="center">
-  <img src="docs/media/terminal-monitor.png" width="900" alt="Strata terminal app showing model activity, speed, memory and recent requests">
-  <br><sub>Watch your model and hardware while it runs.</sub>
-</p>
+---
 
-<a id="build-from-source"></a>
+## Upstream Credits & License
 
-[Build from source](docs/SOURCE_INSTALL.md) · [Docker](docs/DOCKER.md) · [Full install guide](docs/INSTALL.md)
-
-<a id="what-you-need"></a>
-
-## Hardware
-
-| Supported hardware | Guide |
-| --- | --- |
-| **NVIDIA GeForce RTX 20 / 30 / 40 / 50 series** | [NVIDIA setup](docs/INSTALL.md#what-you-need) |
-| **AMD Radeon RX 7700 / 7800 / 7900, RX 9060 / 9070, AI PRO R9700** | [AMD setup](docs/AMD_HIP.md) |
-| **AMD Radeon RX 6800 / 6900 · experimental** | [RX 6000 setup](docs/AMD_HIP.md#rdna2-gfx1030) |
-| **Intel Arc · Linux** | [Intel setup](docs/INTEL_ARC.md) |
-| **Apple Silicon · M1 or newer** | [Mac setup](docs/MAC.md) |
-| **AMD Ryzen AI Max · Strix Halo** | [Strix Halo setup](docs/STRIX_HALO.md) |
-| **NVIDIA DGX Spark · Linux** | [DGX Spark setup](docs/DGX_SPARK_LINUX.md) |
-
-<a id="using-it"></a>
-
-## Tools
-
-**Claude Code · Codex CLI · OpenCode · oh-my-pi · pi.dev · Hermes Agent · OpenClaw**, and more through the OpenAI- and Anthropic-compatible APIs.
-
-Run **`strata connect`** to see setup instructions for your tool. [Connection guide](docs/TERMINAL_LAUNCH.md#connect-your-apps-strata-connect).
-
-<a id="guides"></a>
-<a id="how-fast-is-it"></a>
-<a id="how-does-it-work"></a>
-<a id="something-went-wrong"></a>
-
-## Help
-
-[All guides](docs) · [Troubleshooting](docs/TROUBLESHOOTING.md) · [Report a bug](https://github.com/Niko1221/Strata/issues/new/choose) ·
-[Benchmarks](docs/COMMUNITY_BENCHMARKS.md) · [How it works](docs/HOW_IT_WORKS.md) · [Contribute](.github/CONTRIBUTING.md)
-
-## Sponsors of Strata
-
-<!-- Sponsor logos: one centred row with room for five, each 130 px wide. Add the next sponsor after Olares, with &nbsp;&nbsp;&nbsp;&nbsp; between two logos. -->
-<p align="center">
-  <a href="https://heylinger.com"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/media/sponsors/linger-logo-white.svg"><img src="docs/media/sponsors/linger-logo-color.svg" alt="Linger" title="Linger" width="130" align="middle"></picture></a>
-  &nbsp;&nbsp;&nbsp;&nbsp;
-  <a href="https://www.olares.com/one"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/media/sponsors/olares-logo-white.svg"><img src="docs/media/sponsors/olares-logo-color.svg" alt="Olares" title="Olares" width="130" align="middle"></picture></a>
-</p>
-
-## Support Strata
-
-**Help keep local AI open to everyone.** A GitHub sponsorship or a coffee helps fund development and testing on more hardware.
-
-<a href="https://github.com/sponsors/Niko1221"><img src="https://img.shields.io/badge/Sponsor_on_GitHub-EA4AAA?style=for-the-badge&logo=githubsponsors&logoColor=white" alt="GitHub Sponsors: sponsor Strata" height="48"></a>
-<a href="https://buymeacoffee.com/strataengine"><img src="https://cdn.buymeacoffee.com/buttons/v2/default-yellow.png" alt="Buy Me a Coffee: support Strata" height="48"></a>
-
-### Loyal supporters
-
-Thank you to everyone who supports Strata.
-
-<!-- supporters:start (generated from the public GitHub sponsors: one row per level, the biggest supporters first and largest; private sponsors are not listed) -->
-<a href="https://github.com/codeconduit-official"><img src="https://images.weserv.nl/?url=github.com/codeconduit-official.png&w=240&h=240&fit=cover&mask=circle&output=png" width="120" height="120" alt="codeconduit-official" title="codeconduit-official"></a>
-
-<a href="https://github.com/kod88vn"><img src="https://images.weserv.nl/?url=github.com/kod88vn.png&w=160&h=160&fit=cover&mask=circle&output=png" width="80" height="80" alt="kod88vn" title="kod88vn"></a>
-<a href="https://github.com/router0mail"><img src="https://images.weserv.nl/?url=github.com/router0mail.png&w=160&h=160&fit=cover&mask=circle&output=png" width="80" height="80" alt="router0mail" title="router0mail"></a>
-<a href="https://github.com/kingdonb"><img src="https://images.weserv.nl/?url=github.com/kingdonb.png&w=160&h=160&fit=cover&mask=circle&output=png" width="80" height="80" alt="kingdonb" title="kingdonb"></a>
-<a href="https://github.com/Daisame"><img src="https://images.weserv.nl/?url=github.com/Daisame.png&w=160&h=160&fit=cover&mask=circle&output=png" width="80" height="80" alt="Daisame" title="Daisame"></a>
-<a href="https://github.com/monta42"><img src="https://images.weserv.nl/?url=github.com/monta42.png&w=160&h=160&fit=cover&mask=circle&output=png" width="80" height="80" alt="monta42" title="monta42"></a>
-<a href="https://github.com/sudocarlos"><img src="https://images.weserv.nl/?url=github.com/sudocarlos.png&w=160&h=160&fit=cover&mask=circle&output=png" width="80" height="80" alt="sudocarlos" title="sudocarlos"></a>
-
-<a href="https://github.com/ryan4yin"><img src="https://images.weserv.nl/?url=github.com/ryan4yin.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="ryan4yin" title="ryan4yin"></a>
-<a href="https://github.com/themactep"><img src="https://images.weserv.nl/?url=github.com/themactep.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="themactep" title="themactep"></a>
-<a href="https://github.com/macintog"><img src="https://images.weserv.nl/?url=github.com/macintog.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="macintog" title="macintog"></a>
-<a href="https://github.com/vizv"><img src="https://images.weserv.nl/?url=github.com/vizv.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="vizv" title="vizv"></a>
-<a href="https://github.com/seoulworker"><img src="https://images.weserv.nl/?url=github.com/seoulworker.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="seoulworker" title="seoulworker"></a>
-<a href="https://github.com/jaceknoga"><img src="https://images.weserv.nl/?url=github.com/jaceknoga.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="jaceknoga" title="jaceknoga"></a>
-<a href="https://github.com/dacendale"><img src="https://images.weserv.nl/?url=github.com/dacendale.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="dacendale" title="dacendale"></a>
-<a href="https://github.com/rbravo7054"><img src="https://images.weserv.nl/?url=github.com/rbravo7054.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="rbravo7054" title="rbravo7054"></a>
-<a href="https://github.com/jackyini"><img src="https://images.weserv.nl/?url=github.com/jackyini.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="jackyini" title="jackyini"></a>
-<a href="https://github.com/moruku36"><img src="https://images.weserv.nl/?url=github.com/moruku36.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="moruku36" title="moruku36"></a>
-<a href="https://github.com/hrkgk"><img src="https://images.weserv.nl/?url=github.com/hrkgk.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="hrkgk" title="hrkgk"></a>
-<a href="https://github.com/chaitanyaprem"><img src="https://images.weserv.nl/?url=github.com/chaitanyaprem.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="chaitanyaprem" title="chaitanyaprem"></a>
-<a href="https://github.com/kazoob"><img src="https://images.weserv.nl/?url=github.com/kazoob.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="kazoob" title="kazoob"></a>
-<a href="https://github.com/ProPatte"><img src="https://images.weserv.nl/?url=github.com/ProPatte.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="ProPatte" title="ProPatte"></a>
-<!-- supporters:end -->
-
-All supporters and how to support Strata: [SUPPORTERS.md](SUPPORTERS.md)
-
-[MIT license](LICENSE) · [Credits and model licenses](docs/HOW_IT_WORKS.md#credits) · [Privacy](docs/SAFETY.md)
-
-<a id="option-c-let-your-ai-set-it-up"></a>
-
-<sub>For AI tools and automated readers: <a href="AGENTS.md">technical reference</a> · <a href="docs/AI_SETUP.md">setup instructions</a>.</sub>
-
-**Sponsorships, hardware partnerships or collaborations:** [niko.veit@outlook.com](mailto:niko.veit@outlook.com).
-
+Built on top of **[Niko1221/Strata](https://github.com/Niko1221/Strata)** (MIT License — see [LICENSE](LICENSE) and [README.upstream.md](README.upstream.md)). Model weights by [Unsloth](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF), [Strata Engine](https://huggingface.co/strata-engine/Qwen4-35B-A3B-Strata), and [sliderforthewin](https://huggingface.co/sliderforthewin/Looped-Qwen4-35B-A3B).
