@@ -42,7 +42,8 @@ struct Context::Impl {
     id<MTLCommandQueue> q;
     id<MTLCommandQueue> q2 = nil;   // run_graph_async's queue
     std::vector<id<MTLLibrary>> libs;
-    id<MTLSharedEvent> ev = nil;   // run_graph_seg's handshake timeline
+    id<MTLSharedEvent> ev = nil;       // run_graph_seg: GPU -> CPU signals ONLY
+    id<MTLSharedEvent> ev_cpu = nil;   // run_graph_seg: CPU -> GPU releases ONLY (separate event prevents GPU signal / CPU set race!)
     uint64_t ev_v = 0;
     // #6078, the GPU keep-alive.  After about a second with no command buffer, macOS lets go of the process's GPU allocations, and the
     // next command buffer waits before it starts (M5 Ultra: 0.9-1.1 s between commit and GPUStartTime; M5 Max, Q2_0, a 21-token
@@ -981,14 +982,19 @@ double Context::run_graph_seg(const std::vector<Dispatch>& ds, const std::vector
     if (fill == 2) fill_->last_ns.store(fill_now_ns(), std::memory_order_relaxed);
     @autoreleasepool {
         if (impl_->ev == nil) impl_->ev = [impl_->dev newSharedEvent];
-        id<MTLSharedEvent> ev = impl_->ev;
+        if (impl_->ev_cpu == nil) impl_->ev_cpu = [impl_->dev newSharedEvent];
+        id<MTLSharedEvent> ev_gpu = impl_->ev;
+        id<MTLSharedEvent> ev_cpu = impl_->ev_cpu;
         const uint64_t base = impl_->ev_v;
+        // Split very long cut sequences (e.g. 72 looped layers x 2 Split-MoE cuts = 144 cuts) across back-to-back
+        // command buffers (<= 48 cuts each) committed up front on the same serial queue.
+        constexpr size_t kMaxCutsPerCb = 48;
+        NSMutableArray<id<MTLCommandBuffer>>* cbs = [NSMutableArray array];
+        std::vector<size_t> cut_cb(cuts.size(), 0);
         id<MTLCommandBuffer> cb = [impl_->q commandBufferWithUnretainedReferences];
         const double t_enc0 = now_s();
-        size_t i = 0;
+        size_t i = 0, cb_cuts = 0;
         auto encoder = [&](size_t end) {
-            // an empty segment (two cuts at one index: the MoE split's second cut sits where the first one's wait
-            // is) gets no encoder at all
             if (i == end && !waits.empty()) return;
             id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
             const size_t first = i;
@@ -1002,55 +1008,53 @@ double Context::run_graph_seg(const std::vector<Dispatch>& ds, const std::vector
         for (size_t s = 0; s <= cuts.size(); ++s) {
             encoder(s < cuts.size() ? (size_t) cuts[s] : ds.size());
             if (s < cuts.size()) {
-                [cb encodeSignalEvent:ev value:base + 2 * s + 1];
-                // the work between the signal and the wait: its own encoder, run while the host takes its turn
+                cut_cb[s] = (size_t) cbs.count;
+                [cb encodeSignalEvent:ev_gpu value:base + s + 1];
                 if (!waits.empty() && waits[s] > cuts[s]) encoder((size_t) waits[s]);
-                [cb encodeWaitForEvent:ev value:base + 2 * s + 2];
+                [cb encodeWaitForEvent:ev_cpu value:base + s + 1];
+                ++cb_cuts;
+                const bool pair_done = waits.empty() || s + 1 >= cuts.size() || cuts[s + 1] > waits[s];
+                if (cb_cuts >= kMaxCutsPerCb && s + 1 < cuts.size() && pair_done) {
+                    [cbs addObject:cb];
+                    cb = [impl_->q commandBufferWithUnretainedReferences];
+                    cb_cuts = 0;
+                }
             }
         }
+        [cbs addObject:cb];
         seg_tm_.encode_ms += (now_s() - t_enc0) * 1e3;
         const double t_commit0 = now_s();
-        [cb commit];
+        for (id<MTLCommandBuffer> b in cbs) {
+            [b commit];
+            ++seg_tm_.n_cb;
+        }
         impl_->touch();
         seg_tm_.commit_ms += (now_s() - t_commit0) * 1e3;
-        ++seg_tm_.n_cb;
         seg_tm_.n_dis += ds.size();
         for (size_t s = 0; s < cuts.size(); ++s) {
-            const uint64_t want = base + 2 * s + 1;
-            // THE BUSY-WAIT, timed on its own.  It is the GPU still computing segment s, and it lies INSIDE the
-            // command buffer's GPU span - so without this split it reads as "the GPU computed", while
-            // `host_cut_ms` covers only the at_cut body below.
+            id<MTLCommandBuffer> cur_cb = cbs[cut_cb[s]];
+            const uint64_t want = base + s + 1;
             const double t_spin0 = now_s();
             if (seg_wait_event()) {
-                // A SHORT SPIN, THEN SLEEP.  The tight loop below burns a core for the whole segment, and on
-                // this chip the CPU and the GPU share the memory controller and the power budget, so a spinning
-                // core is not free to the thing it is waiting for.  Most cuts are not instant, so the spin
-                // budget is short and the common case is the sleep.
-                //
-                // The listener is created once; `notifyListener:atValue:` fires on its queue when the GPU
-                // signals, and the semaphore hands that to this thread.  The wait has a TIMEOUT and rechecks,
-                // because a command buffer that failed will never reach `want` and a plain wait would hang
-                // the engine instead of reporting the error - the status is only consulted on a timeout, so
-                // the fast path does not pay for it.
                 const double budget = spin_budget_s();
-                while (ev.signaledValue < want && now_s() - t_spin0 < budget) {}
-                if (ev.signaledValue < want) {
+                while (ev_gpu.signaledValue < want && now_s() - t_spin0 < budget) {}
+                if (ev_gpu.signaledValue < want) {
                     if (impl_->ev_listener == nil)
                         impl_->ev_listener = [[MTLSharedEventListener alloc]
                             initWithDispatchQueue:dispatch_queue_create("strata.seg", DISPATCH_QUEUE_SERIAL)];
                     dispatch_semaphore_t sem = dispatch_semaphore_create(0);
-                    [ev notifyListener:impl_->ev_listener
-                              atValue:want
-                                block:^(id<MTLSharedEvent>, uint64_t) { dispatch_semaphore_signal(sem); }];
-                    while (ev.signaledValue < want) {
+                    [ev_gpu notifyListener:impl_->ev_listener
+                                   atValue:want
+                                     block:^(id<MTLSharedEvent>, uint64_t) { dispatch_semaphore_signal(sem); }];
+                    while (ev_gpu.signaledValue < want) {
                         if (dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC)) == 0)
                             break;
-                        if (cb.status >= MTLCommandBufferStatusCompleted) break;   // failed: reported below
+                        if (cur_cb.status >= MTLCommandBufferStatusCompleted) break;
                     }
                 }
             } else {
-                while (ev.signaledValue < want) {
-                    if (cb.status >= MTLCommandBufferStatusCompleted) break;   // an error: the wait below reports it
+                while (ev_gpu.signaledValue < want) {
+                    if (cur_cb.status >= MTLCommandBufferStatusCompleted) break;
                 }
             }
             const double spin = (now_s() - t_spin0) * 1e3;
@@ -1063,25 +1067,25 @@ double Context::run_graph_seg(const std::vector<Dispatch>& ds, const std::vector
             const double cut = (now_s() - t_cut0) * 1e3;
             seg_tm_.cut_ms += cut;
             ++seg_tm_.n_cut;
-            // n_cut has already counted this cut, hence the -1: the index is this cut's position in the
-            // window, not the next one's.
             const size_t k = cut_period_ > 0 ? (seg_tm_.n_cut - 1) % (size_t) cut_period_ : s;
             if (k < (size_t) kMaxCuts) {
                 seg_tm_.spin_at[k] += spin;
                 seg_tm_.cut_at[k] += cut;
                 ++seg_tm_.n_at[k];
             }
-            ev.signaledValue = base + 2 * s + 2;
+            ev_cpu.signaledValue = want;
         }
-        impl_->ev_v = base + 2 * cuts.size() + 2;
+        impl_->ev_v = base + cuts.size();
         const double t_wait0 = now_s();
-        [cb waitUntilCompleted];
+        [cbs.lastObject waitUntilCompleted];
         seg_tm_.wait_ms += (now_s() - t_wait0) * 1e3;
-        if (cb.status != MTLCommandBufferStatusCompleted) {
-            std::fprintf(stderr, "mtl: command buffer failed: %s\n", [[cb.error localizedDescription] UTF8String]);
-            std::exit(5);
+        for (id<MTLCommandBuffer> b in cbs) {
+            if (b.status != MTLCommandBufferStatusCompleted) {
+                std::fprintf(stderr, "mtl: command buffer failed: %s\n", [[b.error localizedDescription] UTF8String]);
+                std::exit(5);
+            }
         }
-        const double gpu = cb.GPUEndTime - cb.GPUStartTime;
+        const double gpu = cbs.lastObject.GPUEndTime - cbs.firstObject.GPUStartTime;
         seg_tm_.gpu_ms += gpu * 1e3;
         return gpu;
     }

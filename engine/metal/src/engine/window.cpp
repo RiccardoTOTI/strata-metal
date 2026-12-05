@@ -139,7 +139,7 @@ constexpr size_t HIST_B = (size_t) 4 * G_CONV * 3;                              
 constexpr size_t PLEH_B = (size_t) 4 * strata::kernels::NG_HIST * G_HCD;        // PLE history
 constexpr size_t TAIL_B = (size_t) 4 * 4 * G_ID;                                // indexer raw tail (4 cells)
 constexpr size_t DEAD_B = (size_t) 4 * G_ID;                                    // indexer tail-block key
-constexpr int P_MAXE = 128, P_GEXP = 16, P_GSTART = P_GEXP + P_MAXE, P_ETOK = P_GSTART + P_MAXE + 4,
+constexpr int P_NG = 0, P_MAXE = 128, P_GEXP = 16, P_GSTART = P_GEXP + P_MAXE, P_ETOK = P_GSTART + P_MAXE + 4,
               P_EW = P_ETOK + P_MAXE, P_TOKENT = P_EW + P_MAXE, P_INTS = P_TOKENT + P_MAXE, P_IGU = 4, P_IDN = 8;
 struct GemvArgs { uint32_t n_in, n_out, n_tok, row_bytes, x_stride, y_stride; };
 struct GrArgs { uint32_t n_embd, hc, hc_lr, n_tok, apply; float eps; };
@@ -486,7 +486,7 @@ private:
     int64_t n_vocab_ = 0;
     float eps_ = 1e-6f;
     // buffers
-    mtl::Buffer R_, bo_, inj_[2], xn_, lo_, qkv_, z_, al_, be_, yg_, logits_, ids_, wts_, plan_, h_, ye_, gsh_, ush_,
+    mtl::Buffer R_, bo_, inj_[2], xn_, lo_, qkv_, z_, al_, be_, yg_, logits_, ids_, wts_, plan_, plan_b_, h_, ye_, gsh_, ush_,
         ysh_, sg_, qfull_, kcur_, vcur_, iqr_, ikr_, qcur_, qidx_, scores_, qids_, part_, cs_, lm_, apv_, api_, tokout_,
         emb_, pkey_, pval_, qkvL_, alL_, beL_, zL_, ydump_, keyn_, qn_, gated_, normW_, pleHist_;
     Act XA_, XF_, XY_, XQ_, XH_, XE_;
@@ -585,7 +585,9 @@ private:
     struct Cached {
         std::vector<mtl::Dispatch> ds;
         std::vector<int> cuts;                  // SSD streaming: the segment ends (one per layer, before its experts)
+        std::vector<int> waits;                 // Split-MoE: delayed GPU waits overlapping shared + resident experts with SSD
         std::vector<int> cut_l;                 // the physical layer of each cut (a looped core visits its layers again)
+        std::vector<int8_t> cut_role;           // 0: whole at_layer, 1: begin_layer + split plan, 2: finish_layer
         std::vector<std::pair<int, int>> qsa;   // (dispatch, kind): 0 QsaArgs n_tok = T, 1 the merge (MAXT), 2 the scores
     };
     std::map<int, Cached> wcache_;
@@ -594,7 +596,14 @@ private:
     // ---- SSD streaming (stream.h): the dense weights in W_, the routed experts in the arena
     std::unique_ptr<ExpertStream> st_;
     bool stream_ = false, st_pred_ = false;
+    bool split_moe_ = false;               // STRATA_METAL_SPLIT_MOE=1 (default on): resident + shared expert overlap SSD reads
+    float tail_skip_ = 0.0f;               // STRATA_METAL_TAIL_SKIP=tau (default 0 = off): skip missed tail experts with w < tau
+    float tail_keep_min_ = 0.85f;          // STRATA_METAL_TAIL_KEEP_MIN: minimum resident weight sum to allow tail skip
+    uint64_t tail_skipped_ = 0;            // cumulative missed tail experts skipped
     std::vector<int>* cuts_ = nullptr;
+    std::vector<int>* cut_wait_ = nullptr;
+    std::vector<int8_t>* cut_role_ = nullptr;
+    const std::vector<int8_t>* run_cut_role_ = nullptr;
     mtl::Buffer predL_, predL2_;     // 48 x MAXT x 512: layer l + 1's (l + 2's) router logits from layer l's FFN input
     int seg_T_ = 0;
     bool stream_arena(std::string& err);
@@ -618,6 +627,9 @@ public:
     void stream_report(FILE* f) const {
         if (!st_) return;
         st_->report(f);
+        if (tail_skipped_ > 0)
+            std::fprintf(f, "stream tail-skip        %llu missed tail experts skipped (tau=%.3f, min_res=%.2f)\n",
+                         (unsigned long long) tail_skipped_, tail_skip_, tail_keep_min_);
         for (int t = 1; t <= MAXT; ++t)
             if (win_n_[t])
                 std::fprintf(f, "stream windows T=%d     %d (%s): %.2f ms each (GPU incl. the host's turns %.2f ms)\n", t, win_n_[t],
@@ -629,11 +641,124 @@ public:
     int win_n_[MAXT + 1] = {};
     double win_ms_[MAXT + 1] = {}, win_gpu_[MAXT + 1] = {};
     void at_cut(int s) {
+        const int8_t role = (run_cut_role_ && (size_t) s < run_cut_role_->size()) ? (*run_cut_role_)[(size_t) s] : 0;
+        if (role == 2) {
+            st_->finish_layer();
+            return;
+        }
         const int l = (run_cut_l_ && (size_t) s < run_cut_l_->size()) ? (*run_cut_l_)[(size_t) s] : s;   // (looped: the cut's physical layer)
-        const int next_l = (run_cut_l_ && (size_t) (s + 1) < run_cut_l_->size()) ? (*run_cut_l_)[(size_t) (s + 1)] : (l + 1);
-        st_->at_layer(l, seg_T_, TOPK, cut_ids_ ? cut_ids_ : ids_.as<int32_t>(),
-                      st_pred_ && !cut_ids_ ? predL_.as<float>() + (size_t) l * MAXT * 512 : nullptr,
-                      predL2_.ptr && !cut_ids_ ? predL2_.as<float>() + (size_t) l * MAXT * 512 : nullptr, next_l);
+        const size_t next_s = (size_t) s + (role == 1 ? 2u : 1u);
+        const int next_l = (run_cut_l_ && next_s < run_cut_l_->size()) ? (*run_cut_l_)[next_s] : (l + 1);
+        const float* p1 = st_pred_ && !cut_ids_ ? predL_.as<float>() + (size_t) l * MAXT * 512 : nullptr;
+        const float* p2 = predL2_.ptr && !cut_ids_ ? predL2_.as<float>() + (size_t) l * MAXT * 512 : nullptr;
+        if (role == 0) {
+            st_->at_layer(l, seg_T_, TOPK, cut_ids_ ? cut_ids_ : ids_.as<int32_t>(), p1, p2, next_l);
+            return;
+        }
+        // role == 1 (Split-MoE decode): begin_layer() submits any SSD misses without waiting, then partitions plan_
+        // into resident groups (plan_, run immediately on GPU) and pending groups (plan_b_, run after finish_layer()).
+        // With tail_skip_ == 0 this is 100% bit-exact with role == 0.
+        const int T = seg_T_, K = TOPK, N_ent = T * K;
+        const int32_t* raw_ids = ids_.as<int32_t>();
+        const float* raw_wts = wts_.as<float>();
+        int32_t eff_ids[MAXT * 16];
+        float eff_wts[MAXT * 16];
+        bool skipped[MAXT * 16] = {};
+        int first_res_k[MAXT];
+        for (int i = 0; i < N_ent; ++i) { eff_ids[i] = raw_ids[i]; eff_wts[i] = raw_wts[i]; }
+        if (tail_skip_ > 0.0f && T <= MAXT) {
+            for (int t = 0; t < T; ++t) {
+                float res_sum = 0.0f;
+                int fk = -1;
+                for (int k = 0; k < K; ++k) {
+                    const int e = raw_ids[t * K + k];
+                    if (e >= 0 && st_->slot_of(l, e) >= 0) {
+                        res_sum += raw_wts[t * K + k];
+                        if (fk < 0) fk = k;
+                    }
+                }
+                first_res_k[t] = fk;
+                if (fk >= 0 && res_sum >= tail_keep_min_) {
+                    float kept_sum = 0.0f;
+                    int n_skip = 0;
+                    for (int k = 0; k < K; ++k) {
+                        const int idx = t * K + k;
+                        const int e = raw_ids[idx];
+                        if (e >= 0 && st_->slot_of(l, e) < 0 && raw_wts[idx] < tail_skip_) {
+                            skipped[idx] = true;
+                            eff_ids[idx] = -1;
+                            ++n_skip;
+                            ++tail_skipped_;
+                        } else {
+                            kept_sum += raw_wts[idx];
+                        }
+                    }
+                    if (n_skip > 0 && kept_sum > 1e-6f) {
+                        const float inv = 1.0f / kept_sum;
+                        for (int k = 0; k < K; ++k)
+                            if (!skipped[t * K + k]) eff_wts[t * K + k] = raw_wts[t * K + k] * inv;
+                        // Pointing all n_skip skipped slots to first_res_k adds ye[fk] (1 + n_skip) times in moe_combine;
+                        // dividing its weight by (1 + n_skip) yields the exact renormalized sum with zero stale ye_ reads.
+                        eff_wts[t * K + fk] /= (float) (1 + n_skip);
+                    }
+                }
+            }
+        }
+        st_->begin_layer(l, T, K, eff_ids, p1, p2, next_l);
+        int* pa = plan_.as<int>();
+        int* pb = plan_b_.as<int>();
+        const int gx_gu = pa[P_IGU], gx_dn = pa[P_IDN];
+        // Collect unique active experts and partition into resident (A) vs pending (B).
+        int exps_a[MAXT * 16], exps_b[MAXT * 16];
+        int na = 0, nb = 0;
+        for (int i = 0; i < N_ent; ++i) {
+            const int e = eff_ids[i];
+            if (e < 0) continue;
+            bool pend = st_->pending(l, e);
+            int* arr = pend ? exps_b : exps_a;
+            int& cnt = pend ? nb : na;
+            bool dup = false;
+            for (int j = 0; j < cnt; ++j) if (arr[j] == e) { dup = true; break; }
+            if (!dup) arr[cnt++] = e;
+        }
+        int oe = 0;
+        for (int ga = 0; ga < na; ++ga) {
+            const int e = exps_a[ga];
+            pa[P_GEXP + ga] = e;
+            pa[P_GSTART + ga] = oe;
+            for (int i = 0; i < N_ent; ++i)
+                if (eff_ids[i] == e) {
+                    pa[P_ETOK + oe] = i / K;
+                    std::memcpy(&pa[P_EW + oe], &eff_wts[i], 4);
+                    pa[P_TOKENT + i] = oe;
+                    ++oe;
+                }
+        }
+        pa[P_GSTART + na] = oe;
+        pa[P_NG] = na;
+        pa[P_IGU] = gx_gu; pa[P_IGU + 1] = na; pa[P_IGU + 2] = 1;
+        pa[P_IDN] = gx_dn; pa[P_IDN + 1] = na; pa[P_IDN + 2] = 1;
+        for (int gb = 0; gb < nb; ++gb) {
+            const int e = exps_b[gb];
+            pb[P_GEXP + gb] = e;
+            pb[P_GSTART + gb] = oe;
+            for (int i = 0; i < N_ent; ++i)
+                if (eff_ids[i] == e) {
+                    pb[P_ETOK + oe] = i / K;
+                    std::memcpy(&pb[P_EW + oe], &eff_wts[i], 4);
+                    pa[P_TOKENT + i] = oe;
+                    ++oe;
+                }
+        }
+        pb[P_GSTART + nb] = oe;
+        pb[P_NG] = nb;
+        pb[P_IGU] = gx_gu; pb[P_IGU + 1] = nb; pb[P_IGU + 2] = 1;
+        pb[P_IDN] = gx_dn; pb[P_IDN + 1] = nb; pb[P_IDN + 2] = 1;
+        if (tail_skip_ > 0.0f && T <= MAXT) {
+            for (int t = 0; t < T; ++t)
+                for (int k = 0; k < K; ++k)
+                    if (skipped[t * K + k]) pa[P_TOKENT + t * K + k] = pa[P_TOKENT + t * K + first_res_k[t]];
+        }
     }
 private:
     std::vector<float> ple_hist_;    // NG_HIST x hc_dim normalized rows, row-fastest
@@ -962,7 +1087,7 @@ bool Window::init(const strata::core::ModelGeometry& g, strata::core::SessionSta
     R_ = A(4 * MAXT * HC * N); bo_ = A(4 * MAXT * N); inj_[0] = A(4 * MAXT * HC); inj_[1] = A(4 * MAXT * HC);
     xn_ = A(4 * MAXT * HC * N); lo_ = A(4 * MAXT * LR); qkv_ = A(4 * MAXT * G_CONV); z_ = A(4 * MAXT * G_ZV);
     al_ = A(4 * MAXT * G_HV); be_ = A(4 * MAXT * G_HV); yg_ = A(4 * MAXT * G_ZV); logits_ = A(4 * MAXT * 512);
-    ids_ = A(4 * MAXT * TOPK); wts_ = A(4 * MAXT * TOPK); plan_ = A(4 * P_INTS); h_ = A(4 * MAXT * TOPK * NFF);
+    ids_ = A(4 * MAXT * TOPK); wts_ = A(4 * MAXT * TOPK); plan_ = A(4 * P_INTS); plan_b_ = A(4 * P_INTS); h_ = A(4 * MAXT * TOPK * NFF);
     ye_ = A(4 * MAXT * TOPK * N); gsh_ = A(4 * MAXT * NFF); ush_ = A(4 * MAXT * NFF); ysh_ = A(4 * MAXT * N);
     sg_ = A(4 * MAXT * 4); qfull_ = A(4 * MAXT * G_QFULL); kcur_ = A(4 * MAXT * G_KV); vcur_ = A(4 * MAXT * G_KV);
     iqr_ = A(4 * MAXT * G_IQR); ikr_ = A(4 * MAXT * G_ID); qcur_ = A(4 * MAXT * G_QOUT); qidx_ = A(4 * MAXT * G_IH * G_ID);
@@ -1159,6 +1284,14 @@ bool Window::init(const strata::core::ModelGeometry& g, strata::core::SessionSta
         if (hc_q8_)
             for (const auto& kv : q8off_) skip.push_back(kv.first);
         if (!st_->load_dense(f_, *cx_, skip, W_, err)) return false;
+        const char* esm = std::getenv("STRATA_METAL_SPLIT_MOE");
+        split_moe_ = !sx_on_ && !(esm && *esm && std::atoi(esm) == 0);
+        if (const char* ets = std::getenv("STRATA_METAL_TAIL_SKIP"); ets && *ets) {
+            tail_skip_ = std::max(0.0f, std::min(0.25f, (float) std::atof(ets)));
+            if (tail_skip_ > 0.0f) split_moe_ = true;   // tail-skip runs inside the role-1 plan builder
+        }
+        if (const char* etk = std::getenv("STRATA_METAL_TAIL_KEEP_MIN"); etk && *etk)
+            tail_keep_min_ = std::max(0.50f, std::min(0.99f, (float) std::atof(etk)));
         const char* e = std::getenv("STRATA_METAL_PREFETCH");
         st_pred_ = !(e && std::atoi(e) <= 0);
         if (st_pred_) predL_ = A(4 * (size_t) G_NL * MAXT * 512);
@@ -1520,13 +1653,20 @@ void Window::layer(std::vector<mtl::Dispatch>& ds, int l, int ntok, int64_t pos0
             nb_ = true;
         }
     }
-    gemv(ds, T(b + "ffn_gate_shexp.weight"), XF_, gsh_, NFF, ntok);
-    nb_ = true;
-    gemv(ds, T(b + "ffn_up_shexp.weight"), XF_, ush_, NFF, ntok);
-    nb_ = true;
-    gemv(ds, T(b + "ffn_gate_inp_shexp.weight"), XF_, sg_, 1, ntok);
-    loop_lora(ds, l, kShGate, XF_.b, N, gsh_, 0, NFF, ntok);
-    loop_lora(ds, l, kShUp, XF_.b, N, ush_, 0, NFF, ntok);
+    // Under Split-MoE overlap, defer the entire shared expert (gate/up/gate_inp/swiglu/down) into [Cut 1, Wait 1)
+    // so moe_route signals the host ~0.25 ms earlier and NVMe reads overlap BOTH the full shared expert and all resident experts!
+    const bool sh_after_cut = stream_ && split_moe_ && cuts_ && cut_wait_ && cut_role_ && !sx_on_ && !had_dn(l);
+    if (!sh_after_cut) {
+        gemv(ds, T(b + "ffn_gate_shexp.weight"), XF_, gsh_, NFF, ntok);
+        nb_ = true;
+        gemv(ds, T(b + "ffn_up_shexp.weight"), XF_, ush_, NFF, ntok);
+        nb_ = true;
+        gemv(ds, T(b + "ffn_gate_inp_shexp.weight"), XF_, sg_, 1, ntok);
+        loop_lora(ds, l, kShGate, XF_.b, N, gsh_, 0, NFF, ntok);
+        loop_lora(ds, l, kShUp, XF_.b, N, ush_, 0, NFF, ntok);
+    } else {
+        nb_ = false;   // moe_route must wait for ffn_gate_inp (logits_)
+    }
     if (sx_on_) {
         // Qwen4 .strata routed experts: the router (moe_route: ids_ / wts_), the shared expert as in the GGUF path, then q4m_moe.metal
         MoeArgs a{};
@@ -1675,7 +1815,7 @@ void Window::layer(std::vector<mtl::Dispatch>& ds, int l, int ntok, int64_t pos0
         r.args = {mtl::Arg::B(logits_), mtl::Arg::B(ids_), mtl::Arg::B(wts_), mtl::Arg::B(plan_), mtl::Arg::V(a)};
         r.tg[0] = 512;
         push(ds, r);
-        {
+        if (!sh_after_cut) {
             GlueArgs ga{NFF, MAXT, N, TOPK};
             mtl::Dispatch d;
             d.p = P(lib_, "swiglu_prep", x16c(), x16k("swiglu_prep"));
@@ -1712,13 +1852,6 @@ void Window::layer(std::vector<mtl::Dispatch>& ds, int l, int ntok, int64_t pos0
         g.tg[0] = 32 * gs;
         g.indirect = &plan_;
         g.ind_off = P_IGU * 4;
-        if (cuts_) cuts_->push_back((int) ds.size());   // the host's turn: this layer's experts put in place
-        if (cut_l_) cut_l_->push_back(l);
-        push(ds, g);
-        nb_ = true;
-        gemv(ds, T(b + "ffn_down_shexp.weight"), XH_, ysh_, N, ntok);
-        loop_lora(ds, l, kShDown, XH_.b, NFF, ysh_, 0, N, ntok);
-        if (hd) had_rows(ds, lib_, "d:", h_, 0, h_, 0, ntok * TOPK, NFF, hsh_.handle ? &hsh_ : nullptr, false);   // H h, in place
         mtl::Dispatch dd;
         dd.p = m16 ? P(lib_, dnn, {}, dnn) : P(lib_, dnn, ac, dnn + ak);
         dd.args = {mtl::Arg::B(EW, ebase), mtl::Arg::B(h_), mtl::Arg::B(ye_), mtl::Arg::B(plan_), mtl::Arg::V(a), mtl::Arg::B(h_)};
@@ -1729,7 +1862,70 @@ void Window::layer(std::vector<mtl::Dispatch>& ds, int l, int ntok, int64_t pos0
         dd.tg[0] = 32 * ds_;
         dd.indirect = &plan_;
         dd.ind_off = P_IDN * 4;
-        push(ds, dd);
+        if (sh_after_cut) {
+            // Split-MoE overlap:
+            //   Cut 1 (role=1): signal right after moe_route -> GPU runs ENTIRE shared expert (gate/up/gate_inp/swiglu/down)
+            //                   while CPU runs begin_layer() + splits plan_ (resident) / plan_b_ (pending).
+            //   Cut 2 (role=2): signal at wait1 -> GPU runs all resident experts (plan_) while CPU runs finish_layer()
+            //                   waiting for any 1-2 NVMe misses -> then GPU runs pending experts (plan_b_, grid.y=0 if none).
+            cuts_->push_back((int) ds.size());
+            if (cut_l_) cut_l_->push_back(l);
+            cut_role_->push_back(1);
+            nb_ = false;
+            gemv(ds, T(b + "ffn_gate_shexp.weight"), XF_, gsh_, NFF, ntok);
+            nb_ = true;
+            gemv(ds, T(b + "ffn_up_shexp.weight"), XF_, ush_, NFF, ntok);
+            nb_ = true;
+            gemv(ds, T(b + "ffn_gate_inp_shexp.weight"), XF_, sg_, 1, ntok);
+            loop_lora(ds, l, kShGate, XF_.b, N, gsh_, 0, NFF, ntok);
+            loop_lora(ds, l, kShUp, XF_.b, N, ush_, 0, NFF, ntok);
+            {
+                GlueArgs ga{NFF, MAXT, N, TOPK};
+                mtl::Dispatch d;
+                d.p = P(lib_, "swiglu_prep", x16c(), x16k("swiglu_prep"));
+                d.args = {mtl::Arg::B(gsh_), mtl::Arg::B(ush_), mtl::Arg::B(XH_.b), mtl::Arg::V(ga)};
+                d.grid[0] = NFF / 16;
+                d.grid[1] = ntok;
+                d.tg[0] = 16;
+                nb_ = false;
+                push(ds, d);
+            }
+            nb_ = false;
+            gemv(ds, T(b + "ffn_down_shexp.weight"), XH_, ysh_, N, ntok);
+            loop_lora(ds, l, kShDown, XH_.b, NFF, ysh_, 0, N, ntok);
+            const int wait1 = (int) ds.size();
+            cut_wait_->push_back(wait1);
+            cuts_->push_back(wait1);
+            if (cut_l_) cut_l_->push_back(l);
+            cut_role_->push_back(2);
+            nb_ = false;
+            push(ds, g);    // resident moe_gu(plan_)
+            nb_ = false;
+            push(ds, dd);   // resident moe_down(plan_)
+            cut_wait_->push_back((int) ds.size());
+            mtl::Dispatch gb = g;
+            gb.args[3] = mtl::Arg::B(plan_b_);
+            gb.indirect = &plan_b_;
+            nb_ = false;
+            push(ds, gb);   // pending moe_gu(plan_b_)
+            mtl::Dispatch ddb = dd;
+            ddb.args[3] = mtl::Arg::B(plan_b_);
+            ddb.indirect = &plan_b_;
+            nb_ = false;
+            push(ds, ddb);  // pending moe_down(plan_b_)
+            nb_ = false;
+        } else {
+            if (cuts_) cuts_->push_back((int) ds.size());   // the host's turn: this layer's experts put in place
+            if (cut_l_) cut_l_->push_back(l);
+            if (cut_role_) cut_role_->push_back(0);
+            if (cut_wait_) cut_wait_->push_back((int) ds.size());
+            push(ds, g);
+            nb_ = true;
+            gemv(ds, T(b + "ffn_down_shexp.weight"), XH_, ysh_, N, ntok);
+            loop_lora(ds, l, kShDown, XH_.b, NFF, ysh_, 0, N, ntok);
+            if (hd) had_rows(ds, lib_, "d:", h_, 0, h_, 0, ntok * TOPK, NFF, hsh_.handle ? &hsh_ : nullptr, false);   // H h, in place
+            push(ds, dd);
+        }
     }
     if (!sx_on_) {
         GlueArgs a{N, (uint32_t) ntok, N, TOPK};
@@ -1886,10 +2082,11 @@ bool Window::run(int Tn, const int32_t* tokens, int64_t pos0, bool head, int32_t
     if (stream_ && !st_->ready() && !stream_arena(err)) return false;
     Cached& cw = wcache_[key];
     rec_ = &cw.qsa;
-    f16_enc_ = metal_f16() && head && !stream_ && !rows_;   // decode windows of one resident sequence: not the prompt's,
-                                                            // not streaming, not batch slots
+    f16_enc_ = metal_f16() && head && !rows_;   // dense GEMVs + LM head on fp16 path (m16 routed Q2_0 stays !stream_)
     cuts_ = stream_ ? &cw.cuts : nullptr;
-    cut_l_ = stream_ && lp_ ? &cw.cut_l : nullptr;
+    cut_wait_ = stream_ && split_moe_ ? &cw.waits : nullptr;
+    cut_role_ = stream_ && split_moe_ ? &cw.cut_role : nullptr;
+    cut_l_ = stream_ && (lp_ || split_moe_) ? &cw.cut_l : nullptr;
     std::vector<mtl::Dispatch>& ds = cw.ds;
     nb_ = false;
     if (fold_n > 0) fold(ds, fold_n, 1 - hp_);   // the last window's commit (hp_ already turned)
@@ -1960,6 +2157,8 @@ bool Window::run(int Tn, const int32_t* tokens, int64_t pos0, bool head, int32_t
     rec_ = nullptr;
     f16_enc_ = false;
     cuts_ = nullptr;
+    cut_wait_ = nullptr;
+    cut_role_ = nullptr;
     cut_l_ = nullptr;
     seg_T_ = Tn;
     const double r0 = now_ms();
@@ -2023,8 +2222,12 @@ bool Window::finish_rows(int Tn, const int32_t* tokens, int32_t* out, double t0)
 double Window::run_ds(Cached& c) {
     if (!stream_) return cx_->run_graph(c.ds);
     run_cut_l_ = c.cut_l.empty() ? nullptr : &c.cut_l;
-    const double r = cx_->run_graph_seg(c.ds, c.cuts, [](void* u, int s) { ((Window*) u)->at_cut(s); }, this);
+    run_cut_role_ = c.cut_role.empty() ? nullptr : &c.cut_role;
+    const double r = c.waits.empty()
+        ? cx_->run_graph_seg(c.ds, c.cuts, [](void* u, int s) { ((Window*) u)->at_cut(s); }, this)
+        : cx_->run_graph_seg(c.ds, c.cuts, c.waits, [](void* u, int s) { ((Window*) u)->at_cut(s); }, this);
     run_cut_l_ = nullptr;
+    run_cut_role_ = nullptr;
     return r;
 }
 
@@ -2154,6 +2357,18 @@ bool Window::stream_arena(std::string& err) {
                      footprint_plan(am, (double) st_->arena_used_bytes()).total / gb, cap / gb,
                      pm1.footprint > cap ? " - OVER THE CAP" : "");
     }
+    if (const char* esf = std::getenv("STRATA_METAL_SEG_FILL"); esf && *esf) {
+        const int fm = std::string(esf) == "always" ? 2 : (std::string(esf) == "cut" ? 1 : 0);
+        if (fm > 0) {
+            const std::string ferr = cx_->set_seg_fill(fm);
+            std::fprintf(stderr, "strata metal stream: GPU seg filler %s%s\n", esf,
+                         ferr.empty() ? "" : (" (failed: " + ferr + ")").c_str());
+        }
+    }
+    if (split_moe_ || tail_skip_ > 0.0f)
+        std::fprintf(stderr, "strata metal stream: Split-MoE overlap %s, adaptive tail-skip %.3f (min_res=%.2f)%s\n",
+                     split_moe_ ? "ON" : "off", tail_skip_, tail_keep_min_,
+                     metal_f16() ? ", F16 dense GEMV ON" : "");
     g_stream_window = this;
     std::atexit(stream_atexit);
     return true;
