@@ -426,6 +426,11 @@ private:
     const std::vector<int>* run_cut_l_ = nullptr;   // running: the same, read by at_cut
     bool loop_open(std::string& err);
     void loop_ensure_rows(int rows);
+    void loop_shrink_rows();
+    int loop_next_layer(int l) const;
+    void loop_prompt_run(std::vector<mtl::Dispatch>& ds, const mtl::Buffer& Rbuf, int nT,
+                         const std::function<void(int)>& run_layer,
+                         const std::function<void(int)>& materialize, bool& pending);
     int loop_gi(int l) const;
     int loop_qi(int l) const;
     std::vector<std::pair<int, int>> gdn_slots() const;
@@ -605,7 +610,10 @@ public:
     bool prompt_gemm_init(std::string& err);
     bool prompt_chunk(const int32_t* tokens, int Tn, int64_t pos0, std::string& err);
     int prompt_chunk_rows() const;
-    void prompt_region(bool hold) { if (stream_ && st_ && st_->ready()) st_->hold_region(hold); }
+    void prompt_region(bool hold) {
+        if (stream_ && st_ && st_->ready()) st_->hold_region(hold);
+        if (!hold && lp_) loop_shrink_rows();
+    }
     void stream_report(FILE* f) const {
         if (!st_) return;
         st_->report(f);
@@ -617,9 +625,11 @@ public:
     int win_n_[MAXT + 1] = {};
     double win_ms_[MAXT + 1] = {}, win_gpu_[MAXT + 1] = {};
     void at_cut(int s) {
-        if (run_cut_l_ && (size_t) s < run_cut_l_->size()) s = (*run_cut_l_)[(size_t) s];   // (looped: the cut's physical layer)
-        st_->at_layer(s, seg_T_, TOPK, cut_ids_ ? cut_ids_ : ids_.as<int32_t>(), st_pred_ && !cut_ids_ ? predL_.as<float>() + (size_t) s * MAXT * 512 : nullptr,
-                      predL2_.ptr && !cut_ids_ ? predL2_.as<float>() + (size_t) s * MAXT * 512 : nullptr);
+        const int l = (run_cut_l_ && (size_t) s < run_cut_l_->size()) ? (*run_cut_l_)[(size_t) s] : s;   // (looped: the cut's physical layer)
+        const int next_l = (run_cut_l_ && (size_t) (s + 1) < run_cut_l_->size()) ? (*run_cut_l_)[(size_t) (s + 1)] : (l + 1);
+        st_->at_layer(l, seg_T_, TOPK, cut_ids_ ? cut_ids_ : ids_.as<int32_t>(),
+                      st_pred_ && !cut_ids_ ? predL_.as<float>() + (size_t) l * MAXT * 512 : nullptr,
+                      predL2_.ptr && !cut_ids_ ? predL2_.as<float>() + (size_t) l * MAXT * 512 : nullptr, next_l);
     }
 private:
     std::vector<float> ple_hist_;    // NG_HIST x hc_dim normalized rows, row-fastest
@@ -1492,16 +1502,19 @@ void Window::layer(std::vector<mtl::Dispatch>& ds, int l, int ntok, int64_t pos0
     gemv(ds, trt, XF_, logits_, 512, ntok);
     nb_ = true;
     if (loop_has(l, kMoeGate)) loop_lora(ds, l, kMoeGate, XF_.b, N, logits_, 0, 512, ntok);   // before the top-k reads the logits
-    if (stream_ && st_pred_ && l + 1 < G_NL) {   // the next layer's routing guessed from this layer's FFN input
-        nb_ = true;   // beside the router GEMV
-        gemv(ds, T("blk." + std::to_string(l + 1) + ".ffn_gate_inp.weight"), XF_, predL_, 512, ntok,
-             (size_t) l * MAXT * 512 * 4);
-        if (predL2_.ptr && l + 2 < G_NL) {
-            nb_ = true;
-            gemv(ds, T("blk." + std::to_string(l + 2) + ".ffn_gate_inp.weight"), XF_, predL2_, 512, ntok,
+    if (stream_ && st_pred_) {   // the next layer's routing guessed from this layer's FFN input
+        const int nl_pred = loop_next_layer(l);
+        if (nl_pred >= 0 && nl_pred < G_NL) {
+            nb_ = true;   // beside the router GEMV
+            gemv(ds, T("blk." + std::to_string(nl_pred) + ".ffn_gate_inp.weight"), XF_, predL_, 512, ntok,
                  (size_t) l * MAXT * 512 * 4);
+            if (predL2_.ptr && !lp_ && l + 2 < G_NL) {
+                nb_ = true;
+                gemv(ds, T("blk." + std::to_string(l + 2) + ".ffn_gate_inp.weight"), XF_, predL2_, 512, ntok,
+                     (size_t) l * MAXT * 512 * 4);
+            }
+            nb_ = true;
         }
-        nb_ = true;
     }
     gemv(ds, T(b + "ffn_gate_shexp.weight"), XF_, gsh_, NFF, ntok);
     nb_ = true;
@@ -2650,9 +2663,9 @@ namespace { strata::core::QsaState* g_draft_state = nullptr; }   // the drafter'
 
 static void bind_qsa(strata::core::QsaState& st, const mtl::Buffer& kq, const mtl::Buffer& vq, const mtl::Buffer& ksc,
                      const mtl::Buffer& vsc, const mtl::Buffer* pooled, const mtl::Buffer* tail, const mtl::Buffer* dead,
-                     int64_t cells) {
+                     int64_t cells, bool kv_v4 = false) {
     const int64_t page = strata::kernels::qsa_real_shapes().page_size;
-    st.kv_int8 = true; st.kv_q4 = false; st.kv_hybrid = false; st.kv_rot = false;
+    st.kv_int8 = true; st.kv_q4 = false; st.kv_hybrid = false; st.kv_metal_v4 = kv_v4; st.kv_rot = false;
     st.k_q = (int8_t*) kq.ptr; st.v_q = (int8_t*) vq.ptr;
     st.k_scale = (uint16_t*) ksc.ptr; st.v_scale = (uint16_t*) vsc.ptr;
     st.k_pool = nullptr; st.v_pool = nullptr;
@@ -2666,11 +2679,23 @@ static void bind_qsa(strata::core::QsaState& st, const mtl::Buffer& kq, const mt
 
 void Window::bind_session(strata::core::SessionState& ss) {
     if (!ss.qsa_states) return;
-    const int64_t n = ss.qsa_alloc, o = ss.qsa_ord0;
-    if (n != (int64_t) (G_NL / G_QI) || o != 0) return;   // a carved session: not this window's whole model (the looped core's extra slots stay the window's own)
-    for (int64_t j = 0; j < n; ++j)
-        bind_qsa(ss.qsa_states[(size_t) (o + j)], kq_[(size_t) j], vq_[(size_t) j], ksc_[(size_t) j], vsc_[(size_t) j],
-                 &pooled_[(size_t) j], &tail_[(size_t) j], &dead_[(size_t) j], max_cells_);
+    const int64_t base_q = (int64_t) (G_NL / G_QI);
+    if (ss.qsa_ord0 != 0 || (ss.qsa_alloc != base_q && ss.qsa_alloc != (int64_t) kq_.size())) return;   // a carved session: not this window's whole model
+    if ((int64_t) kq_.size() > ss.qsa_alloc) {
+        auto* grown = new strata::core::QsaState[kq_.size()]();
+        for (int64_t j = 0; j < ss.qsa_alloc; ++j) grown[j] = ss.qsa_states[j];
+        for (size_t j = (size_t) ss.qsa_alloc; j < kq_.size(); ++j) {
+            grown[j] = ss.qsa_states[0];
+            grown[j].owns_rope = false;
+        }
+        delete[] ss.qsa_states;
+        ss.qsa_states = grown;
+        ss.qsa_alloc = (int64_t) kq_.size();
+    }
+    if ((int64_t) gst_.size() > ss.gdn_alloc) ss.gdn_alloc = (int64_t) gst_.size();
+    for (size_t j = 0; j < kq_.size(); ++j)
+        bind_qsa(ss.qsa_states[j], kq_[j], vq_[j], ksc_[j], vsc_[j],
+                 &pooled_[j], &tail_[j], &dead_[j], max_cells_, kv_v4_);
 }
 
 void Window::bind_draft(strata::core::QsaState& st) {
@@ -3489,6 +3514,7 @@ bool Window::prompt_gemm_init(std::string& err) {
         if (region == nullptr) { err = "metal prompt: no arena region for the prompt buffers"; return false; }
     }
     make();
+    if (lp_) loop_ensure_rows(C);
     pg_ = pg.release();
     std::fprintf(stderr, "strata metal: prompts on the matrix units in chunks of %d (experts %s, QSA %s, matmul2d layout %s; "
                          "%.2f GB of buffers%s)\n", C, p.gu_v3 ? "v3" : "v2", p.flash ? "flash" : "v1", p.k4 ? "K4" : "other",
@@ -3538,7 +3564,7 @@ bool Window::prompt_chunk(const int32_t* tokens, int Tn, int64_t pos0, std::stri
         if (!ss.ple.table->gather_batch(rows.data(), (size_t) T, p.emb.as<float>(), err)) return false;
     }
     std::vector<mtl::Dispatch> ds;
-    std::vector<int> cuts;
+    std::vector<int> cuts, cut_l;
     nb_ = false;
     auto D = [&](const mtl::Pipeline* pp, std::vector<mtl::Arg> a, uint32_t gx, uint32_t gy, uint32_t tg, uint32_t gz = 1) {
         mtl::Dispatch d;
@@ -3601,11 +3627,21 @@ bool Window::prompt_chunk(const int32_t* tokens, int Tn, int64_t pos0, std::stri
     }
     const int MB = (int) max_cells_ / 4 + 2;
     (void) MB;
-    for (int l = 0; l < G_NL; ++l) {
+    bool pending = false;
+    auto pg_materialize = [&](int l) {
+        if (!pending) return;
+        const std::string wn = l + 1 < G_NL ? "blk." + std::to_string(l + 1) + ".hc_attn_norm.weight" : "output_hc_norm.weight";
+        GrArgs a{N, HC, LR, (uint32_t) T, 1u, eps_};
+        nb_ = false;
+        D(P(lib_, "gr_norm", {}, "gr_norm"), {mtl::Arg::B(p.R), mtl::Arg::B(p.bo), mtl::Arg::B(p.inj[ci]),
+                                              mtl::Arg::B(W_, TN(wn).offset), mtl::Arg::B(p.YE), mtl::Arg::V(a)}, HC, T, 256);
+        pending = false;
+    };
+    auto run_layer = [&](int l) {
         const std::string b = "blk." + std::to_string(l) + ".";
-        hc_read(b + "hc_attn", l > 0 && !(l == 1 && ple_on_));
+        hc_read(b + "hc_attn", pending);
         if (l % 4 != 3) {
-            const int gi = l - l / 4;
+            const int gi = loop_gi(l);
             dq(TN(b + "attn_qkv.weight"), p.Wqkv);
             dq(TN(b + "attn_gate.weight"), p.Wz);
             dq(TN(b + "ssm_alpha.weight"), p.Wal);
@@ -3628,7 +3664,7 @@ bool Window::prompt_chunk(const int32_t* tokens, int Tn, int64_t pos0, std::stri
                                        mtl::Arg::B(p.ygh), mtl::Arg::B(p.yg), mtl::Arg::V(ga)}, G_HV, T, 128);
             gemm(p.ygh, p.Wout, p.bo, T, N, G_ZV);
         } else {
-            const int qi = l / 4;
+            const int qi = loop_qi(l);
             dq(TN(b + "attn_q.weight"), p.Wq);
             dq(TN(b + "attn_k.weight"), p.Wk);
             dq(TN(b + "attn_v.weight"), p.Wv);
@@ -3745,7 +3781,7 @@ bool Window::prompt_chunk(const int32_t* tokens, int Tn, int64_t pos0, std::stri
         arena_args(gu);
         gu.indirect = &p.meta;
         gu.ind_off = 2 * 4;
-        if (stream_) cuts.push_back((int) ds.size());   // the host's turn: this layer's experts put in place
+        if (stream_) { cuts.push_back((int) ds.size()); cut_l.push_back(l); }   // the host's turn: this layer's experts put in place
         push(ds, gu);
         if (hd) had_rows_ind(ds, p.lib, "pg:", p.HS, p.meta);
         mtl::Dispatch dn;
@@ -3773,7 +3809,8 @@ bool Window::prompt_chunk(const int32_t* tokens, int Tn, int64_t pos0, std::stri
         const uint32_t oa[2] = {(uint32_t) T, N};
         D(PP(p.lib, "moe_out"), {mtl::Arg::B(p.yr), mtl::Arg::B(p.ys), mtl::Arg::B(p.sgv), mtl::Arg::B(p.bo), mtl::Arg::V(oa)},
           (T * N + 255) / 256, 1, 256);
-        if (taps_on_ && tap_slot_[l] >= 0) tap_dispatch(ds, l, p.R, p.bo, p.inj[ci], tap_pro_buf(std::max(p.MT, T) + MAXT), T);   // DFlash2
+        if (taps_on_ && tap_slot_[l] >= 0 && loop_tap_here(l)) tap_dispatch(ds, l, p.R, p.bo, p.inj[ci], tap_pro_buf(std::max(p.MT, T) + MAXT), T);   // DFlash2
+        pending = true;
         if (l == 0 && ple_on_) {
             // layer 0's FFN write applied to R, then the PLE block (as the window, for T rows)
             const gguf::Tensor& tn = TN("blk.1.hc_attn_norm.weight");
@@ -3793,12 +3830,14 @@ bool Window::prompt_chunk(const int32_t* tokens, int Tn, int64_t pos0, std::stri
             D(P(lple_, "ple_conv_add", {}, "ple_conv_add"),
               {mtl::Arg::B(pleHist_), mtl::Arg::B(p.normW), kw_arg(), mtl::Arg::B(p.gated),
                mtl::Arg::B(p.R), mtl::Arg::V(pl)}, HC * N / 256, T, 256);
+            pending = false;
         }
-    }
+    };
+    loop_prompt_run(ds, p.R, T, run_layer, pg_materialize, pending);
     // the last layer's write applied to R (the draft layer's K/V read the final residual rows)
     {
         const gguf::Tensor& tn = TN("output_hc_norm.weight");
-        GrArgs a{N, HC, LR, (uint32_t) T, 1u, eps_};
+        GrArgs a{N, HC, LR, (uint32_t) T, pending ? 1u : 0u, eps_};
         D(P(lib_, "gr_norm", {}, "gr_norm"), {mtl::Arg::B(p.R), mtl::Arg::B(p.bo), mtl::Arg::B(p.inj[ci]), mtl::Arg::B(W_, tn.offset),
                                               mtl::Arg::B(p.YE), mtl::Arg::V(a)}, HC, T, 256);
     }
@@ -3825,7 +3864,9 @@ bool Window::prompt_chunk(const int32_t* tokens, int Tn, int64_t pos0, std::stri
     if (stream_) {
         seg_T_ = T;
         cut_ids_ = p.ids.as<int32_t>();
+        run_cut_l_ = cut_l.empty() ? nullptr : &cut_l;
         cx_->run_graph_seg(ds, cuts, [](void* u, int s) { ((Window*) u)->at_cut(s); }, this);
+        run_cut_l_ = nullptr;
         cut_ids_ = nullptr;
     } else {
         cx_->run_graph(ds);

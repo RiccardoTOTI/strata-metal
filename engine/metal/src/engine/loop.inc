@@ -443,6 +443,55 @@ void Window::loop_ensure_rows(int rows) {
     L.rows_cap = rows;
 }
 
+void Window::loop_shrink_rows() {
+    if (!lp_ || lp_->rows_cap <= MAXT) return;
+    LoopA& L = *lp_;
+    cx_->free(L.anchor); cx_->free(L.mprev); cx_->free(L.ns); cx_->free(L.na);
+    cx_->free(L.rms); cx_->free(L.rms_ns); cx_->free(L.rms_d); cx_->free(L.tmp);
+    L.rows_cap = 0;
+    loop_ensure_rows(MAXT);
+}
+
+int Window::loop_next_layer(int l) const {
+    if (lp_ && l == lp_->core_end - 1 && pass_ + 1 < lp_->T) return lp_->core_start;
+    return l + 1;
+}
+
+void Window::loop_prompt_run(std::vector<mtl::Dispatch>& ds, const mtl::Buffer& Rbuf, int nT,
+                             const std::function<void(int)>& run_layer,
+                             const std::function<void(int)>& materialize, bool& pending) {
+    if (!lp_) {
+        pass_ = 0;
+        for (int l = 0; l < G_NL; ++l) run_layer(l);
+        return;
+    }
+    LoopA& L = *lp_;
+    loop_ensure_rows(nT);
+    ds.reserve(5000);
+    pass_ = 0;
+    for (int l = 0; l < L.core_end; ++l) {
+        run_layer(l);
+        if (l == L.core_start - 1) { materialize(l); nb_ = false; loop_copy(ds, Rbuf, L.anchor, nT); }
+    }
+    materialize(L.core_end - 1);
+    for (int pass = 1; pass < L.T; ++pass) {
+        nb_ = false;
+        loop_copy(ds, Rbuf, L.mprev, nT);
+        pass_ = pass;
+        for (int l = L.core_start; l < L.core_end; ++l) {
+            if (l == L.core_start) { nb_ = false; loop_entry_on(ds, Rbuf, pass, nT); }
+            nb_ = false;
+            loop_mixer_on(ds, Rbuf, pass, l - L.core_start, nT);
+            nb_ = false;
+            pending = false;
+            run_layer(l);
+            materialize(l);
+        }
+    }
+    pass_ = 0;
+    for (int l = L.core_end; l < G_NL; ++l) run_layer(l);
+}
+
 // the GDN / QSA state index of layer l on pass pass_ (extra passes: the slots after the model's own)
 int Window::loop_gi(int l) const {
     const int base = l - l / G_QI;

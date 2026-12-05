@@ -68,7 +68,7 @@ bool layout(const QsaState& st, const ModelGeometry& g, int64_t upto, bool index
 #else
     const int fp8 = 0;
 #endif
-    l = {(st.kv_hybrid ? 3 : qsa_kv_format(st)) + rotated + fp8, cells, pooled, s.page_size, 0, 0, 0, 0, 0};
+    l = {(st.kv_hybrid ? 3 : st.kv_metal_v4 ? 4 : qsa_kv_format(st)) + rotated + fp8, cells, pooled, s.page_size, 0, 0, 0, 0, 0};
     using conversation_detail::product;
     if (!product(l.data, {(uint64_t) cells, (uint64_t) g.n_head_kv, per}) ||
         !product(l.scales, {(uint64_t) cells, (uint64_t) g.n_head_kv,
@@ -86,6 +86,11 @@ bool layout(const QsaState& st, const ModelGeometry& g, int64_t upto, bool index
             return false;
         }
         l.value_scales = 0;
+    } else if (st.kv_metal_v4) {
+        if (!product(l.value_data, {(uint64_t) cells, (uint64_t) g.n_head_kv, (uint64_t) (g.head_dim / 2)})) {
+            error = "conversation snapshot: metal K8V4 V byte count overflow";
+            return false;
+        }
     }
     return true;
 }

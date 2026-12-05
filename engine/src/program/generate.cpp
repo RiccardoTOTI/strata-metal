@@ -5575,9 +5575,6 @@ int main(int argc, char** argv) {
 #if defined(STRATA_GPU_METAL)  // loop-metal
     if (!o.loop_adapter.empty()) {
         if (o.batch > 0) { std::fprintf(stderr, "strata generate: --loop-adapter does not run --batch slots yet\n"); return 2; }
-        // the looped core's extra K/V and GDN slots live only in the window: a parked conversation would come back without them
-        if (o.conversation_cache_mib != 0) std::fprintf(stderr, "strata generate: --loop-adapter: conversation cache off\n");
-        o.conversation_cache_mib = 0;
         strata::metal_engine::loop_coda_set(o.loop_coda.c_str());
         strata::metal_engine::loop_adapter_set(o.loop_adapter.c_str(), o.loop_passes);
     }

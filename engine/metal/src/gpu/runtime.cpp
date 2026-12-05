@@ -341,6 +341,8 @@ uint64_t purge_device_allocations(size_t min_bytes) {
         if (a.buf) {
             r.rs->removeAllocation(a.buf);
             a.buf->setPurgeableState(MTL::PurgeableStateEmpty);
+            r.by_cpu.erase((uintptr_t) a.cpu);
+            a.cpu = nullptr;
             a.buf->release();
             a.buf = nullptr;
         }

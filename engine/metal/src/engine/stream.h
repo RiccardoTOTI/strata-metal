@@ -86,14 +86,14 @@ public:
     // The host's turn at layer l: ids = the window's T x topk routed ids; pred = T x 512 router logits of layer l + 1
     // computed from this layer's FFN input (nullptr: no read-ahead).
     // pred2: layer l + 2's, from the same input (STRATA_METAL_PREFETCH2 = its top-k, 0 = off)
-    void at_layer(int l, int T, int topk, const int32_t* ids, const float* pred, const float* pred2 = nullptr);
+    void at_layer(int l, int T, int topk, const int32_t* ids, const float* pred, const float* pred2 = nullptr, int next_l = -1);
     int ahead2() const { return pre_k2_; }
     // at_layer in two halves (the MoE split): begin_layer looks the window's experts up, pins them, submits
     // the misses and returns WITHOUT waiting; pending(l, e) then says whether expert e is one this layer still has
     // to wait for (its slot is assigned, its bytes are not there yet - slot_code_of() gives where they will be);
     // finish_layer() waits for exactly those and then issues the read-ahead.  at_layer(...) is begin_layer(...) +
     // finish_layer(), so a caller that does not split is unchanged.
-    void begin_layer(int l, int T, int topk, const int32_t* ids, const float* pred, const float* pred2 = nullptr);
+    void begin_layer(int l, int T, int topk, const int32_t* ids, const float* pred, const float* pred2 = nullptr, int next_l = -1);
     void finish_layer();
     bool pending(int l, int e) const;
     // the smap value expert e of ordinal l has, or will have once its read completes (~0 when it has no slot)
@@ -238,7 +238,7 @@ private:
     int fence_lag_ = 0;  // set_fence_lag
     bool prefetch_ = true, fake_ = false, pre_mru_ = false, ahead_early_ = false;
     // begin_layer -> finish_layer
-    int pend_l_ = -1, pend_T_ = 0;
+    int pend_l_ = -1, pend_T_ = 0, pend_next_l_ = -1;
     bool pend_prompt_ = false, pend_fake_ = false, pend_any_miss_ = false, pend_ahead_now_ = false;
     const float* pend_pred_ = nullptr;
     const float* pend_pred2_ = nullptr;

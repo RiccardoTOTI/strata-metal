@@ -149,6 +149,9 @@ bool conversation_session_sizes(const ModelGeometry& g, const SessionState& ss, 
     const int64_t x_qsa = strata::kernels::loop_extra_qsa_slots(0, g.n_layers, g.qsa_interval);
     if (ss.gdn_alloc < 0 || ss.gdn_alloc > n_gdn + x_gdn || ss.qsa_ord0 < 0 || ss.qsa_alloc < 0 ||
         ss.qsa_ord0 > n_qsa || ss.qsa_alloc > n_qsa + x_qsa - ss.qsa_ord0)
+#elif defined(STRATA_GPU_METAL)
+    // Metal's looped core (loop.inc) extends ss.gdn_alloc and ss.qsa_alloc in Window::bind_session()
+    if (ss.gdn_alloc < 0 || ss.qsa_ord0 < 0 || ss.qsa_alloc < 0 || ss.qsa_ord0 > n_qsa)
 #else
     if (ss.gdn_alloc < 0 || ss.gdn_alloc > n_gdn || ss.qsa_ord0 < 0 || ss.qsa_alloc < 0 ||
         ss.qsa_ord0 > n_qsa || ss.qsa_alloc > n_qsa - ss.qsa_ord0)

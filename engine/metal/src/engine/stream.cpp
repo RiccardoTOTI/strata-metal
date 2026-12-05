@@ -711,8 +711,8 @@ void ExpertStream::default_read_ahead(int k) {
     prefetch_ = pre_k_ > 0;
 }
 
-void ExpertStream::at_layer(int l, int T, int topk, const int32_t* ids, const float* pred, const float* pred2) {
-    begin_layer(l, T, topk, ids, pred, pred2);
+void ExpertStream::at_layer(int l, int T, int topk, const int32_t* ids, const float* pred, const float* pred2, int next_l) {
+    begin_layer(l, T, topk, ids, pred, pred2, next_l);
     finish_layer();
 }
 
@@ -722,7 +722,7 @@ bool ExpertStream::pending(int l, int e) const {
     return s >= 0 && std::find(pend_wait_.begin(), pend_wait_.end(), s) != pend_wait_.end();
 }
 
-void ExpertStream::begin_layer(int l, int T, int topk, const int32_t* ids, const float* pred, const float* pred2) {
+void ExpertStream::begin_layer(int l, int T, int topk, const int32_t* ids, const float* pred, const float* pred2, int next_l) {
     const double t0 = now_ms();
     const bool prompt = T > 8;   // a prompt chunk (the GEMM path): nearly every expert of the layer is used
     mode_ = prompt ? 2 : 1;
@@ -739,6 +739,7 @@ void ExpertStream::begin_layer(int l, int T, int topk, const int32_t* ids, const
     }
     pend_l_ = l;
     pend_T_ = T;
+    pend_next_l_ = next_l >= 0 ? next_l : l + 1;
     pend_prompt_ = prompt;
     pend_fake_ = fake_;
     pend_pred_ = pred;
@@ -756,11 +757,12 @@ void ExpertStream::begin_layer(int l, int T, int topk, const int32_t* ids, const
     bool& any_miss = pend_any_miss_;   // the wait includes a read the demand path started itself (not only late read-aheads)
     {
         std::lock_guard<std::mutex> g(mu_);
-        // read-aheads of this layer (or older) that were not started and are not wanted: dropped (the slot goes free)
+        // read-aheads of this layer (or older, or any non-matching layer when only 1-layer prefetch is active) that were not started and are not wanted: dropped (the slot goes free)
         {
             std::vector<int> drop;
             for (const Job& j : pre_q_) {
-                if (j.layer > l || slots_[(size_t) j.slot].state.load() != 1) continue;
+                if (slots_[(size_t) j.slot].state.load() != 1) continue;
+                if (!prompt && pre_k2_ > 0 && j.layer > l) continue;
                 if (!(j.layer == l && used[j.e]) && std::find(drop.begin(), drop.end(), j.slot) == drop.end()) drop.push_back(j.slot);
             }
             for (int s : drop) cancel_slot(s);
@@ -805,7 +807,7 @@ void ExpertStream::begin_layer(int l, int T, int topk, const int32_t* ids, const
     const bool ahead_now = ahead_early_ && !prompt;
     pend_ahead_now_ = ahead_now;
     if (ahead_now) {
-        if (prefetch_ && pred && l + 1 < nl_) ahead(l + 1, T, pred, pre_k_);
+        if (prefetch_ && pred && pend_next_l_ >= 0 && pend_next_l_ < nl_) ahead(pend_next_l_, T, pred, pre_k_);
         if (pre_k2_ > 0 && pred2 && l + 2 < nl_) ahead(l + 2, T, pred2, pre_k2_);
     }
     if (!wait.empty()) cv_.notify_all();   // the reads start now; finish_layer waits for them
@@ -814,12 +816,13 @@ void ExpertStream::begin_layer(int l, int T, int topk, const int32_t* ids, const
 
 void ExpertStream::finish_layer() {
     const double t0 = now_ms();
-    const int l = pend_l_, T = pend_T_;
+    const int l = pend_l_, T = pend_T_, next_l = pend_next_l_;
     const bool prompt = pend_prompt_, ahead_now = pend_ahead_now_, any_miss = pend_any_miss_;
     const float* pred = pend_pred_;
     const float* pred2 = pend_pred2_;
     std::vector<int>& wait = pend_wait_;
     pend_l_ = -1;
+    pend_next_l_ = -1;
     if (l < 0 || pend_fake_) return;
     if (!wait.empty()) {
         const double tw = now_ms();
@@ -840,10 +843,10 @@ void ExpertStream::finish_layer() {
     if (prompt) {
         // a chunk uses nearly all of the next layer's experts: every one not in the arena is streamed in behind this
         // layer's compute, into the LRU tail (the decode-hot experts stay)
-        if (l + 1 < nl_) {
+        if (next_l >= 0 && next_l < nl_) {
             bool any = false;
             std::lock_guard<std::mutex> g(mu_);
-            const int ln = l + 1;
+            const int ln = next_l;
             for (int e = 0; e < ne_; ++e) {
                 if (where_[(size_t) (ln * NE + e)] >= 0) continue;
                 const int s = victim(lay_[(size_t) ln].cls);
@@ -858,9 +861,9 @@ void ExpertStream::finish_layer() {
         (prompt ? p_host_ms_ : host_ms_) += now_ms() - t0;
         return;
     }
-    // read-ahead: layer l + 1 (each token's top pre_k_ of the predicted router logits), then layer l + 2 (top pre_k2_)
+    // read-ahead: next layer (each token's top pre_k_ of the predicted router logits), then layer l + 2 (top pre_k2_)
     if (!ahead_now) {
-        if (prefetch_ && pred && l + 1 < nl_) ahead(l + 1, T, pred, pre_k_);
+        if (prefetch_ && pred && next_l >= 0 && next_l < nl_) ahead(next_l, T, pred, pre_k_);
         if (pre_k2_ > 0 && pred2 && l + 2 < nl_) ahead(l + 2, T, pred2, pre_k2_);
     }
     host_ms_ += now_ms() - t0;
