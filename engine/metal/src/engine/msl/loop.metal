@@ -156,3 +156,68 @@ kernel void loop_copy(device const float* src [[buffer(0)]], device float* dst [
     const uint i = tg * LTG + tid;
     if (i < n) dst[i] = src[i];
 }
+
+// ---- Open-Channel Pure-Recurrence v4 (sliderforthewin/Looped-Qwen4-35B-A3B, s_hat rms_match + delta_rms_match) ----
+// delta[t, j] = sum_r tmp[t, r] * B[j, r]                          grid (ceil(hc_dim / 256), n_tok)
+kernel void loop_delta_b(device const float* tmp [[buffer(0)]], device const float* b [[buffer(1)]],
+                         device float* delta [[buffer(2)]], constant HcArgs& p [[buffer(3)]],
+                         uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
+    const uint j = tg.x * LTG + tid, t = tg.y;
+    if (j >= p.hc_dim) return;
+    device const float* tr = tmp + t * p.rank;
+    device const float* br = b + (size_t) j * p.rank;
+    float d = 0.0f;
+    for (uint r = 0; r < p.rank; ++r) d += tr[r] * br[r];
+    delta[(size_t) t * p.hc_dim + j] = d;
+}
+
+// out_rms[t, c] = sqrt(mean_i x[t, c, i]^2 + eps)                  grid (hc, n_tok)
+kernel void loop_stream_rms(device const float* x [[buffer(0)]], device float* out_rms [[buffer(1)]],
+                            constant HcArgs& p [[buffer(2)]],
+                            uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
+    threadgroup float sm[8];
+    const uint c = tg.x, t = tg.y;
+    const size_t base = ((size_t) t * p.hc + c) * p.n_embd;
+    float s = 0.0f;
+    for (uint i = tid; i < p.n_embd; i += LTG) { const float v = x[base + i]; s += v * v; }
+    s = tg_sum(s, sm, tid);
+    if (tid == 0) out_rms[t * p.hc + c] = sqrt(s / (float) p.n_embd + p.eps);
+}
+
+// v4 WorkspaceEntry blend: bit 0 = s_hat rms_match, bit 1 = delta rms_match   grid (ceil(hc_dim / 256), n_tok)
+kernel void loop_ws_blend_v4(device const float* anchor [[buffer(0)]], device const float* ns [[buffer(1)]],
+                             device const float* delta [[buffer(2)]], device const float* rms_a [[buffer(3)]],
+                             device const float* rms_ns [[buffer(4)]], device const float* rms_d [[buffer(5)]],
+                             device const float* gs [[buffer(6)]], device const float* gm [[buffer(7)]],
+                             device float* R [[buffer(8)]], constant HcArgs& p [[buffer(9)]],
+                             constant uint& rms_mode [[buffer(10)]],
+                             uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
+    const uint j = tg.x * LTG + tid, t = tg.y;
+    if (j >= p.hc_dim) return;
+    const uint c = j / p.n_embd;
+    const size_t idx = (size_t) t * p.hc_dim + j;
+    const uint sc = t * p.hc + c;
+    const float ra = rms_a[sc];
+    const float s_scale = (rms_mode & 1u) ? (ra / rms_ns[sc]) : ra;
+    const float d_scale = (rms_mode & 2u) ? (ra / rms_d[sc]) : 1.0f;
+    const float av = anchor[idx];
+    const float s_hat = ns[idx] * s_scale;
+    R[idx] = av + gs[j] * (s_hat - av) + gm[j] * (delta[idx] * d_scale);
+}
+
+// v4 CrossPassMixer blend: bit 1 = delta rms_match                 grid (ceil(hc_dim / 256), n_tok)
+kernel void loop_mix_blend_v4(device const float* x [[buffer(0)]], device const float* delta [[buffer(1)]],
+                              device const float* rms_x [[buffer(2)]], device const float* rms_d [[buffer(3)]],
+                              device const float* g [[buffer(4)]], device const float* dk [[buffer(5)]],
+                              device float* R [[buffer(6)]], constant HcArgs& p [[buffer(7)]],
+                              constant uint& rms_mode [[buffer(8)]],
+                              uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
+    const uint j = tg.x * LTG + tid, t = tg.y;
+    if (j >= p.hc_dim) return;
+    const uint c = j / p.n_embd;
+    const size_t idx = (size_t) t * p.hc_dim + j;
+    const uint sc = t * p.hc + c;
+    const float d_scale = (rms_mode & 2u) ? (rms_x[sc] / rms_d[sc]) : 1.0f;
+    const float xv = x[idx];
+    R[idx] = xv + dk[j] * xv + g[j] * (delta[idx] * d_scale);
+}

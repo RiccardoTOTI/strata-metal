@@ -65,6 +65,8 @@ struct Window::LoopA {
     // block outputs, mixer R = x + sigmoid(gate) * up(silu(down(rms(m_prev - x) * (1 + norm)))), the entry of an extra pass is the anchor,
     // the coda LoRA delta is scaled by cd_omega[layer] from the first </think> on
     bool dual = false;
+    bool v4 = false;                       // mlx_serve_looped_qwen4_exp_v1 (Open-Channel Pure-Recurrence v4, sparse mixers + rms_match)
+    uint32_t rms_mode = 0;                 // bit 0: s_hat rms_match; bit 1: delta rms_match
     std::vector<float> cd;                 // meta.cd_omega, one per coda layer
     mtl::Buffer flag;                      // [MAXT] the window rows' after-</think> flags (1 / 0)
     int64_t close_pos = INT64_MAX;         // the position of the first </think> token of the sequence in the KV (INT64_MAX: none yet)
@@ -72,7 +74,7 @@ struct Window::LoopA {
     float alpha = kLoopDefAlpha;
     bool per_pass = true;
     int ngc = 0, nqc = 0;                  // GDN / QSA layers in the core
-    int entry_rank = 0, mixer_rank = 0, hooks = 0;
+    int entry_rank = 0, mixer_rank = 0, hooks = 0, active_mixers = 0;
     int lib = -1;
     mtl::Buffer W;                         // every weight (FP32), the offsets below index it (bytes)
     struct Lora { size_t a = 0, b = 0; uint32_t in = 0, out = 0, rank = 0; };
@@ -80,10 +82,10 @@ struct Window::LoopA {
     static int64_t key(int pass, int l, int t) { return ((int64_t) pass * 256 + l) * kLoopT + t; }
     size_t we_ns = 0, we_na = 0, we_a = 0, we_b = 0;
     std::vector<size_t> we_gs, we_gm;      // per extra pass [hc_dim] (gs tanh-folded)
-    struct Mix { size_t norm = 0, a = 0, b = 0; std::vector<size_t> g, dk; };
+    struct Mix { bool active = true; size_t norm = 0, a = 0, b = 0; std::vector<size_t> g, dk; };
     std::vector<Mix> mix;                  // per core step
     // scratch: the anchor (core input on pass 0), m_prev (core output of the last pass), the entry's normed rows
-    mtl::Buffer anchor, mprev, ns, na, rms, tmp;
+    mtl::Buffer anchor, mprev, ns, na, rms, rms_ns, rms_d, tmp;
     const Lora* find(int pass, int l, int t) const {
         auto it = lora.find(key(pass, l, t));
         return it == lora.end() ? nullptr : &it->second;
@@ -103,8 +105,8 @@ bool Window::loop_open(std::string& err) {
     auto lp = std::make_unique<LoopA>();
     LoopA& L = *lp;
     L.T = g_loop_passes > 0 ? g_loop_passes : kLoopDefaultPasses;
-    if (L.T < 2 || L.T > kLoopMaxPasses) { err = "loop adapter: --loop-passes must be 2.." + std::to_string(kLoopMaxPasses); return false; }
     L.core_start = kLoopDefCoreStart; L.core_end = kLoopDefCoreEnd; L.coda = kLoopDefCodaLayers;
+    L.v4 = sf.tensors.count("workspace_entry.entry_a_t") != 0;
     {
         std::string jp = g_loop_path;
         const size_t dot = jp.rfind(".safetensors");
@@ -119,9 +121,21 @@ bool Window::loop_open(std::string& err) {
             if (loop_json_num(js, "lora_alpha", v)) L.alpha = (float) v;
             if (loop_json_num(js, "t_max", v)) L.t_max = (int) v;
             if (loop_json_num(js, "per_pass_conditioning", v)) L.per_pass = v != 0;
-            if (!loop_json_str_is(js, "mode", "gated_workspace")) { err = "loop adapter: only mode gated_workspace is implemented"; return false; }
+            if (L.v4) {
+                if (g_loop_passes <= 0 && loop_json_num(js, "num_passes", v)) L.T = (int) v;
+                bool s_hat_rms = loop_json_str_is(js, "s_hat_mode", "rms_match");
+                double drm = 1.0;
+                loop_json_num(js, "delta_rms_match", drm);
+                L.rms_mode = (s_hat_rms ? 1u : 0u) | (drm != 0.0 ? 2u : 0u);
+            } else {
+                if (!loop_json_str_is(js, "mode", "gated_workspace")) { err = "loop adapter: only mode gated_workspace is implemented"; return false; }
+            }
+        } else if (L.v4) {
+            L.core_start = 12; L.core_end = 28; L.coda = 0; L.rms_mode = 3u;
+            if (g_loop_passes <= 0) L.T = 3;
         }
     }
+    if (L.T < 2 || L.T > kLoopMaxPasses) { err = "loop adapter: --loop-passes must be 2.." + std::to_string(kLoopMaxPasses); return false; }
     L.dual = sf.tensors.count("meta.cd_omega") != 0;
     if (L.dual) {   // the owner's file: core L12..27, coda L28..39 (its metadata says the same), at most T = 3 (core_lora.pass_1 / pass_2)
         L.core_start = 12; L.core_end = 28; L.coda = 12;
@@ -221,6 +235,79 @@ bool Window::loop_open(std::string& err) {
             }
         if (!need("meta.cd_omega", L.cd, L.coda)) return false;
         for (float& v : L.cd) v = std::min(1.0f, std::max(0.0f, v));
+        L.active_mixers = core_len;
+    } else if (L.v4) {
+        // Open-Channel Pure-Recurrence v4 (sliderforthewin/Looped-Qwen4-35B-A3B, mlx_serve_looped_qwen4_exp_v1):
+        // zero-centered (1+w) norms, transposed *_a_t / *_b_t matrices, tanh gates, sparse mixers, zero layer LoRAs.
+        auto transpose_2d = [](const std::vector<float>& src, int64_t rows, int64_t cols) {
+            std::vector<float> dst((size_t) (rows * cols));
+            for (int64_t r = 0; r < rows; ++r)
+                for (int64_t c = 0; c < cols; ++c)
+                    dst[(size_t) (c * rows + r)] = src[(size_t) (r * cols + c)];
+            return dst;
+        };
+        std::vector<float> nsw, naw, eat, ebt;
+        std::vector<int64_t> sa, sb;
+        if (!need("workspace_entry.norm_s.weight", nsw, HD) || !need("workspace_entry.norm_a.weight", naw, HD)) return false;
+        for (float& v : nsw) v += 1.0f;
+        for (float& v : naw) v += 1.0f;
+        if (!get("workspace_entry.entry_a_t", eat, &sa) || sa.size() != 2 || sa[0] != 2 * HD || sa[1] > kLoopMaxRank) {
+            err = "loop adapter: workspace_entry.entry_a_t missing or of the wrong shape"; return false;
+        }
+        L.entry_rank = (int) sa[1];
+        if (!get("workspace_entry.entry_b_t", ebt, &sb) || sb.size() != 2 || sb[0] != L.entry_rank || sb[1] != HD) {
+            err = "loop adapter: workspace_entry.entry_b_t missing or of the wrong shape"; return false;
+        }
+        L.we_ns = put(nsw);
+        L.we_na = put(naw);
+        L.we_a = put(transpose_2d(eat, 2 * HD, L.entry_rank));
+        L.we_b = put(transpose_2d(ebt, L.entry_rank, HD));
+        for (int p = 1; p < L.T; ++p) {
+            std::vector<float> gs, gm;
+            const std::string ep = "pass." + std::to_string(p) + ".workspace_entry.";
+            if (!need(ep + "gs_tanh", gs, HD) || !need(ep + "gm", gm, HD)) return false;
+            for (float& x : gm) x = std::tanh(x);
+            L.we_gs.push_back(put(gs));
+            L.we_gm.push_back(put(gm));
+        }
+        const int core_len = L.core_end - L.core_start;
+        for (int i = 0; i < core_len; ++i) {
+            const int lid = L.core_start + i;
+            const std::string mp = "mixer." + std::to_string(lid) + ".";
+            if (sf.tensors.count(mp + "norm.weight") == 0) {
+                LoopA::Mix empty;
+                empty.active = false;
+                L.mix.push_back(std::move(empty));
+                continue;
+            }
+            std::vector<float> nw, mat, mbt;
+            std::vector<int64_t> sma, smb;
+            if (!need(mp + "norm.weight", nw, HD)) return false;
+            for (float& v : nw) v += 1.0f;
+            if (!get(mp + "mix_a_t", mat, &sma) || sma.size() != 2 || sma[0] != HD || sma[1] > kLoopMaxRank) {
+                err = "loop adapter: " + mp + "mix_a_t missing or of the wrong shape"; return false;
+            }
+            L.mixer_rank = (int) sma[1];
+            if (!get(mp + "mix_b_t", mbt, &smb) || smb.size() != 2 || smb[0] != L.mixer_rank || smb[1] != HD) {
+                err = "loop adapter: " + mp + "mix_b_t missing or of the wrong shape"; return false;
+            }
+            LoopA::Mix m;
+            m.active = true;
+            m.norm = put(nw);
+            m.a = put(transpose_2d(mat, HD, L.mixer_rank));
+            m.b = put(transpose_2d(mbt, L.mixer_rank, HD));
+            for (int p = 1; p < L.T; ++p) {
+                std::vector<float> gm, opdk;
+                const std::string pp = "pass." + std::to_string(p) + ".mixer." + std::to_string(lid) + ".";
+                if (!need(pp + "gamma", gm, HD) || !need(pp + "one_plus_dkappa", opdk, HD)) return false;
+                for (float& x : gm) x = std::tanh(x);
+                for (float& x : opdk) x = std::tanh(x - 1.0f);
+                m.g.push_back(put(gm));
+                m.dk.push_back(put(opdk));
+            }
+            L.mix.push_back(std::move(m));
+            ++L.active_mixers;
+        }
     } else {
     // 1. the workspace entry
     {
@@ -262,6 +349,7 @@ bool Window::loop_open(std::string& err) {
             m.dk.push_back(put(d));
         }
         L.mix.push_back(std::move(m));
+        ++L.active_mixers;
     }
     // 3. the LoRAs: B scaled by alpha / rank and the per-pass rank gate (1 + pass_delta + rem_delta)
     auto add_lora = [&](const std::string& pfx, int pass, int l, int t, int p_idx, int rem_idx) -> bool {
@@ -316,17 +404,25 @@ bool Window::loop_open(std::string& err) {
             return false;
         }
     }
+    if (rot_ && L.hooks > 0) {
+        err = "metal window: this GGUF keeps the dense weights in the .strata's rotated domain (qwen4exp.dense_rot); a Loop adapter with layer LoRAs reads the raw activations: convert with Q4S_ROT=0 for the Loop";
+        return false;
+    }
     L.W = cx_->alloc(blob.size() * 4);
     std::memcpy(L.W.ptr, blob.data(), blob.size() * 4);
     const size_t rows = (size_t) MAXT * HD * 4;
     L.anchor = cx_->alloc(rows); L.mprev = cx_->alloc(rows); L.ns = cx_->alloc(rows); L.na = cx_->alloc(rows);
-    L.rms = cx_->alloc((size_t) 4 * MAXT * HC); L.tmp = cx_->alloc((size_t) 4 * MAXT * kLoopMaxRank);
+    L.rms = cx_->alloc((size_t) 4 * MAXT * HC);
+    L.rms_ns = cx_->alloc((size_t) 4 * MAXT * HC);
+    L.rms_d = cx_->alloc((size_t) 4 * MAXT * HC);
+    L.tmp = cx_->alloc((size_t) 4 * MAXT * kLoopMaxRank);
     L.flag = cx_->alloc((size_t) 4 * MAXT);
     std::memset(L.flag.ptr, 0, (size_t) 4 * MAXT);
     L.lib = cx_->compile(strata_metal::lib_loop(engine_msl_dir()).files, strata_metal::lib_loop(engine_msl_dir()).prelude);
     if (L.lib < 0) { err = "loop adapter: loop.metal did not compile"; return false; }
-    std::fprintf(stderr, "strata metal: loop adapter %s: T=%d core=[%d,%d) coda=%d hooks=%d entry rank %d mixer rank %d (%.1f MB)\n",
-                 g_loop_path.c_str(), L.T, L.core_start, L.core_end, L.coda, L.hooks, L.entry_rank, L.mixer_rank,
+    std::fprintf(stderr, "strata metal: loop adapter %s: %s T=%d core=[%d,%d) coda=%d hooks=%d mixers=%d rms_mode=%u entry rank %d mixer rank %d (%.1f MB)\n",
+                 g_loop_path.c_str(), L.v4 ? "v4-open-channel" : (L.dual ? "dual-coda" : "gated-ws"),
+                 L.T, L.core_start, L.core_end, L.coda, L.hooks, L.active_mixers, L.rms_mode, L.entry_rank, L.mixer_rank,
                  (double) blob.size() * 4 / 1e6);
     lp_ = lp.release();
     return true;
@@ -449,7 +545,35 @@ void Window::loop_entry(std::vector<mtl::Dispatch>& ds, int p, int ntok) {
     d1.p = P(L.lib, "loop_ws_a", {}, "loop_ws_a");
     d1.args = {mtl::Arg::B(L.ns), mtl::Arg::B(L.na), mtl::Arg::B(L.W, L.we_a), mtl::Arg::B(L.tmp), mtl::Arg::V(a)};
     d1.grid[0] = (uint32_t) L.entry_rank; d1.grid[1] = (uint32_t) ntok; d1.tg[0] = 256;
+    nb_ = false;
     push(ds, d1);
+    if (L.v4 && L.rms_mode != 0u) {
+        mtl::Dispatch db, rn, rd, bl;
+        db.p = P(L.lib, "loop_delta_b", {}, "loop_delta_b");
+        db.args = {mtl::Arg::B(L.tmp), mtl::Arg::B(L.W, L.we_b), mtl::Arg::B(L.na), mtl::Arg::V(a)};
+        db.grid[0] = (uint32_t) (HC * N + 255) / 256; db.grid[1] = (uint32_t) ntok; db.tg[0] = 256;
+        nb_ = false;
+        push(ds, db);
+        rn.p = P(L.lib, "loop_stream_rms", {}, "loop_stream_rms");
+        rn.args = {mtl::Arg::B(L.ns), mtl::Arg::B(L.rms_ns), mtl::Arg::V(a)};
+        rn.grid[0] = HC; rn.grid[1] = (uint32_t) ntok; rn.tg[0] = 256;
+        nb_ = false;
+        push(ds, rn);
+        rd.p = P(L.lib, "loop_stream_rms", {}, "loop_stream_rms");
+        rd.args = {mtl::Arg::B(L.na), mtl::Arg::B(L.rms_d), mtl::Arg::V(a)};
+        rd.grid[0] = HC; rd.grid[1] = (uint32_t) ntok; rd.tg[0] = 256;
+        nb_ = true;
+        push(ds, rd);
+        const uint32_t mode = L.rms_mode;
+        bl.p = P(L.lib, "loop_ws_blend_v4", {}, "loop_ws_blend_v4");
+        bl.args = {mtl::Arg::B(L.anchor), mtl::Arg::B(L.ns), mtl::Arg::B(L.na), mtl::Arg::B(L.rms),
+                   mtl::Arg::B(L.rms_ns), mtl::Arg::B(L.rms_d), mtl::Arg::B(L.W, L.we_gs[(size_t) p - 1]),
+                   mtl::Arg::B(L.W, L.we_gm[(size_t) p - 1]), mtl::Arg::B(R_), mtl::Arg::V(a), mtl::Arg::V(mode)};
+        bl.grid[0] = (uint32_t) (HC * N + 255) / 256; bl.grid[1] = (uint32_t) ntok; bl.tg[0] = 256;
+        nb_ = false;
+        push(ds, bl);
+        return;
+    }
     d2.p = P(L.lib, "loop_ws_comb", {}, "loop_ws_comb");
     d2.args = {mtl::Arg::B(L.anchor), mtl::Arg::B(L.ns), mtl::Arg::B(L.rms), mtl::Arg::B(L.tmp), mtl::Arg::B(L.W, L.we_b),
                mtl::Arg::B(L.W, L.we_gs[(size_t) p - 1]), mtl::Arg::B(L.W, L.we_gm[(size_t) p - 1]), mtl::Arg::B(R_), mtl::Arg::V(a)};
@@ -460,6 +584,7 @@ void Window::loop_entry(std::vector<mtl::Dispatch>& ds, int p, int ntok) {
 void Window::loop_mixer(std::vector<mtl::Dispatch>& ds, int p, int step, int ntok) {
     LoopA& L = *lp_;
     const LoopA::Mix& m = L.mix[(size_t) step];
+    if (!m.active) return;
     struct { uint32_t n_embd, hc, hc_dim, rank; float eps; } a{N, HC, (uint32_t) (HC * N), (uint32_t) L.mixer_rank, eps_};
     if (L.dual) {   // R = x + sigmoid(gate) * up(silu(down(rms(m_prev - x) * (1 + norm)))), eps 1e-6
         struct { uint32_t n_embd, hc, hc_dim, rank; float eps; } da{N, HC, (uint32_t) (HC * N), (uint32_t) L.mixer_rank, 1e-6f};
@@ -494,7 +619,35 @@ void Window::loop_mixer(std::vector<mtl::Dispatch>& ds, int p, int step, int nto
     d1.p = P(L.lib, "loop_lora_a", {}, "loop_lora_a");
     d1.args = {mtl::Arg::B(L.ns), mtl::Arg::B(L.W, m.a), mtl::Arg::B(L.tmp), mtl::Arg::V(la)};
     d1.grid[0] = (uint32_t) L.mixer_rank; d1.grid[1] = (uint32_t) ntok; d1.tg[0] = 256;
+    nb_ = false;
     push(ds, d1);
+    if (L.v4 && (L.rms_mode & 2u) != 0u) {
+        mtl::Dispatch db, rx, rd, bl;
+        db.p = P(L.lib, "loop_delta_b", {}, "loop_delta_b");
+        db.args = {mtl::Arg::B(L.tmp), mtl::Arg::B(L.W, m.b), mtl::Arg::B(L.na), mtl::Arg::V(a)};
+        db.grid[0] = (uint32_t) (HC * N + 255) / 256; db.grid[1] = (uint32_t) ntok; db.tg[0] = 256;
+        nb_ = false;
+        push(ds, db);
+        rx.p = P(L.lib, "loop_stream_rms", {}, "loop_stream_rms");
+        rx.args = {mtl::Arg::B(R_), mtl::Arg::B(L.rms), mtl::Arg::V(a)};
+        rx.grid[0] = HC; rx.grid[1] = (uint32_t) ntok; rx.tg[0] = 256;
+        nb_ = false;
+        push(ds, rx);
+        rd.p = P(L.lib, "loop_stream_rms", {}, "loop_stream_rms");
+        rd.args = {mtl::Arg::B(L.na), mtl::Arg::B(L.rms_d), mtl::Arg::V(a)};
+        rd.grid[0] = HC; rd.grid[1] = (uint32_t) ntok; rd.tg[0] = 256;
+        nb_ = true;
+        push(ds, rd);
+        const uint32_t mode = L.rms_mode;
+        bl.p = P(L.lib, "loop_mix_blend_v4", {}, "loop_mix_blend_v4");
+        bl.args = {mtl::Arg::B(R_), mtl::Arg::B(L.na), mtl::Arg::B(L.rms), mtl::Arg::B(L.rms_d),
+                   mtl::Arg::B(L.W, m.g[(size_t) p - 1]), mtl::Arg::B(L.W, m.dk[(size_t) p - 1]),
+                   mtl::Arg::B(R_), mtl::Arg::V(a), mtl::Arg::V(mode)};
+        bl.grid[0] = (uint32_t) (HC * N + 255) / 256; bl.grid[1] = (uint32_t) ntok; bl.tg[0] = 256;
+        nb_ = false;
+        push(ds, bl);
+        return;
+    }
     d2.p = P(L.lib, "loop_mix_comb", {}, "loop_mix_comb");
     d2.args = {mtl::Arg::B(R_), mtl::Arg::B(L.tmp), mtl::Arg::B(L.W, m.b), mtl::Arg::B(L.W, m.g[(size_t) p - 1]),
                mtl::Arg::B(L.W, m.dk[(size_t) p - 1]), mtl::Arg::B(R_), mtl::Arg::V(a)};
