@@ -457,6 +457,14 @@ int Window::loop_next_layer(int l) const {
     return l + 1;
 }
 
+bool Window::loop_core_info(int& lo, int& hi, int& passes) const {
+    if (!lp_) return false;
+    lo = lp_->core_start;
+    hi = lp_->core_end;
+    passes = lp_->T;
+    return true;
+}
+
 void Window::loop_prompt_run(std::vector<mtl::Dispatch>& ds, const mtl::Buffer& Rbuf, int nT,
                              const std::function<void(int)>& run_layer,
                              const std::function<void(int)>& materialize, bool& pending) {

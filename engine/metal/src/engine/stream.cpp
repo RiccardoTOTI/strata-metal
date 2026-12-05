@@ -178,8 +178,53 @@ bool ExpertStream::open(const gguf::File& f, const std::vector<std::string>& blo
     pre_k2_ = env_int("STRATA_METAL_PREFETCH2", 0);
     prefetch_ = pre_k_ > 0;
     pre_mru_ = env_int("STRATA_METAL_PREFETCH_MRU", big ? 0 : 1) != 0;
+    ahead_early_ = env_int("STRATA_METAL_AHEAD_EARLY", 0) != 0;
+    lfu_scan_ = env_int("STRATA_METAL_LFU_SCAN", -1);
+    core_weight_ = env_int("STRATA_METAL_CORE_WEIGHT", -1);
+    freq_.assign((size_t) nl_ * NE, 0);
+    prof_hits_.assign((size_t) nl_ * NE, 0);
     // timing only (WRONG answers): every missing expert is pointed at slot 0, nothing is read
     fake_ = env_int("STRATA_METAL_STREAM_FAKE", 0) != 0;
+    return true;
+}
+
+void ExpertStream::set_core_range(int lo, int hi, int passes) {
+    core_lo_ = lo;
+    core_hi_ = hi;
+    core_w_ = std::max(1, passes);
+    if (lfu_scan_ < 0 && core_w_ > 1) lfu_scan_ = 24;
+    if (core_weight_ < 0) core_weight_ = core_w_;
+}
+
+bool ExpertStream::dump_profile(const std::string& path) const {
+    if (path.empty() || nl_ <= 0 || ne_ <= 0 || prof_hits_.size() < (size_t) nl_ * NE) return false;
+    struct Item { uint64_t hits; int core; int l; int e; };
+    std::vector<Item> items;
+    items.reserve((size_t) nl_ * (size_t) ne_);
+    for (int l = 0; l < nl_; ++l) {
+        const int is_core = (l >= core_lo_ && l < core_hi_) ? 1 : 0;
+        for (int e = 0; e < ne_; ++e)
+            items.push_back({prof_hits_[(size_t) l * NE + e], is_core, l, e});
+    }
+    std::stable_sort(items.begin(), items.end(), [](const Item& a, const Item& b) {
+        if (a.hits != b.hits) return a.hits > b.hits;
+        if (a.core != b.core) return a.core > b.core;
+        if (a.e != b.e) return a.e < b.e;
+        return a.l < b.l;
+    });
+    const std::string tmp = path + ".tmp";
+    FILE* f = std::fopen(tmp.c_str(), "wb");
+    if (!f) return false;
+    const char magic[4] = {'S', 'T', 'R', 'P'};
+    const uint32_t hdr[5] = {1u, (uint32_t) nl_, (uint32_t) ne_, (uint32_t) items.size(), (uint32_t) items.size()};
+    bool ok = std::fwrite(magic, 1, 4, f) == 4 && std::fwrite(hdr, 4, 5, f) == 5;
+    for (const Item& it : items) {
+        const uint16_t p[2] = {(uint16_t) it.l, (uint16_t) it.e};
+        if (ok && std::fwrite(p, 2, 2, f) != 2) ok = false;
+    }
+    if (std::fclose(f) != 0) ok = false;
+    if (!ok) { std::remove(tmp.c_str()); return false; }
+    if (std::rename(tmp.c_str(), path.c_str()) != 0) { std::remove(tmp.c_str()); return false; }
     return true;
 }
 
@@ -294,6 +339,32 @@ int ExpertStream::victim(int ci) {
     Cls& k = cls_[(size_t) ci];
     // Not evictable: a slot with a read queued or running (state != 0, its bytes are being written), and a slot the
     // GPU was handed within the last fence_lag_ + 1 handshakes (stream.h: set_fence_lag).
+    if (lfu_scan_ > 0) {
+        int best = -1;
+        uint64_t best_score = UINT64_MAX;
+        int seen = 0;
+        const uint64_t cw = (uint64_t) std::max(1, core_weight_ > 0 ? core_weight_ : core_w_);
+        for (int s = k.tail; s >= 0 && seen < lfu_scan_; s = slots_[(size_t) s].prev) {
+            Slot& x = slots_[(size_t) s];
+            if (x.state.load() != 0 || x.pin + (uint64_t) fence_lag_ >= stamp_) continue;
+            if (x.layer < 0 || x.pre) { best = s; break; }   // empty or unused prefetch/prompt-streamed slot goes first
+            const uint64_t w = (x.layer >= core_lo_ && x.layer < core_hi_) ? cw : 1ULL;
+            const uint64_t sc = ((uint64_t) freq_[(size_t) x.layer * NE + x.e] + 1ULL) * w;
+            if (sc < best_score) { best_score = sc; best = s; }
+            ++seen;
+        }
+        if (best >= 0) {
+            Slot& x = slots_[(size_t) best];
+            if (x.layer >= 0) {
+                const int key = x.layer * NE + x.e;
+                where_[(size_t) key] = -1;
+                smap_.as<uint32_t>()[key] = 0xFFFFFFFFu;
+            }
+            x.layer = x.e = -1;
+            return best;
+        }
+        return -1;
+    }
     for (int s = k.tail; s >= 0; s = slots_[(size_t) s].prev)
         if (slots_[(size_t) s].state.load() == 0 && slots_[(size_t) s].pin + (uint64_t) fence_lag_ < stamp_) {
             Slot& x = slots_[(size_t) s];
@@ -439,6 +510,17 @@ bool ExpertStream::make_arena(mtl::Context& cx, uint64_t budget, const std::stri
         std::fprintf(stderr, "strata metal stream: no expert profile at %s: the arena starts layer-interleaved\n", profile.c_str());
     }
     const size_t from_profile = rank.size();
+    // Seed a mild frequency prior from the profile so cold-start and the first prompt protect top-ranked experts.
+    for (size_t i = 0; i < from_profile; ++i) {
+        const uint16_t prior = (uint16_t) std::max<size_t>(1, 16 - (i * 16) / std::max<size_t>(1, from_profile));
+        freq_[(size_t) rank[i].first * NE + rank[i].second] = prior;
+    }
+    // Unranked fallback: when running a looped core [core_lo_, core_hi_), fill core layers first (run T times/tok).
+    if (core_w_ > 1 && core_lo_ >= 0 && core_hi_ > core_lo_) {
+        for (int e = 0; e < ne_; ++e)
+            for (int l = core_lo_; l < std::min(core_hi_, nl_); ++l)
+                if (!seen[(size_t) l * NE + e]) { seen[(size_t) l * NE + e] = 1; rank.push_back({l, e}); }
+    }
     for (int e = 0; e < ne_; ++e)
         for (int l = 0; l < nl_; ++l)
             if (!seen[(size_t) l * NE + e]) rank.push_back({l, e});
@@ -620,9 +702,11 @@ bool ExpertStream::make_arena(mtl::Context& cx, uint64_t budget, const std::stri
     uint64_t pairs = 0;
     for (const auto& k : cls_) pairs += (uint64_t) k.n;
     std::fprintf(stderr, "strata metal stream: expert arena %.2f GB, %llu slots in %zu size classes, %zu experts read from the "
-                         "profile's top (%zu ranked) in %.1f s (%.2f GB/s); %d I/O threads, read-ahead top %d; %zu buffers\n",
+                         "profile's top (%zu ranked) in %.1f s (%.2f GB/s); %d I/O threads, read-ahead top %d%s; %zu buffers%s\n",
                  (arena_bytes_ - retired_bytes) / 1e9, (unsigned long long) (pairs - nretired), cls_.size(), done, from_profile, fill_s_,
-                 fill_bytes_ / 1e9 / std::max(1e-9, fill_s_), nio_, prefetch_ ? pre_k_ : 0, chunks_.size());
+                 fill_bytes_ / 1e9 / std::max(1e-9, fill_s_), nio_, prefetch_ ? pre_k_ : 0,
+                 ahead_early_ ? " (early)" : "", chunks_.size(),
+                 lfu_scan_ > 0 ? " [core-LFU]" : "");
     // Wire the filled arena (mlock).  Unwired, the arena is ordinary anonymous memory whenever the GPU is not running a command buffer
     // (the GPU's own wiring ends a few seconds after the last one, and a Metal residency set does not hold it either), and macOS
     // compresses it when anything else wants memory - far enough to freeze the machine.  Wired, a file write can only shrink the
@@ -726,7 +810,14 @@ void ExpertStream::begin_layer(int l, int T, int topk, const int32_t* ids, const
     const double t0 = now_ms();
     const bool prompt = T > 8;   // a prompt chunk (the GEMM path): nearly every expert of the layer is used
     mode_ = prompt ? 2 : 1;
-    if (l == 0) { if (prompt) ++p_chunks_; else ++windows_; }
+    if (l == 0) {
+        if (prompt) ++p_chunks_;
+        else {
+            ++windows_;
+            if (lfu_scan_ > 0 && (windows_ & 63) == 0)
+                for (uint16_t& f : freq_) f >>= 1;
+        }
+    }
     ++stamp_;                    // the slots this layer uses are pinned until the next handshake
     bool used[NE] = {};
     int want[NE];
@@ -775,7 +866,11 @@ void ExpertStream::begin_layer(int l, int T, int topk, const int32_t* ids, const
             ++lk;
             // The byte hit rate (stream.h: byte_hit_rate) is what the arena is sized by: an expert's bytes are
             // demanded whether it is resident or not, and counted as missed when they have to be read.
-            if (!prompt) d_bytes_ += expert_bytes(l);
+            if (!prompt) {
+                d_bytes_ += expert_bytes(l);
+                ++prof_hits_[(size_t) key];
+                if (freq_[(size_t) key] < 60000) ++freq_[(size_t) key];
+            }
             int s = where_[(size_t) key];
             if (s >= 0) {
                 Slot& x = slots_[(size_t) s];

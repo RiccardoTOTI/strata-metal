@@ -115,6 +115,11 @@ public:
     // slots are free again.  An engine that encodes more than one layer ahead of the host's turn sets 1 or more, and
     // then no slot a still-running layer reads can become a victim.
     void set_fence_lag(int n) { fence_lag_ = n > 0 ? n : 0; }
+    // Looped-core awareness: layers [lo, hi) run `passes` times per token, so eviction weights them accordingly and
+    // cold-start fills them first when no profile is present.
+    void set_core_range(int lo, int hi, int passes);
+    // Dump cumulative decode routing counts as an STRP profile (atomic rename), for building a real workload profile.
+    bool dump_profile(const std::string& path) const;
     // TWO BYTE HIT RATES, and they are not interchangeable.
     //   byte_hit_rate()       1 - the DEMAND path's missed bytes / demanded bytes.  An expert the read-ahead
     //                         already fetched, or still has in flight, counts as a HIT here, so this is the rate
@@ -236,6 +241,11 @@ private:
     int nio_ = 6, pre_k_ = 10, pre_k2_ = 0, split_ = 2;
     int nl_ = 0;         // expert ordinals of this model (48 for Qwen, 41 for hy4-flash's trunk), from open()
     int fence_lag_ = 0;  // set_fence_lag
+    int core_lo_ = -1, core_hi_ = -1, core_w_ = 1;
+    int lfu_scan_ = -1;     // < 0: auto (24 when core_w_ > 1, else 0 = pure LRU); >= 0: explicit scan depth
+    int core_weight_ = -1;  // < 0: auto (core_w_); >= 1: explicit multiplier for [core_lo_, core_hi_)
+    std::vector<uint16_t> freq_;      // (l * 512 + e) exponentially decayed decode frequency
+    std::vector<uint64_t> prof_hits_; // (l * 512 + e) cumulative decode lookups for dump_profile()
     bool prefetch_ = true, fake_ = false, pre_mru_ = false, ahead_early_ = false;
     // begin_layer -> finish_layer
     int pend_l_ = -1, pend_T_ = 0, pend_next_l_ = -1;

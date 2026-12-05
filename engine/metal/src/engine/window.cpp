@@ -428,6 +428,7 @@ private:
     void loop_ensure_rows(int rows);
     void loop_shrink_rows();
     int loop_next_layer(int l) const;
+    bool loop_core_info(int& lo, int& hi, int& passes) const;
     void loop_prompt_run(std::vector<mtl::Dispatch>& ds, const mtl::Buffer& Rbuf, int nT,
                          const std::function<void(int)>& run_layer,
                          const std::function<void(int)>& materialize, bool& pending);
@@ -621,6 +622,9 @@ public:
             if (win_n_[t])
                 std::fprintf(f, "stream windows T=%d     %d (%s): %.2f ms each (GPU incl. the host's turns %.2f ms)\n", t, win_n_[t],
                              t == 8 ? "prompt rows" : "decode", win_ms_[t] / win_n_[t], win_gpu_[t] / win_n_[t]);
+    }
+    void stream_dump_profile(const char* path) const {
+        if (st_ && path && *path) st_->dump_profile(path);
     }
     int win_n_[MAXT + 1] = {};
     double win_ms_[MAXT + 1] = {}, win_gpu_[MAXT + 1] = {};
@@ -2121,6 +2125,10 @@ bool Window::stream_arena(std::string& err) {
                      am.arena_gb >= 0 && fp.over() ? " - STRATA_METAL_ARENA_GB is above the cap: kept as set (your choice), but "
                                                      "a Mac that runs short of memory can freeze (watchdog panics seen at 90+ GB "
                                                      "resident of 128)" : "");
+    }
+    {
+        int clo = -1, chi = -1, cT = 1;
+        if (loop_core_info(clo, chi, cT) && cT > 1) st_->set_core_range(clo, chi, cT);
     }
     const char* epg = std::getenv("STRATA_METAL_PROMPT_GEMM");
     const bool pg_on = !(epg && std::string(epg) == "0");
@@ -4032,6 +4040,15 @@ void window_destroy(void* w) {
         delete g_the_window;
         g_the_window = nullptr;
         window_register(nullptr);
+    }
+}
+void window_stream_on_request_end() {
+    if (!g_stream_window) return;
+    if (const char* p = std::getenv("STRATA_METAL_DUMP_PROFILE"); p && *p)
+        g_stream_window->stream_dump_profile(p);
+    if (const char* s = std::getenv("STRATA_METAL_STREAM_STATS"); s && std::atoi(s) != 0) {
+        g_stream_window->stream_report(stderr);
+        std::fflush(stderr);
     }
 }
 bool window_init(void* w, const strata::core::ModelGeometry& g, strata::core::SessionState& ss, int max_t, int64_t max_cells,

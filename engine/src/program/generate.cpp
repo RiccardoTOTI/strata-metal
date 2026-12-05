@@ -218,6 +218,7 @@ void loop_coda_set(const char* sel);                  // metal/src/engine/loop.i
 bool window_slot_copy_main(bool into_slot, int slot, int64_t upto, bool kv_only, std::string& err);
 std::string draft_vocab_default();   // metal/src/engine/window.cpp: the packaged default draft subset (data/draft_vocab.bin)
 bool draft_vocab_whole_head();       // STRATA_METAL_DRAFT_VOCAB=full
+void window_stream_on_request_end(); // metal/src/engine/window.cpp: STRATA_METAL_DUMP_PROFILE / STRATA_METAL_STREAM_STATS
 }
 #endif
 
@@ -14888,6 +14889,18 @@ int main(int argc, char** argv) {
                 if (n_st != 0 || !spill_ready_meta((int64_t) src.ids.size(), (uint64_t) estimate, why)) return false;
                 try {
                     std::vector<ConvCheckpoint> slim_ck = strata::core::session_checkpoints_to_save(view.checkpoints);
+                    // Also retain the root/system-prompt checkpoint alongside the deepest one (~18 MB metadata, no extra K/V)
+                    // so subagents sharing the same system prompt can reuse it even after the main session spills to SSD.
+                    if (o.prompt_cache_root > 0 && view.checkpoints.size() > 1) {
+                        const ConvCheckpoint* root_ck = nullptr;
+                        for (const ConvCheckpoint& c : view.checkpoints)
+                            if ((int64_t) c.ids.size() >= o.prompt_cache_root &&
+                                (!root_ck || c.ids.size() < root_ck->ids.size()))
+                                root_ck = &c;
+                        if (root_ck != nullptr &&
+                            (slim_ck.empty() || root_ck->ids.size() != slim_ck[0].ids.size()))
+                            slim_ck.insert(slim_ck.begin(), *root_ck);
+                    }
 #ifdef STRATA_WITH_LOOP
                     const strata::core::ConversationView sview{src.ids, src.imgs, slim_ck, src.cvec, src.loop_key};
 #else
@@ -22244,8 +22257,8 @@ int main(int argc, char** argv) {
             int64_t root_at = -1;
             if (o.prompt_cache > 0 && o.turn_token >= 0 && o.prompt_cache_root > 0 && (read_from == 0 || resumed_from0))
                 for (int64_t i = 1; i < last_turn; ++i)
-                    if (ids[(size_t) i] == o.turn_token) {
-                        if (i >= o.prompt_cache_root) root_at = i;
+                    if (ids[(size_t) i] == o.turn_token && i >= o.prompt_cache_root) {
+                        root_at = i;
                         break;
                     }
             static const bool message_checkpoint = [] {
@@ -24530,6 +24543,9 @@ int main(int argc, char** argv) {
                          prompt_ms > 0 ? 1000.0 * read_n / prompt_ms : 0.0, (long long) produced_n, decode_ms,
                          decode_ms > 0 ? 1000.0 * produced_n / decode_ms : 0.0, (long long) draft_accepted,
                          (long long) draft_offered, checks.size(), cancelled ? " (cancelled)" : "");
+#if defined(STRATA_GPU_METAL)
+            strata::metal_engine::window_stream_on_request_end();
+#endif
             if (ck_from_pool + ck_fresh > 0)
                 std::fprintf(stderr, "strata serve: checkpoint pool: this request took %zu checkpoint%s ready from the pool and allocated %zu fresh\n",
                              ck_from_pool, ck_from_pool == 1 ? "" : "s", ck_fresh);
