@@ -332,8 +332,10 @@ public:
                 if (entries_.empty()) { error = "no room in the SSD tier"; return false; }
                 size_t victim = SIZE_MAX;   // an entry this one extends goes first (it would go anyway), then the least recently used
                 for (size_t i = 0; i < entries_.size() && victim == SIZE_MAX; ++i)
-                    if (superseded_by(entries_[i], image)) victim = i;
-                drop_locked(victim != SIZE_MAX ? victim : lru_locked());
+                    if (entries_[i].serial != guarded_serial_ && superseded_by(entries_[i], image)) victim = i;
+                if (victim == SIZE_MAX) victim = lru_locked();
+                if (victim == SIZE_MAX) { error = "no evictable room in the SSD tier"; return false; }
+                drop_locked(victim);
             }
             serial = next_serial_++;
             f = ns_.file_for(serial);
@@ -367,9 +369,13 @@ public:
         e.used = ++tick_;
         // the same conversation grown: an entry whose tokens are a prefix of this one's is served by this one in full
         for (size_t i = entries_.size(); i-- > 0;)
-            if (superseded_by(entries_[i], image)) drop_locked(i);
+            if (entries_[i].serial != guarded_serial_ && superseded_by(entries_[i], image)) drop_locked(i);
         entries_.push_back(std::move(e));
-        while (budget_.over() && entries_.size() > 1) drop_locked(lru_locked());   // (a file larger than its estimate)
+        while (budget_.over() && entries_.size() > 1) {
+            const size_t v = lru_locked();
+            if (v == SIZE_MAX) break;
+            drop_locked(v);
+        }   // (a file larger than its estimate)
         if (serial_out) *serial_out = serial;
         return true;
     }
@@ -388,8 +394,10 @@ public:
                 if (entries_.empty()) { error = "no room in the SSD tier"; return false; }
                 size_t victim = SIZE_MAX;
                 for (size_t i = 0; i < entries_.size() && victim == SIZE_MAX; ++i)
-                    if (superseded_by(entries_[i], meta)) victim = i;
-                drop_locked(victim != SIZE_MAX ? victim : lru_locked());
+                    if (entries_[i].serial != guarded_serial_ && superseded_by(entries_[i], meta)) victim = i;
+                if (victim == SIZE_MAX) victim = lru_locked();
+                if (victim == SIZE_MAX) { error = "no evictable room in the SSD tier"; return false; }
+                drop_locked(victim);
             }
             serial = next_serial_++;
             f = ns_.file_for(serial);
@@ -424,9 +432,13 @@ public:
         if (!ok) return false;
         e.used = ++tick_;
         for (size_t i = entries_.size(); i-- > 0;)
-            if (superseded_by(entries_[i], meta)) drop_locked(i);
+            if (entries_[i].serial != guarded_serial_ && superseded_by(entries_[i], meta)) drop_locked(i);
         entries_.push_back(std::move(e));
-        while (budget_.over() && entries_.size() > 1) drop_locked(lru_locked());
+        while (budget_.over() && entries_.size() > 1) {
+            const size_t v = lru_locked();
+            if (v == SIZE_MAX) break;
+            drop_locked(v);
+        }
         if (serial_out) *serial_out = serial;
         return true;
     }
@@ -489,6 +501,58 @@ public:
             drop_serial(serial);   // (a file that does not read back is not tried again)
         }
         if (ok) out = std::move(image);
+        return ok;
+    }
+    /// Streams entry `serial` straight through `sink` without holding a full host K/V copy in RAM.
+    /// Guards `serial` against concurrent eviction while `sink.prepare` (e.g., parking an outgoing session) runs.
+    bool take_serial_streamed(uint64_t serial, const SessionFileIdentity& id, const SessionReadLimits& limits,
+                              const SessionKvSink& sink, SavedConversation& meta_out, std::string& error,
+                              SessionStatus* status = nullptr) {
+        std::filesystem::path f;
+        bool keep = false;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            const size_t i = index_locked(serial);
+            if (i == SIZE_MAX) { error = "no such SSD entry"; return false; }
+            f = entries_[i].file;
+            keep = ns_.persistent();
+            if (keep) {
+                entries_[i].used = ++tick_;
+                guarded_serial_ = serial;
+                std::error_code ec;
+                std::filesystem::last_write_time(meta_path(f), std::filesystem::file_time_type::clock::now(), ec);
+            } else {
+                budget_.drop(entries_[i].bytes);
+                entries_.erase(entries_.begin() + (std::ptrdiff_t) i);
+            }
+        }
+        struct Unguard {
+            ConversationSpill* self;
+            bool active;
+            ~Unguard() {
+                if (!active) return;
+                std::lock_guard<std::mutex> lk(self->mu_);
+                self->guarded_serial_ = 0;
+            }
+        } unguard{this, keep};
+        SavedConversation meta;
+        size_t read = 0;
+        SessionStatus st;
+        const bool ok = session_file_read_streamed(f.string(), id, sink, meta, read, error, limits, &st);
+        if (status) *status = st;
+        if (!keep) {
+            std::error_code ec;
+            std::filesystem::remove(f, ec);
+        } else if (!ok && st.error != SessionError::memory) {
+            // Keep valid files when a transient RAM check refused metadata; drop corrupt/incompatible/IO-failed ones.
+            unguard.active = false;
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                guarded_serial_ = 0;
+            }
+            drop_serial(serial);
+        }
+        if (ok) meta_out = std::move(meta);
         return ok;
     }
     bool take(size_t i, const SessionFileIdentity& id, const SessionReadLimits& limits, SavedConversation& out, std::string& error) {
@@ -556,9 +620,11 @@ private:
     bool persistent_now() const { std::lock_guard<std::mutex> lk(mu_); return ns_.persistent(); }
     static std::filesystem::path meta_path(std::filesystem::path f) { return f.replace_extension(".meta"); }
     size_t lru_locked() const {
-        size_t b = 0;
-        for (size_t i = 1; i < entries_.size(); ++i)
-            if (entries_[i].used < entries_[b].used) b = i;
+        size_t b = SIZE_MAX;
+        for (size_t i = 0; i < entries_.size(); ++i) {
+            if (entries_[i].serial == guarded_serial_) continue;
+            if (b == SIZE_MAX || entries_[i].used < entries_[b].used) b = i;
+        }
         return b;
     }
     /// `e` is a prefix (equal or shorter) of `image`'s live tokens, same steering and pictures: `image` serves every resume `e` could
@@ -728,6 +794,7 @@ private:
     SpillBudget budget_;
     std::vector<Entry> entries_;
     uint64_t next_serial_ = 1, tick_ = 0;
+    uint64_t guarded_serial_ = 0;
 };
 
 /// The best prefix a parked image gives `prompt`, by the RAM cache's rule (its live state or a checkpoint, same pictures, same

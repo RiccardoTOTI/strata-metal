@@ -819,6 +819,144 @@ int main() {
     }
 #endif
 
+    // Streamed read: full round-trip, prefix restore (untouched tail), bounded metadata RAM preflight, and atomicity
+    {
+        auto flat = [](const ConversationBuffer& b) {
+            std::vector<uint8_t> out(b.size());
+            b.visit(0, b.size(), [&](const uint8_t* p, size_t c, size_t at) {
+                std::memcpy(out.data() + at, p, c);
+                return true;
+            });
+            return out;
+        };
+        auto build_targets = [&](bool half_prefix) {
+            std::vector<std::array<std::vector<uint8_t>, 5>> dst(original.kv.size());
+            for (size_t l = 0; l < original.kv.size(); ++l) {
+                const auto& k = original.kv[l];
+                const std::array<size_t, 5> sz = {k.k.size(), k.v.size(), k.k_scale.size(), k.v_scale.size(), k.pooled.size()};
+                for (size_t p = 0; p < 5; ++p) dst[l][p].assign(sz[p], 0xAA);
+            }
+            (void) half_prefix;
+            return dst;
+        };
+        // 1. Full streamed read: bit-exact across >16 MiB multi-block buffers, RAM preflight asks far less than file size
+        {
+            auto dst = build_targets(false);
+            uint64_t max_admit = 0;
+            bool committed = false;
+            SessionReadLimits lim;
+            lim.max_tokens = 2048;
+            lim.max_checkpoints = 4;
+            lim.max_state_bytes = {8192, 256, 512, 128, 32};
+            lim.admit = [&](uint64_t need, std::string&) { max_admit = std::max(max_admit, need); return true; };
+            SessionKvSink sink;
+            sink.prepare = [&](const SavedConversation& m, size_t n_kv, std::string&) {
+                return n_kv == original.kv.size() && same_checkpoint(m.live, original.live);
+            };
+            sink.begin_layer = [&](size_t l, int fmt, int64_t cells, int64_t heads, int64_t hd, int64_t pg,
+                                   int64_t pr, int64_t idim, std::array<size_t, 5>& exp, std::array<size_t, 5>& cp,
+                                   std::string&) {
+                const auto& k = original.kv[l];
+                if (fmt != k.format || cells != k.cells || heads != k.heads || hd != k.head_dim ||
+                    pg != k.page_size || pr != k.pooled_rows || idim != k.idx_dim) return false;
+                exp = {k.k.size(), k.v.size(), k.k_scale.size(), k.v_scale.size(), k.pooled.size()};
+                cp = exp;
+                return true;
+            };
+            sink.write = [&](size_t l, size_t p, size_t off, const void* src, size_t n, std::string&) {
+                std::memcpy(dst[l][p].data() + off, src, n);
+                return true;
+            };
+            sink.commit = [&](const SavedConversation&, std::string&) { committed = true; return true; };
+            SavedConversation meta;
+            size_t rbytes = 0;
+            SessionStatus st;
+            check(session_file_read_streamed(good.string(), id, sink, meta, rbytes, error, lim, &st) &&
+                  st.error == SessionError::none && committed && rbytes == image.size() && meta.kv.empty(),
+                  "streamed read: full multi-block round-trip succeeds with empty meta.kv");
+            check(max_admit > 0 && max_admit < session_read_peak_bytes(image.size()),
+                  "streamed read: RAM preflight asks for metadata + 16 MiB, not full K/V");
+            check(same_checkpoint(meta.live, original.live) && meta.checkpoints.size() == original.checkpoints.size(),
+                  "streamed read: metadata matches");
+            bool all_match = true;
+            for (size_t l = 0; l < original.kv.size(); ++l) {
+                const auto& k = original.kv[l];
+                const std::array<const ConversationBuffer*, 5> src = {&k.k, &k.v, &k.k_scale, &k.v_scale, &k.pooled};
+                for (size_t p = 0; p < 5; ++p)
+                    if (dst[l][p] != flat(*src[p])) all_match = false;
+            }
+            check(all_match, "streamed read: every K/V byte matches bit-for-bit");
+        }
+        // 2. Prefix streamed read: writes only leading copy_sizes bytes, tail sentinel untouched, full checksum still checked
+        {
+            auto dst = build_targets(true);
+            bool committed = false;
+            SessionKvSink sink;
+            sink.begin_layer = [&](size_t l, int, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t,
+                                   std::array<size_t, 5>& exp, std::array<size_t, 5>& cp, std::string&) {
+                const auto& k = original.kv[l];
+                exp = {k.k.size(), k.v.size(), k.k_scale.size(), k.v_scale.size(), k.pooled.size()};
+                for (size_t p = 0; p < 5; ++p) cp[p] = exp[p] / 3;
+                return true;
+            };
+            sink.write = [&](size_t l, size_t p, size_t off, const void* src, size_t n, std::string&) {
+                std::memcpy(dst[l][p].data() + off, src, n);
+                return true;
+            };
+            sink.commit = [&](const SavedConversation&, std::string&) { committed = true; return true; };
+            SavedConversation meta;
+            size_t rbytes = 0;
+            SessionStatus st;
+            check(session_file_read_streamed(good.string(), id, sink, meta, rbytes, error, {}, &st) && committed,
+                  "streamed read: prefix read succeeds");
+            bool prefix_ok = true;
+            for (size_t l = 0; l < original.kv.size(); ++l) {
+                const auto& k = original.kv[l];
+                const std::array<const ConversationBuffer*, 5> src = {&k.k, &k.v, &k.k_scale, &k.v_scale, &k.pooled};
+                for (size_t p = 0; p < 5; ++p) {
+                    const auto ref = flat(*src[p]);
+                    const size_t cut = ref.size() / 3;
+                    if (!std::equal(ref.begin(), ref.begin() + (std::ptrdiff_t) cut, dst[l][p].begin())) prefix_ok = false;
+                    for (size_t i = cut; i < ref.size(); ++i) if (dst[l][p][i] != 0xAA) prefix_ok = false;
+                }
+            }
+            check(prefix_ok, "streamed read: prefix bytes match and tail sentinel untouched");
+        }
+        // 3. Refusal in prepare leaves target_modified == false; tail corruption sets target_modified == true and skips commit
+        {
+            SessionKvSink sink;
+            sink.prepare = [](const SavedConversation&, size_t, std::string& e) { e = "busy"; return false; };
+            SavedConversation meta;
+            size_t rbytes = 0;
+            SessionStatus st;
+            check(!session_file_read_streamed(good.string(), id, sink, meta, rbytes, error, {}, &st) &&
+                  !st.target_modified, "streamed read: prepare refusal keeps target_modified == false");
+        }
+        {
+            const fs::path bad = dir / "streamed-bad-checksum.bin";
+            auto corrupt = image;
+            corrupt[corrupt.size() - 25] ^= 0x01;   // flip a byte near the end of payload
+            spit(bad, corrupt);
+            bool committed = false;
+            SessionKvSink sink;
+            sink.begin_layer = [&](size_t l, int, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t,
+                                   std::array<size_t, 5>& exp, std::array<size_t, 5>& cp, std::string&) {
+                const auto& k = original.kv[l];
+                exp = {k.k.size(), k.v.size(), k.k_scale.size(), k.v_scale.size(), k.pooled.size()};
+                cp = exp;
+                return true;
+            };
+            sink.write = [](size_t, size_t, size_t, const void*, size_t, std::string&) { return true; };
+            sink.commit = [&](const SavedConversation&, std::string&) { committed = true; return true; };
+            SavedConversation meta;
+            size_t rbytes = 0;
+            SessionStatus st;
+            check(!session_file_read_streamed(bad.string(), id, sink, meta, rbytes, error, {}, &st) &&
+                  st.target_modified && !committed && error.find("checksum") != std::string::npos,
+                  "streamed read: payload corruption sets target_modified == true and never calls commit");
+        }
+    }
+
     fs::remove_all(dir);
     std::printf("conversation_file_test: %d checks passed\n", checks);
     return 0;

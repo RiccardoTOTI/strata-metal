@@ -20233,6 +20233,7 @@ int main(int argc, char** argv) {
                 }   // (the other written ones are freed here: they are on the SSD tier)
             }
             spill_reclaim();   // what the writer finished meanwhile is on the SSD tier: its RAM goes back before this request parks
+            bool streamed_from_ssd = false;
             if (!from_ssd && spill.enabled() && spill.size() > 0 && stages.empty()) {
 #ifdef STRATA_WITH_LOOP
                 const auto sp = spill.best(ids, req_imgs, want_cvec, want_loop_key);
@@ -20244,48 +20245,170 @@ int main(int argc, char** argv) {
                     const auto t0 = Clock::now();
                     const size_t sp_tokens = sp_entry->live.ids.size();
                     const uint64_t sp_bytes = sp_entry->bytes;
-                    strata::core::SavedConversation image;
+                    static const bool allow_stream_read = [] {
+                        const char* e = std::getenv("STRATA_SSD_NO_STREAM_READ");
+                        return !(e != nullptr && std::string(e) != "0") &&
+                               std::getenv("STRATA_SNAPSHOT_VERIFY") == nullptr;
+                    }();
                     std::string why;
-                    try {
-                        strata::core::SessionReadLimits limits;
-                        const uint64_t floor = (uint64_t) o.conversation_cache_min_free_mib << 20;
+                    strata::core::SessionReadLimits limits;
+                    const uint64_t floor = (uint64_t) o.conversation_cache_min_free_mib << 20;
 #if defined(__APPLE__)
-                        // SSD readback is a ~40 ms transient buffer (restored into Metal and freed immediately without retain)
-                        const uint64_t read_floor = std::min<uint64_t>(floor, (uint64_t) 128 << 20);
+                    // SSD readback is a transient buffer (streamed directly into Metal KV; only metadata + 16 MiB I/O buf in RAM)
+                    const uint64_t read_floor = std::min<uint64_t>(floor, (uint64_t) 128 << 20);
 #else
-                        const uint64_t read_floor = floor;
+                    const uint64_t read_floor = floor;
 #endif
-                        pools_budget.shrink((size_t) -1);
-                        limits.admit = [read_floor, &o](uint64_t need, std::string& w) {
-                            const auto mem = strata::core::sample_host_memory();
-                            if (strata::core::conversation_memory_admit(mem ? std::optional<uint64_t>(mem->available) : std::nullopt,
-                                                                        need, read_floor)) return true;
-                            w = "not enough RAM to read it (" + std::to_string(need >> 20) + " MiB plus a floor of " +
-                                std::to_string((unsigned long long) (read_floor >> 20)) + " MiB needed, " + ram_note(mem) + ")";
-                            return false;
+                    pools_budget.shrink((size_t) -1);
+                    limits.admit = [read_floor](uint64_t need, std::string& w) {
+                        const auto mem = strata::core::sample_host_memory();
+                        if (strata::core::conversation_memory_admit(mem ? std::optional<uint64_t>(mem->available) : std::nullopt,
+                                                                    need, read_floor)) return true;
+                        w = "not enough RAM to read it (" + std::to_string(need >> 20) + " MiB plus a floor of " +
+                            std::to_string((unsigned long long) (read_floor >> 20)) + " MiB needed, " + ram_note(mem) + ")";
+                        return false;
+                    };
+                    if (allow_stream_read) {
+                        strata::core::SavedConversation meta;
+                        strata::core::SessionStatus sst;
+                        const int64_t restore_upto = sp.live ? 0 : sp.tokens;
+                        auto on_prepare = [&](const strata::core::SavedConversation& m, std::string& pe) -> bool {
+                            if (!sp.live) {
+                                bool has_ck = false;
+                                for (const ConvCheckpoint& c : m.checkpoints)
+                                    if ((int64_t) c.ids.size() == sp.tokens && starts_with(c.ids, c.imgs)) {
+                                        has_ck = true;
+                                        break;
+                                    }
+                                if (!has_ck) { pe = "matching checkpoint missing from SSD session"; return false; }
+                            }
+                            const int64_t need_tok = sp.live ? (int64_t) m.live.ids.size() : sp.tokens;
+                            if (kvg.on && !kvg_ensure(need_tok + 256, kv_quiesce) &&
+                                (strata::core::conversation_park_vram_release_all() == 0 ||
+                                 !kvg_ensure(need_tok + 256, kv_quiesce))) {
+                                pe = "the K/V cannot grow to the SSD conversation: no VRAM is left";
+                                return false;
+                            }
+                            {
+                                int cur = 0;
+                                size_t fb = 0, tb = 0;
+                                if (cudaGetDevice(&cur) == cudaSuccess && cudaMemGetInfo(&fb, &tb) == cudaSuccess) {
+                                    const uint64_t rf = (uint64_t) fb;
+                                    const uint8_t rr = strata::core::conversation_copy_stream_ready(cur) ? 1 : 0;
+                                    if (!strata::program::conv_cache::restore_fits(&rf, &rr, 1,
+                                            strata::program::conv_cache::kRestoreFirstUseMib << 20)) {
+                                        pe = "not enough free VRAM for copy stream";
+                                        return false;
+                                    }
+                                } else {
+                                    (void) cudaGetLastError();
+                                }
+                            }
+                            const size_t ssd_park_held = o.conversation_cache_park_gain > 0
+#ifdef STRATA_WITH_LOOP
+                                ? conversations.parked_prefix_tokens(live, live_imgs, checks, cvec_cached, loop_key_cached)
+#else
+                                ? conversations.parked_prefix_tokens(live, live_imgs, checks, cvec_cached)
+#endif
+                                : 0;
+                            const bool ssd_park_worth = o.conversation_cache_park_gain <= 0 || ssd_park_held == 0 ||
+                                                        (int64_t) live.size() >= (int64_t) ssd_park_held + o.conversation_cache_park_gain;
+                            if (ssd_park_worth && live_ok && !live.empty()) {
+                                if (!park_current(0)) {
+                                    pe = err.empty() ? "parking outgoing conversation failed" : err;
+                                    err.clear();
+                                    return false;
+                                }
+                            }
+                            return true;
                         };
-                        if (strata::core::conversation_session_read_limits(limits, ss, g, use_mtp ? &mtp.kv_state() : nullptr,
-                                (uint64_t) o.max_context, (uint64_t) std::max(o.prompt_cache, 1), why) &&
-                            spill.take_serial(sp.serial, *spill_id, limits, image, why))
-                            from_ssd = true;
-                        else
-                            spill.drop_serial(sp.serial);   // (limits that cannot be formed: the entry cannot be read here either)
-                    } catch (const std::bad_alloc&) {
-                        why = "not enough RAM to read it";
-                        spill.drop_serial(sp.serial);
-                    }
-                    if (from_ssd) {
-                        std::lock_guard<std::mutex> lk(spill_cost_mu);
-                        spill_cost.saw_read(sp_bytes, std::chrono::duration<double, std::milli>(Clock::now() - t0).count());
-                        std::fprintf(stderr, "strata serve: conversation cache: read %zu tokens back from the SSD tier in %.1f ms "
-                                             "(this prompt starts with %lld of them); on SSD %zu, %llu MiB\n", sp_tokens,
-                                     std::chrono::duration<double, std::milli>(Clock::now() - t0).count(), (long long) sp.tokens,
-                                     spill.size(), (unsigned long long) (spill.bytes() >> 20));
-                        incoming.emplace(std::move(image));
-                        taken = sp;   // (the restore below resumes at the SSD entry's prefix, not at the RAM tier's)
+                        try {
+                            auto sink = strata::core::conversation_snapshot_make_sink(
+                                ss, g, use_mtp ? &mtp.kv_state() : nullptr, restore_upto, std::move(on_prepare));
+                            if (strata::core::conversation_session_read_limits(limits, ss, g, use_mtp ? &mtp.kv_state() : nullptr,
+                                    (uint64_t) o.max_context, (uint64_t) std::max(o.prompt_cache, 1), why)) {
+                                if (spill.take_serial_streamed(sp.serial, *spill_id, limits, sink, meta, why, &sst)) {
+                                    from_ssd = true;
+                                    streamed_from_ssd = true;
+                                }
+                            } else {
+                                spill.drop_serial(sp.serial);
+                            }
+                        } catch (const std::bad_alloc&) {
+                            why = "not enough RAM to read it";
+                            sst.error = strata::core::SessionError::memory;
+                        }
+                        if (streamed_from_ssd) {
+                            const double ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+                            {
+                                std::lock_guard<std::mutex> lk(spill_cost_mu);
+                                spill_cost.saw_read(sp_bytes, ms);
+                            }
+                            std::fprintf(stderr, "strata serve: conversation cache: streamed %zu tokens directly from the SSD tier "
+                                                 "in %.1f ms (this prompt starts with %lld of them, %s); on SSD %zu, %llu MiB\n",
+                                         sp_tokens, ms, (long long) sp.tokens, sp.live ? "live" : "prefix checkpoint",
+                                         spill.size(), (unsigned long long) (spill.bytes() >> 20));
+                            if (sp.live) {
+                                live = std::move(meta.live.ids);
+                                live_imgs = std::move(meta.live.imgs);
+                                checks = std::move(meta.checkpoints);
+                                resume = sp.tokens;
+                                from_live = true;
+                            } else {
+                                checks.clear();
+                                for (ConvCheckpoint& c : meta.checkpoints)
+                                    if ((int64_t) c.ids.size() <= sp.tokens && starts_with(c.ids, c.imgs))
+                                        checks.push_back(std::move(c));
+                                for (const ConvCheckpoint& c : checks)
+                                    if ((int64_t) c.ids.size() == sp.tokens) { live = c.ids; live_imgs = c.imgs; break; }
+                                resume = sp.tokens;
+                                from_live = false;
+                            }
+                            cvec_cached = meta.cvec;
+#ifdef STRATA_WITH_LOOP
+                            loop_key_cached = meta.loop_key;
+#endif
+                            slot_source = -1;
+                            lent_slot = -1;
+                        } else {
+                            std::fprintf(stderr, "strata serve: conversation cache: could not stream %zu tokens back from the SSD tier "
+                                                 "(%s); the prompt is read again\n", sp_tokens, why.c_str());
+                            if (sst.target_modified) {
+                                // Live K/V buffers were partially overwritten before the read/checksum failed: reset cleanly.
+                                live.clear();
+                                live_imgs.clear();
+                                checks.clear();
+                                live_ok = false;
+                                resume = 0;
+                                from_live = false;
+                            }
+                        }
                     } else {
-                        std::fprintf(stderr, "strata serve: conversation cache: could not read %zu tokens back from the SSD tier "
-                                             "(%s); the prompt is read again\n", sp_tokens, why.c_str());
+                        strata::core::SavedConversation image;
+                        try {
+                            if (strata::core::conversation_session_read_limits(limits, ss, g, use_mtp ? &mtp.kv_state() : nullptr,
+                                    (uint64_t) o.max_context, (uint64_t) std::max(o.prompt_cache, 1), why) &&
+                                spill.take_serial(sp.serial, *spill_id, limits, image, why))
+                                from_ssd = true;
+                            else
+                                spill.drop_serial(sp.serial);   // (limits that cannot be formed: the entry cannot be read here either)
+                        } catch (const std::bad_alloc&) {
+                            why = "not enough RAM to read it";
+                            spill.drop_serial(sp.serial);
+                        }
+                        if (from_ssd) {
+                            std::lock_guard<std::mutex> lk(spill_cost_mu);
+                            spill_cost.saw_read(sp_bytes, std::chrono::duration<double, std::milli>(Clock::now() - t0).count());
+                            std::fprintf(stderr, "strata serve: conversation cache: read %zu tokens back from the SSD tier in %.1f ms "
+                                                 "(this prompt starts with %lld of them); on SSD %zu, %llu MiB\n", sp_tokens,
+                                         std::chrono::duration<double, std::milli>(Clock::now() - t0).count(), (long long) sp.tokens,
+                                         spill.size(), (unsigned long long) (spill.bytes() >> 20));
+                            incoming.emplace(std::move(image));
+                            taken = sp;   // (the restore below resumes at the SSD entry's prefix, not at the RAM tier's)
+                        } else {
+                            std::fprintf(stderr, "strata serve: conversation cache: could not read %zu tokens back from the SSD tier "
+                                                 "(%s); the prompt is read again\n", sp_tokens, why.c_str());
+                        }
                     }
                 }
             }
@@ -20573,7 +20696,7 @@ int main(int argc, char** argv) {
                         return 1;
                     }
                 }
-            } else if ((!from_live || incoming || slot_source >= 0) && !keep_branch && !reply_replaced && park_worth &&
+            } else if (!streamed_from_ssd && (!from_live || incoming || slot_source >= 0) && !keep_branch && !reply_replaced && park_worth &&
                        !swapped_parked && !park_current(incoming ? incoming->bytes() : 0)) {
                 std::printf("ERR %s\n", err.c_str());
                 return 1;

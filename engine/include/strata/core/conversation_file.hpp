@@ -134,6 +134,9 @@ struct SessionStatus {
     bool published = false;
     // write (POSIX): this filesystem cannot flush a folder (fsync EINVAL); the save succeeded without that flush
     bool dir_flush_unsupported = false;
+    // streamed read: true once the sink's prepare succeeded and target K/V buffers may have been written.
+    // On failure with target_modified == false the caller's live session is untouched; with true it must be reset.
+    bool target_modified = false;
 };
 
 // Progress of a file transfer: (bytes done, bytes in the file).  A write reports once when its temporary file is
@@ -244,6 +247,34 @@ uint64_t session_read_peak_bytes(uint64_t file_bytes);
 bool session_file_read(const std::string& path, const SessionFileIdentity& id, SavedConversation& image,
                        size_t& bytes, std::string& error, const SessionReadLimits& limits = {},
                        SessionStatus* status = nullptr);
+
+// Streaming destination for K/V payloads during session_file_read_streamed: receives validated metadata and streams
+// K/V bytes straight into live session buffers using only the 16 MiB file read buffer instead of allocating a full
+// host copy of every K/V layer in RAM.
+struct SessionKvSink {
+    // Called once after geometry, layer range, live state, checkpoints and K/V layer count are parsed — BEFORE any
+    // K/V bytes are read or target buffers modified.  Returning false aborts cleanly with target_modified == false.
+    std::function<bool(const SavedConversation& meta, size_t kv_layers, std::string& error)> prepare;
+    // Called at the start of each K/V layer with its parsed header; validates format/geometry against the target state
+    // and fills `expected_sizes` (the exact byte counts the file must hold for each of the 5 parts) and `copy_sizes`
+    // (<= expected_sizes; bytes past copy_sizes are still read and hashed for checksum integrity without writing to
+    // the target, avoiding unnecessary writes/page-faults on prefix restores).
+    std::function<bool(size_t layer, int format, int64_t cells, int64_t heads, int64_t head_dim,
+                       int64_t page_size, int64_t pooled_rows, int64_t idx_dim,
+                       std::array<size_t, 5>& expected_sizes, std::array<size_t, 5>& copy_sizes,
+                       std::string& error)> begin_layer;
+    // Streams `n` bytes at `offset` into `layer`'s part `part` (0=k, 1=v, 2=k_scale, 3=v_scale, 4=pooled).
+    std::function<bool(size_t layer, size_t part, size_t offset, const void* src, size_t n, std::string& error)> write;
+    // Called once after all K/V layers, optional trailing loop_key, payload checksum, and end marker pass.
+    std::function<bool(const SavedConversation& meta, std::string& error)> commit;
+};
+
+// Reads metadata (`meta.kv` stays empty) and streams K/V straight through `sink` with bounded host RAM (metadata +
+// 16 MiB read buffer instead of full K/V).  Full header, identity, bounds, and end-of-file payload checksum validation
+// still apply.  On failure, `status->target_modified` tells whether target K/V buffers may have been overwritten.
+bool session_file_read_streamed(const std::string& path, const SessionFileIdentity& id, const SessionKvSink& sink,
+                                SavedConversation& meta, size_t& bytes, std::string& error,
+                                const SessionReadLimits& limits = {}, SessionStatus* status = nullptr);
 
 // The folder the free-space preflight asks about for `path`, by the rules of Windows or of POSIX (exposed so both can
 // be tested anywhere).  Windows: backslashes and a trailing backslash, as GetDiskFreeSpaceExW requires for a UNC

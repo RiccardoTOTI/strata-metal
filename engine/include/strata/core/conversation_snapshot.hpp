@@ -46,6 +46,17 @@ bool conversation_kv_verify(const ConversationKv& image, const QsaState& state, 
 // conversation_kv_save).  Caller synchronizes the device first and keeps the state untouched while it is read.
 bool conversation_kv_source(SessionKvSource& source, const QsaState& state, const ModelGeometry& g,
                             int64_t upto, bool include_index, std::string& error);
+// Disk restore without a full host K/V copy: validates a K/V layer's on-disk header against `state` at `captured`
+// tokens and computes the exact expected part sizes and prefix copy sizes (`upto <= captured`), streams chunks
+// directly into `state`'s authoritative pools, and refreshes streaming/ring residency once finished.
+bool conversation_kv_sink_layer(const QsaState& state, const ModelGeometry& g, int64_t captured, int64_t upto,
+                                bool include_index, int format, int64_t cells, int64_t heads, int64_t head_dim,
+                                int64_t page_size, int64_t pooled_rows, int64_t idx_dim,
+                                std::array<size_t, 5>& expected_sizes, std::array<size_t, 5>& copy_sizes,
+                                std::string& error);
+bool conversation_kv_write_chunk(const QsaState& state, size_t part, size_t offset, const void* src, size_t n,
+                                 std::string& error);
+bool conversation_kv_refresh_residency(const QsaState& state, const ModelGeometry& g, int64_t upto, std::string& error);
 // The bytes of each K/V part (k, v, k_scale, v_scale, pooled) a snapshot of `upto` tokens holds: no state read.
 bool conversation_kv_part_sizes(const QsaState& state, const ModelGeometry& g, int64_t upto, bool include_index,
                                 std::array<uint64_t, 5>& sizes, std::string& error);
@@ -148,6 +159,13 @@ bool conversation_snapshot_sources(SavedConversation& meta, std::vector<SessionK
 bool conversation_snapshot_sources(SavedConversation& meta, std::vector<SessionKvSource>& sources,
                                    const ConversationView& view, const SessionState& session,
                                    const ModelGeometry& g, const QsaState* draft, std::string& error);
+// Disk restore without holding a full host K/V copy in RAM: constructs a SessionKvSink that validates parsed metadata,
+// runs `on_prepare` (e.g., elastic K/V grow + parking any outgoing conversation) BEFORE modifying live buffers,
+// streams each K/V layer (or its leading `restore_upto` prefix when `restore_upto > 0`) directly into `session` and
+// optional `draft`, and on commit refreshes residency and restores `meta.live` running state (when restoring live).
+SessionKvSink conversation_snapshot_make_sink(
+    SessionState& session, const ModelGeometry& g, const QsaState* draft, int64_t restore_upto,
+    std::function<bool(const SavedConversation& meta, std::string& error)> on_prepare = {});
 bool conversation_snapshot_validate(const SavedConversation& image, const SessionState& session,
                                     const ModelGeometry& g, const QsaState& draft, std::string& error);
 /// #2409: true when a restore (or a copy) on CUDA device `device` from the calling thread creates no copy stream: this

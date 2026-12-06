@@ -1026,6 +1026,68 @@ bool conversation_kv_source(SessionKvSource& out, const QsaState& st, const Mode
     return true;
 }
 
+bool conversation_kv_sink_layer(const QsaState& st, const ModelGeometry& g, int64_t captured, int64_t upto,
+                                bool index, int format, int64_t cells, int64_t heads, int64_t head_dim,
+                                int64_t page_size, int64_t pooled_rows, int64_t idx_dim,
+                                std::array<size_t, 5>& expected_sizes, std::array<size_t, 5>& copy_sizes,
+                                std::string& error) {
+    if (upto < 0 || upto > captured) {
+        error = "conversation snapshot: streamed prefix beyond the captured K/V";
+        return false;
+    }
+    Layout l_cap{};
+    if (!layout(st, g, captured, index, l_cap, error) || !valid(st, l_cap, captured, error)) return false;
+    if (format != l_cap.format || cells != l_cap.cells || heads != g.n_head_kv ||
+        head_dim != g.head_dim || page_size != l_cap.page_size || pooled_rows != l_cap.pooled_rows ||
+        idx_dim != g.idx_key_dim) {
+        error = "conversation snapshot: incompatible K/V geometry";
+        return false;
+    }
+    expected_sizes = {l_cap.data, l_cap.value_data, l_cap.scales, l_cap.value_scales, l_cap.pooled};
+    Layout l_copy = l_cap;
+    if (upto < captured) {
+        if (!layout(st, g, upto, index, l_copy, error) || !valid(st, l_copy, upto, error)) return false;
+    }
+    copy_sizes = {l_copy.data, l_copy.value_data, l_copy.scales, l_copy.value_scales, l_copy.pooled};
+    const auto dst = pools(st);
+    for (size_t i = 0; i < 5; ++i) {
+        if (copy_sizes[i] > expected_sizes[i]) {
+            error = "conversation snapshot: streamed prefix exceeds K/V payload";
+            return false;
+        }
+        if (copy_sizes[i] > 0 && !dst[i]) {
+            error = "conversation snapshot: missing target state buffer";
+            return false;
+        }
+    }
+    return true;
+}
+
+bool conversation_kv_write_chunk(const QsaState& st, size_t part, size_t offset, const void* src, size_t n,
+                                 std::string& error) {
+    if (n == 0) return true;
+    if (part >= 5) { error = "conversation snapshot: K/V part out of range"; return false; }
+    const auto dst = pools(st);
+    if (!dst[part]) { error = "conversation snapshot: missing target state buffer"; return false; }
+    uint8_t* target = static_cast<uint8_t*>(dst[part]) + offset;
+#if defined(STRATA_GPU_METAL)
+    std::memcpy(target, src, n);
+    core::progress_beat();
+    return true;
+#else
+    if (st.kv_mode != 0 && part < 4) {
+        std::memcpy(target, src, n);
+        core::progress_beat();
+        return true;
+    }
+    return transfer(target, src, n, error);
+#endif
+}
+
+bool conversation_kv_refresh_residency(const QsaState& st, const ModelGeometry& g, int64_t upto, std::string& error) {
+    return refresh_residency(st, g, upto, error);
+}
+
 bool conversation_kv_verify(const ConversationKv& image, const QsaState& st, const ModelGeometry& g,
                             int64_t upto, bool index, uint64_t& fingerprint, std::string& error) {
     conversation_park_join();

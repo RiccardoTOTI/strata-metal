@@ -443,7 +443,11 @@ private:
     // O_DIRECT is switched on the open descriptor: a filesystem that refuses it (EINVAL, e.g. tmpfs) keeps buffered
     // I/O, and the file is never opened twice
     void try_direct() {
-        if (O_DIRECT == 0 || buffered_forced()) return;
+        if (buffered_forced()) return;
+#ifdef F_NOCACHE
+        (void) ::fcntl(fd_, F_NOCACHE, 1);
+#endif
+        if (O_DIRECT == 0) return;
         const int fl = ::fcntl(fd_, F_GETFL);
         direct_ = fl >= 0 && ::fcntl(fd_, F_SETFL, fl | O_DIRECT) == 0;
     }
@@ -599,6 +603,17 @@ public:
             const size_t c = std::min(n, have_ - at_);
             std::memcpy(d, buf_.get() + at_, c);
             at_ += c; d += c; n -= c;
+        }
+        return true;
+    }
+    // Streams `n` bytes directly out of the 16 MiB read buffer into `fn(ptr, len)` with zero extra host copy.
+    template <class Fn>
+    bool read_stream(size_t n, Fn&& fn) {
+        while (n) {
+            if (at_ == have_ && !fill()) return false;
+            const size_t c = std::min(n, have_ - at_);
+            if (!fn(buf_.get() + at_, c)) return false;
+            at_ += c; n -= c;
         }
         return true;
     }
@@ -758,6 +773,32 @@ struct In {
         b.resize((size_t) n);
         return b.visit(0, b.size(), [&](uint8_t* p, size_t c, size_t) { return raw(p, c); });
     }
+    bool stream_part(size_t layer, size_t part, size_t expected, size_t copy_bytes, const SessionKvSink& sink) {
+        uint64_t n = 0;
+        const uint64_t limit = kv_layer < limits.max_kv_bytes.size() ? limits.max_kv_bytes[kv_layer][part] : UINT64_MAX;
+        if (!count(n, 1, limit)) return false;
+        if (n != expected)
+            return fail("K/V part byte count " + std::to_string(n) + " does not match expected " + std::to_string(expected));
+        if (n > left) return fail("payload ends early");
+        size_t offset = 0;
+        std::string sink_err;
+        const bool ok = f->read_stream((size_t) n, [&](const uint8_t* p, size_t c) -> bool {
+            hash.update(p, c);
+            if (offset < copy_bytes && sink.write) {
+                const size_t take = std::min(c, copy_bytes - offset);
+                if (!sink.write(layer, part, offset, p, take, sink_err)) return false;
+            }
+            offset += c;
+            return true;
+        });
+        if (!ok) {
+            if (!sink_err.empty()) { kind = SessionError::io; return fail(sink_err); }
+            kind = f->kind();
+            return fail("read error: " + f->error());
+        }
+        left -= n;
+        return true;
+    }
 };
 
 bool get_checkpoint(In& in, ConversationCheckpoint& c) {
@@ -800,6 +841,91 @@ bool get_payload(In& in, SavedConversation& s) {
         k.format = (int) format;
         if (!in.buffer(k.k, 0) || !in.buffer(k.v, 1) || !in.buffer(k.k_scale, 2) || !in.buffer(k.v_scale, 3) ||
             !in.buffer(k.pooled, 4)) return false;
+    }
+#ifdef STRATA_WITH_LOOP
+    s.loop_key = 0;
+    if (in.left == 16) {
+        uint64_t magic = 0, lk = 0;
+        if (!in.u64(magic) || !in.u64(lk)) return false;
+        if (magic != 0x4c4f4f504b455931ull) return in.fail("invalid trailing payload bytes");
+        s.loop_key = lk;
+    }
+#endif
+    return true;
+}
+
+uint64_t sat_add_local(uint64_t a, uint64_t b) { return a > UINT64_MAX - b ? UINT64_MAX : a + b; }
+uint64_t sat_mul_local(uint64_t a, uint64_t b) { return a && b > UINT64_MAX / a ? UINT64_MAX : a * b; }
+
+uint64_t streamed_state_bound(const SessionReadLimits& limits, uint64_t payload) {
+    uint64_t sum = 0;
+    for (uint64_t b : limits.max_state_bytes) {
+        if (b == UINT64_MAX) return std::min<uint64_t>(payload, uint64_t(256) << 20);
+        sum = sat_add_local(sum, b);
+    }
+    if (limits.max_tokens != UINT64_MAX)
+        sum = sat_add_local(sum, sat_mul_local(limits.max_tokens, sizeof(int32_t)));
+    return std::min(payload, sum);
+}
+
+bool get_payload_streamed(In& in, SavedConversation& s, const SessionKvSink& sink, uint64_t state_one,
+                          uint64_t file_size, bool& target_modified) {
+    for (auto& g : s.geometry) if (!in.i64(g)) return false;
+    if (in.limits.geometry && *in.limits.geometry != s.geometry)
+        return in.fail("saved with another model geometry than this runtime's");
+    uint64_t cvec = 0;
+    if (!in.i64(s.layer_lo) || !in.i64(s.layer_hi) || !in.u64(cvec)) return false;
+    if (in.limits.layer_range &&
+        (in.limits.layer_range->first != s.layer_lo || in.limits.layer_range->second != s.layer_hi))
+        return in.fail("saved with another layer range than this runtime's");
+    if (cvec > 1) return in.fail("invalid cvec flag");
+    s.cvec = cvec == 1;
+    if (!get_checkpoint(in, s.live)) return false;
+    uint64_t n = 0;
+    if (!in.count(n, 72, in.limits.max_checkpoints)) return false;
+    if (n > 0 && in.limits.admit) {
+        const uint64_t need = std::min(session_read_peak_bytes(file_size),
+                                       sat_add_local(sat_mul_local(n, state_one), uint64_t(4) << 20));
+        std::string why;
+        if (!in.limits.admit(need, why)) {
+            in.kind = SessionError::memory;
+            return in.fail(why);
+        }
+    }
+    s.checkpoints.resize((size_t) n);
+    for (auto& c : s.checkpoints) if (!get_checkpoint(in, c)) return false;
+    if (!in.count(n, 96, in.limits.max_kv_layers)) return false;
+    const size_t n_kv = (size_t) n;
+    if (sink.prepare) {
+        std::string err;
+        if (!sink.prepare(s, n_kv, err)) {
+            in.kind = SessionError::invalid;
+            return in.fail(err.empty() ? "streamed restore prepare refused" : err);
+        }
+    }
+    for (size_t j = 0; j < n_kv; ++j) {
+        in.kv_layer = j;
+        int64_t format = 0, cells = 0, heads = 0, head_dim = 0, page_size = 0, pooled_rows = 0, idx_dim = 0;
+        if (!in.i64(format) || !in.i64(cells) || !in.i64(heads) || !in.i64(head_dim) ||
+            !in.i64(page_size) || !in.i64(pooled_rows) || !in.i64(idx_dim)) return false;
+        if (format < INT32_MIN || format > INT32_MAX) return in.fail("invalid K/V format");
+        std::array<size_t, 5> expected{}, copy_bytes{};
+        if (sink.begin_layer) {
+            std::string err;
+            if (!sink.begin_layer(j, (int) format, cells, heads, head_dim, page_size, pooled_rows, idx_dim,
+                                  expected, copy_bytes, err)) {
+                in.kind = SessionError::invalid;
+                return in.fail(err.empty() ? "incompatible K/V layer" : err);
+            }
+        } else {
+            return in.fail("streamed restore requires a K/V layer validator");
+        }
+        for (size_t part = 0; part < 5; ++part) {
+            if (copy_bytes[part] > expected[part])
+                return in.fail("K/V copy extent exceeds layer size");
+            if (copy_bytes[part] > 0) target_modified = true;
+            if (!in.stream_part(j, part, expected[part], copy_bytes[part], sink)) return false;
+        }
     }
 #ifdef STRATA_WITH_LOOP
     s.loop_key = 0;
@@ -1311,6 +1437,84 @@ bool read_impl(const std::string& path, const SessionFileIdentity& id, SavedConv
     st.error = SessionError::none;
     return true;
 }
+
+bool read_streamed_impl(const std::string& path, const SessionFileIdentity& id, const SessionKvSink& sink,
+                        SavedConversation& meta, size_t& bytes, std::string& error,
+                        const SessionReadLimits& limits, SessionStatus& st) {
+    error.clear();
+    st = {};
+    st.error = SessionError::invalid;
+    RawFile raw;
+    uint64_t size = 0;
+    if (!raw.open_session(path, size)) {
+        st.error = raw.refused() ? SessionError::invalid : raw.kind();
+        error = "session file: " + path + ": " + raw.error();
+        return false;
+    }
+    if (size < kHeader + kTrailer) { error = "session file: size " + std::to_string(size) + " is below the minimum"; return false; }
+    const uint64_t max_size = session_read_max_file_bytes(limits);
+    if (size > max_size || size > (uint64_t) std::numeric_limits<size_t>::max()) {
+        error = "session file: size " + std::to_string(size) + " exceeds this engine's limit" +
+                (max_size == UINT64_MAX ? std::string() : " of " + std::to_string(max_size));
+        return false;
+    }
+    FileSource f(raw);
+    if (!f.ok()) { st.error = SessionError::memory; error = "session file: " + f.error(); return false; }
+    if (limits.progress) f.progress.emplace(limits.progress);
+    f.expected = size;
+    uint8_t h[kHeader];
+    if (!f.read(h, kHeader)) { st.error = f.kind(); error = "session file: header read error: " + f.error(); return false; }
+    uint32_t version = 0, hsize = 0;
+    uint64_t model = 0, config = 0, payload = 0, r0 = 0, r1 = 0, hh = 0;
+    std::memcpy(&version, h + 8, 4); std::memcpy(&hsize, h + 12, 4);
+    std::memcpy(&model, h + 16, 8); std::memcpy(&config, h + 24, 8); std::memcpy(&payload, h + 32, 8);
+    std::memcpy(&r0, h + 40, 8); std::memcpy(&r1, h + 48, 8); std::memcpy(&hh, h + 56, 8);
+    if (std::memcmp(h, kMagic, 8) != 0) { error = "session file: not a Strata session file (magic)"; return false; }
+    if (hh != session_hash64(h, 56, 0)) { error = "session file: header checksum mismatch"; return false; }
+    if (version != kVersion) { error = "session file: unsupported version " + std::to_string(version); return false; }
+    if (hsize != kHeader || r0 || r1) { error = "session file: invalid header fields"; return false; }
+    if (model != id.model) { error = "session file: saved with another model (model fingerprint differs)"; return false; }
+    if (config != id.config) { error = "session file: saved with another engine configuration (config fingerprint differs)"; return false; }
+    if (payload > size || size - kHeader - kTrailer != payload) {
+        error = "session file: size " + std::to_string(size) + " does not match the header (" +
+                std::to_string(kHeader + payload + kTrailer) + ")";
+        return false;
+    }
+    const uint64_t state_one = streamed_state_bound(limits, payload);
+    if (limits.admit) {
+        const uint64_t initial_need = std::min(session_read_peak_bytes(size),
+                                               sat_add_local(sat_add_local(kBlock, state_one), uint64_t(4) << 20));
+        std::string why;
+        if (!limits.admit(initial_need, why)) {
+            st.error = SessionError::memory;
+            error = "session file: " + why;
+            return false;
+        }
+    }
+    SavedConversation parsed;
+    In in{&f, SessionHasher(0), payload, error, limits};
+    if (!get_payload_streamed(in, parsed, sink, state_one, size, st.target_modified)) { st.error = in.kind; return false; }
+    if (in.left) { error = "session file: payload has " + std::to_string(in.left) + " unparsed bytes"; return false; }
+    uint8_t t[kTrailer];
+    if (!f.read(t, kTrailer)) { st.error = f.kind(); error = "session file: trailer read error: " + f.error(); return false; }
+    uint64_t ph = 0;
+    std::memcpy(&ph, t, 8);
+    if (ph != in.hash.digest()) { error = "session file: payload checksum mismatch"; return false; }
+    if (std::memcmp(t + 8, kEnd, 8) != 0) { error = "session file: bad end marker"; return false; }
+    if (sink.commit) {
+        std::string cerr;
+        if (!sink.commit(parsed, cerr)) {
+            st.error = SessionError::io;
+            st.target_modified = true;
+            error = "session file: " + (cerr.empty() ? std::string("streamed restore commit failed") : cerr);
+            return false;
+        }
+    }
+    meta = std::move(parsed);
+    bytes = (size_t) size;
+    st.error = SessionError::none;
+    return true;
+}
 } // namespace
 
 bool session_file_read(const std::string& path, const SessionFileIdentity& id, SavedConversation& image,
@@ -1321,6 +1525,22 @@ bool session_file_read(const std::string& path, const SessionFileIdentity& id, S
         ok = read_impl(path, id, image, bytes, error, limits, st);
     } catch (const std::bad_alloc&) {
         error = "session file: out of memory while reading " + path;
+        st.error = SessionError::memory;
+        ok = false;
+    }
+    if (status) *status = st;
+    return ok;
+}
+
+bool session_file_read_streamed(const std::string& path, const SessionFileIdentity& id, const SessionKvSink& sink,
+                                SavedConversation& meta, size_t& bytes, std::string& error,
+                                const SessionReadLimits& limits, SessionStatus* status) {
+    SessionStatus st;
+    bool ok = false;
+    try {
+        ok = read_streamed_impl(path, id, sink, meta, bytes, error, limits, st);
+    } catch (const std::bad_alloc&) {
+        error = "session file: out of memory while streaming " + path;
         st.error = SessionError::memory;
         ok = false;
     }

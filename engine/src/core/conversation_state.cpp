@@ -1015,4 +1015,72 @@ ConversationRestore conversation_snapshot_restore_prefix(const SavedConversation
         return ConversationRestore::transfer_failed;
     return ConversationRestore::restored;
 }
+
+SessionKvSink conversation_snapshot_make_sink(
+    SessionState& ss, const ModelGeometry& g, const QsaState* draft, int64_t restore_upto,
+    std::function<bool(const SavedConversation& meta, std::string& error)> on_prepare) {
+    struct Shared {
+        int64_t captured = 0;
+        int64_t upto = 0;
+        bool full_live = true;
+    };
+    auto sh = std::make_shared<Shared>();
+    SessionKvSink sink;
+    sink.prepare = [&ss, &g, draft, restore_upto, on_prepare = std::move(on_prepare), sh](
+                       const SavedConversation& meta, size_t kv_layers, std::string& error) -> bool {
+        if (!meta.live.stage_parts.empty())
+            return fail(error, "a running checkpoint's stage parts belong in the stage images, not in live.stage_parts");
+        if (meta.geometry != geometry_key(g)) return fail(error, "incompatible runtime geometry");
+        if (meta.layer_lo != ss.layer_lo || meta.layer_hi != ss.layer_hi)
+            return fail(error, "snapshot from another session layer range");
+#ifdef STRATA_WITH_LOOP
+        const ConversationView view{meta.live.ids, meta.live.imgs, meta.checkpoints, meta.cvec, meta.loop_key};
+#else
+        const ConversationView view{meta.live.ids, meta.live.imgs, meta.checkpoints, meta.cvec};
+#endif
+        if (!view_validate(view, ss, g, error) || !conversation_checkpoint_validate(meta.live, ss, g, error)) return false;
+        const size_t layers = owned_qsa(ss);
+        if (kv_layers != layers + (draft ? 1 : 0)) return fail(error, "invalid K/V layer count");
+        sh->captured = (int64_t) meta.live.ids.size();
+        if (restore_upto > 0) {
+            if (restore_upto > sh->captured)
+                return fail(error, "the requested prefix is beyond the saved conversation");
+            sh->upto = restore_upto;
+            sh->full_live = (restore_upto == sh->captured);
+        } else {
+            sh->upto = sh->captured;
+            sh->full_live = true;
+        }
+        if (on_prepare && !on_prepare(meta, error)) return false;
+        conversation_checkpoint_join(nullptr);
+        conversation_park_join();
+        return sync(error);
+    };
+    sink.begin_layer = [&ss, &g, draft, sh](size_t layer, int format, int64_t cells, int64_t heads, int64_t head_dim,
+                                            int64_t page_size, int64_t pooled_rows, int64_t idx_dim,
+                                            std::array<size_t, 5>& expected_sizes, std::array<size_t, 5>& copy_sizes,
+                                            std::string& error) -> bool {
+        const size_t layers = owned_qsa(ss);
+        const bool index = layer < layers;
+        if (!index && !draft) return fail(error, "unexpected draft K/V layer");
+        const QsaState& st = index ? owned(ss, layer) : *draft;
+        return conversation_kv_sink_layer(st, g, sh->captured, sh->upto, index, format, cells, heads, head_dim,
+                                          page_size, pooled_rows, idx_dim, expected_sizes, copy_sizes, error);
+    };
+    sink.write = [&ss, draft](size_t layer, size_t part, size_t offset, const void* src, size_t n,
+                              std::string& error) -> bool {
+        const size_t layers = owned_qsa(ss);
+        const QsaState& st = layer < layers ? owned(ss, layer) : *draft;
+        return conversation_kv_write_chunk(st, part, offset, src, n, error);
+    };
+    sink.commit = [&ss, &g, draft, sh](const SavedConversation& meta, std::string& error) -> bool {
+        const size_t layers = owned_qsa(ss);
+        for (size_t j = 0; j < layers; ++j)
+            if (!conversation_kv_refresh_residency(owned(ss, j), g, sh->upto, error)) return false;
+        if (draft && !conversation_kv_refresh_residency(*draft, g, sh->upto, error)) return false;
+        if (sh->full_live && !conversation_checkpoint_restore(meta.live, ss, g, error)) return false;
+        return true;
+    };
+    return sink;
+}
 } // namespace strata::core
