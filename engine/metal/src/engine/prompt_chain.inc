@@ -271,6 +271,9 @@ bool Window::pc_host_rows(const int64_t* tokens, int nT, int64_t pos0, const int
 bool Window::pc_chunk(const int64_t* tokens, int nT, int64_t pos0, std::string& err, const int64_t* next_tokens, int next_nT) {
     PromptBufs& b = pb_;
     strata::core::SessionState& ss = *ss_;
+    think_update_flags(tokens, nT, pos0);
+    adaptive_t1_ = false;
+    if (pos0 <= adaptive_skip_pos_) adaptive_skip_pos_ = INT64_MAX;
     const double th0 = now_ms();
     // ---- the rows: the embedding into every stream; the PLE table rows
     PcHost cur;
@@ -299,8 +302,9 @@ bool Window::pc_chunk(const int64_t* tokens, int nT, int64_t pos0, std::string& 
     ds.reserve(2400);
     nb_ = false;
     if (pend_fold_ > 0) {   // the last window's commit, first
-        fold(ds, pend_fold_, 1 - hp_);
+        fold(ds, pend_fold_, 1 - hp_, pend_fold_t1_);
         pend_fold_ = 0;
+        pend_fold_t1_ = false;
     }
     auto P_ = [&](int l, const std::string& fn, const mtl::Constants& c = {}, const std::string& key = "") {
         return P(l, fn, c, "pc:" + (key.empty() ? fn : key));
@@ -649,7 +653,7 @@ bool Window::pc_chunk(const int64_t* tokens, int nT, int64_t pos0, std::string& 
         if (taps_on_ && !tap_block_ && tap_slot_[l] >= 0 && loop_tap_here(l)) tap_dispatch(ds, l, b.R, b.bo, b.inj[cur_inj], tap_pro_buf(b.C + MAXT), nT);   // DFlash2
         pending = true;
         if (strata::kernels::cvec().covers(l)) {
-            cvec_dispatch(ds, b.R, b.bo, b.inj[cur_inj], l, nT, true);
+            cvec_dispatch(ds, b.R, b.bo, b.inj[cur_inj], l, nT, true, true);
             pending = false;
         }
         if (l == 0 && ple_on_) {

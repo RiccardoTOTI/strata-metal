@@ -76,3 +76,60 @@ kernel void cvec_apply(device float* R [[buffer(0)]],
         }
     }
 }
+
+// Secondary per-token gated additive control vector (e.g. anti-overthinking strictly inside <think>...</think>).
+// When flag[t] == 0.0f, returns immediately (0-ULP bit-exact no-op outside <think>).
+// grid (HC, ntok), 256 threads.
+struct CvecGateArgs {
+    uint layer;
+    uint n;
+    uint hc;
+    uint r_ld;
+    float scale;
+};
+
+kernel void cvec_add_gated(device float* R [[buffer(0)]],
+                           device const float* dir [[buffer(1)]],
+                           device const float* flag [[buffer(2)]],
+                           constant CvecGateArgs& a [[buffer(3)]],
+                           uint3 tg [[threadgroup_position_in_grid]],
+                           ushort tid [[thread_index_in_threadgroup]]) {
+    const uint c = tg.x, t = tg.y;
+    const float f = flag[t] * a.scale;
+    if (f == 0.0f) return;
+    const uint n = a.n;
+    device float* r = R + (ulong(t) * a.r_ld + ulong(c) * n);
+    device const float* v = dir + ulong(a.layer) * n;
+    for (uint d = tid; d < n; d += 256u) r[d] = fma(f, v[d], r[d]);
+}
+
+// CAA calibration tap: sum R[t][c][d] over all c in [0, hc) and all tokens t with flag[t] > 0 (inside <think>).
+// out_sum: [G_NL * n] floats, out_cnt: [G_NL] uints (number of (t, c) rows summed).
+// grid (ceil(n / 256)), 256 threads per layer dispatch.
+struct CvecTapArgs {
+    uint layer;
+    uint n;
+    uint hc;
+    uint r_ld;
+    uint n_tok;
+};
+
+kernel void cvec_tap_accum(device const float* R [[buffer(0)]],
+                           device const float* flag [[buffer(1)]],
+                           device float* out_sum [[buffer(2)]],
+                           device uint* out_cnt [[buffer(3)]],
+                           constant CvecTapArgs& a [[buffer(4)]],
+                           uint gid [[thread_position_in_grid]]) {
+    if (gid >= a.n) return;
+    float s = 0.0f;
+    uint cnt = 0u;
+    for (uint t = 0u; t < a.n_tok; ++t) {
+        if (flag[t] <= 0.0f) continue;
+        for (uint c = 0u; c < a.hc; ++c) {
+            s += R[(ulong(t) * a.r_ld + ulong(c) * a.n) + gid];
+            ++cnt;
+        }
+    }
+    out_sum[ulong(a.layer) * a.n + gid] += s;
+    if (gid == 0u) out_cnt[a.layer] += cnt;
+}

@@ -46,7 +46,8 @@ int main(int argc, char** argv) {
         {"prompt_gdn", lib_prompt_gdn()},      {"prompt_qsa", lib_prompt_qsa()},
         {"prompt_qsa_k4", lib_prompt_qsa(false, true)},
         {"mtp", lib_mtp(edir)},                {"mtp_chain", lib_mtp_chain(edir)},
-        {"dflash2", lib_dflash2(edir)},        {"coop_probe", lib_coop_probe()},
+        {"dflash2", lib_dflash2(edir)},        {"cvec", lib_cvec(edir)},
+        {"coop_probe", lib_coop_probe()},
     };
     gguf::File gf, gf2;
     mtl::Buffer W;

@@ -515,7 +515,7 @@ int Window::loop_qi(int l) const {
     for (int k = lp_->core_start; k < l; ++k) r += k % G_QI == G_QI - 1;
     return G_NL / G_QI + (pass_ - 1) * lp_->nqc + r;
 }
-bool Window::loop_tap_here(int l) const { return !lp_ || (lp_->core(l) ? pass_ == lp_->T - 1 : pass_ == 0); }
+bool Window::loop_tap_here(int l) const { return !lp_ || adaptive_t1_ || (lp_->core(l) ? pass_ == lp_->T - 1 : pass_ == 0); }
 int Window::loop_extra_qsa() const { return lp_ ? (lp_->T - 1) * lp_->nqc : 0; }
 // every GDN state slot with the physical layer whose weights it runs (fold, the slot lists)
 std::vector<std::pair<int, int>> Window::gdn_slots() const {
@@ -767,7 +767,8 @@ void Window::loop_mixer(std::vector<mtl::Dispatch>& ds, int p, int step, int nto
 
 // layers 1..NL-1 of a window, looped: prelude and core pass 0, the extra core passes, the coda
 void Window::loop_layers(std::vector<mtl::Dispatch>& ds, int Tn, int64_t pos0) {
-    if (!lp_) {
+    if (!lp_ || adaptive_t1_) {
+        pass_ = 0;
         for (int l = 1; l < G_NL; ++l) layer(ds, l, Tn, pos0);
         return;
     }
