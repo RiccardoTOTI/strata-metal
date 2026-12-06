@@ -40,9 +40,11 @@ int main(int argc, char** argv) {
     const std::string kqp = kq ? "#define STRATA_KQ_DOWN 1\n" : "";
     const std::pair<const char*, MslLib> libs[] = {
         {"core", lib_core(f16, kqp)},          {"gdn", lib_gdn()},
-        {"qsa", lib_qsa()},                    {"sample", lib_sample()},
+        {"qsa", lib_qsa()},                    {"qsa_v4", lib_qsa(true, false)},
+        {"qsa_k4", lib_qsa(false, true)},      {"sample", lib_sample()},
         {"ple", lib_ple(edir)},                {"prompt", lib_prompt(kqp)},
         {"prompt_gdn", lib_prompt_gdn()},      {"prompt_qsa", lib_prompt_qsa()},
+        {"prompt_qsa_k4", lib_prompt_qsa(false, true)},
         {"mtp", lib_mtp(edir)},                {"mtp_chain", lib_mtp_chain(edir)},
         {"dflash2", lib_dflash2(edir)},        {"coop_probe", lib_coop_probe()},
     };

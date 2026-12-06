@@ -88,10 +88,12 @@ struct QsaArgs {
 };
 
 // cache layout per layer
-//   kq [cell][kv head][256] int8, vq [cell][kv head][256] int8 (or [128] packed int4 when STRATA_KV_V4), ks/vs [cell][kv head][4] half
+//   kq [cell][kv head][256] int8 (or [128] packed int4 when STRATA_KV_K4)
+//   vq [cell][kv head][256] int8 (or [128] packed int4 when STRATA_KV_V4 or STRATA_KV_K4)
+//   ks/vs [cell][kv head][4] half (or [8] half per-32 scales when STRATA_KV_K4)
 //   tail [4][128] f32 (slot = cell % 4), dead [128], pooled [max_cells / 4 + 1][128]
 static inline float load_vq_elem(device const char* vq, uint rowi, uint d) {
-#ifdef STRATA_KV_V4
+#if defined(STRATA_KV_V4) || defined(STRATA_KV_K4)
     const uchar b = ((device const uchar*)vq)[rowi * (QD / 2) + (d >> 1)];
     const int q = int((d & 1u) ? (b >> 4) : (b & 0xFu)) - 8;
     return float(q);
@@ -99,6 +101,45 @@ static inline float load_vq_elem(device const char* vq, uint rowi, uint d) {
     return float(vq[rowi * QD + d]);
 #endif
 }
+
+#ifdef STRATA_KV_K4
+static inline float load_kq_elem(device const char* kq, uint rowi, uint d) {
+    const uchar b = ((device const uchar*)kq)[rowi * (QD / 2) + (d >> 1)];
+    const int q = int((d & 1u) ? (b >> 4) : (b & 0xFu)) - 8;
+    return float(q);
+}
+
+// Orthonormal 256-point Fast Walsh-Hadamard Transform (scale 1/16, self-inverse) across 256 threads (1 dim/thread).
+static inline float fwht256_tg(float x, threadgroup float* row, ushort tid, ushort lane) {
+    x *= 0.0625f;
+    for (ushort h = 1; h < 32; h <<= 1) {
+        const float y = simd_shuffle_xor(x, h);
+        x = ((lane & h) == 0u) ? (x + y) : (y - x);
+    }
+    row[tid] = x;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    {
+        const float y = row[tid ^ 32u];
+        x = ((tid & 32u) == 0u) ? (x + y) : (y - x);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    row[tid] = x;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    {
+        const float y = row[tid ^ 64u];
+        x = ((tid & 64u) == 0u) ? (x + y) : (y - x);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    row[tid] = x;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    {
+        const float y = row[tid ^ 128u];
+        x = ((tid & 128u) == 0u) ? (x + y) : (y - x);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    return x;
+}
+#endif
 
 static inline float tg_sum256(float v, threadgroup float* part, ushort sg, ushort lane, ushort nsg) {
     v = simd_sum(v);
@@ -189,7 +230,7 @@ kernel void qsa_prep(device const float* qfull [[buffer(0)]], device const float
     if (qsa_rows) {
         const ulong sl = rinfo[8 + 4 * t];
         kqr = kq + sl * rinfo[0];
-#ifdef STRATA_KV_V4
+#if defined(STRATA_KV_V4) && !defined(STRATA_KV_K4)
         vqr = vq + sl * (rinfo[0] >> 1);
 #else
         vqr = vq + sl * rinfo[0];
@@ -199,20 +240,41 @@ kernel void qsa_prep(device const float* qfull [[buffer(0)]], device const float
     }
     if (r < QH) {
         const float x = qfull[(t * QH + r) * 2 * QD + tid];
-        const float o = norm_rope(x, 0.0f, qn, row, part, tid, sg, lane, QD, a.eps, cs, absp, true, mt);
+        float o = norm_rope(x, 0.0f, qn, row, part, tid, sg, lane, QD, a.eps, cs, absp, true, mt);
+#ifdef STRATA_KV_K4
+        o = fwht256_tg(o, row, tid, lane);
+#endif
         qcur[(t * QH + r) * QD + tid] = o;
     } else if (r < QH + 2 * QKV) {
         const bool isv = r >= QH + QKV;
         const int h = r - QH - (isv ? QKV : 0);
         float x = (isv ? vcur : kcur)[(t * QKV + h) * QD + tid];
         if (!isv) x = norm_rope(x, 0.0f, kn, row, part, tid, sg, lane, QD, a.eps, cs, absp, true, mt);
+        const uint rowi = cell * QKV + uint(h);
+#ifdef STRATA_KV_K4
+        // FWHT-256 + per-32 q4_0-style signed int4 [-8..+7] (+8 bias, 2 nibbles/byte) for both K and V
+        x = fwht256_tg(x, row, tid, lane);
+        float amax_v = fabs(x), mval = x;
+        for (ushort o = 16; o > 0; o >>= 1) {
+            const float a_o = simd_shuffle_xor(amax_v, o);
+            const float v_o = simd_shuffle_xor(mval, o);
+            if (a_o > amax_v || (a_o == amax_v && v_o > mval)) { amax_v = a_o; mval = v_o; }
+        }
+        const half sh = half(mval / -8.0f);
+        const float sf = float(sh);
+        int q = 8;
+        if (sf != 0.0f) q = clamp(int(rint(x / sf)) + 8, 0, 15);
+        const int q_other = simd_shuffle_xor(q, 1);
+        if ((tid & 1u) == 0u)
+            ((device uchar*)(isv ? vqr : kqr))[rowi * (QD / 2) + (tid >> 1)] = uchar(q | (q_other << 4));
+        if (lane == 0u) (isv ? vscr : kscr)[rowi * 8 + sg] = sh;
+#else
         // int8 with an fp16 scale per 64 values: groups = simdgroup pairs (64 threads)
         float m = simd_max(fabs(x));
         if (lane == 0) amax[sg] = m;
         threadgroup_barrier(mem_flags::mem_threadgroup);
         const int g = tid >> 6;
         m = max(amax[2 * g], amax[2 * g + 1]);
-        const uint rowi = cell * QKV + uint(h);
 #ifdef STRATA_KV_V4
         if (isv) {
             // 4-bit symmetric signed int4 [-7..+7] packed 2 nibbles/byte (+8 bias), fp16 scale per 64 values
@@ -239,6 +301,7 @@ kernel void qsa_prep(device const float* qfull [[buffer(0)]], device const float
         if (sf > 0.0f) q = clamp(int(rint(x / sf)), -127, 127);
         (isv ? vqr : kqr)[rowi * QD + tid] = char(q);
         if ((tid & 63) == 0) (isv ? vscr : kscr)[rowi * 4 + g] = sh;
+#endif
 #endif
     } else {
         const int h = r - QH - 2 * QKV;
@@ -385,7 +448,7 @@ kernel void qsa_attn(device const float* qcur [[buffer(0)]], device const char* 
     if (qsa_rows) {
         const ulong sl = rinfo[8 + 4 * t];
         kq += sl * rinfo[0];
-#ifdef STRATA_KV_V4
+#if defined(STRATA_KV_V4) && !defined(STRATA_KV_K4)
         vq += sl * (rinfo[0] >> 1);
 #else
         vq += sl * rinfo[0];
@@ -408,10 +471,20 @@ kernel void qsa_attn(device const float* qcur [[buffer(0)]], device const char* 
     // scores: 12 x 64 dots of 256; simdgroup sg takes cells sg, sg + 8, ...; lanes split the 256 dims (8 each)
     for (int c = sg; c < nc; c += 8) {
         const uint rowi = uint(cid[c]) * QKV + uint(g);
-        device const char* kr = kq + rowi * QD;
         float kv[8];
+#ifdef STRATA_KV_K4
+        const uchar4 b4 = ((device const uchar4*)(((device const uchar*)kq) + rowi * (QD / 2)))[lane];
+        const float scl = float(ksc[rowi * 8 + (lane >> 2)]);
+        const float bias = -8.0f * scl;
+        kv[0] = fma(float(b4.x & 0xFu), scl, bias); kv[1] = fma(float(b4.x >> 4), scl, bias);
+        kv[2] = fma(float(b4.y & 0xFu), scl, bias); kv[3] = fma(float(b4.y >> 4), scl, bias);
+        kv[4] = fma(float(b4.z & 0xFu), scl, bias); kv[5] = fma(float(b4.z >> 4), scl, bias);
+        kv[6] = fma(float(b4.w & 0xFu), scl, bias); kv[7] = fma(float(b4.w >> 4), scl, bias);
+#else
+        device const char* kr = kq + rowi * QD;
         const float scl = float(ksc[rowi * 4 + (lane >> 3)]);
         for (int i = 0; i < 8; ++i) kv[i] = float(kr[lane * 8 + i]) * scl;
+#endif
         for (int h = 0; h < HPG; ++h) {
             float d = 0.0f;
             for (int i = 0; i < 8; ++i) d = fma(qs[h][lane * 8 + i], kv[i], d);
@@ -441,7 +514,11 @@ kernel void qsa_attn(device const float* qcur [[buffer(0)]], device const char* 
     for (int h = 0; h < HPG; ++h) acc[h] = 0.0f;
     for (int c = 0; c < nc; ++c) {
         const uint rowi = uint(cid[c]) * QKV + uint(g);
+#ifdef STRATA_KV_K4
+        const float v = load_vq_elem(vq, rowi, tid) * float(vsc[rowi * 8 + (tid >> 5)]);
+#else
         const float v = load_vq_elem(vq, rowi, tid) * float(vsc[rowi * 4 + (tid >> 6)]);
+#endif
         for (int h = 0; h < HPG; ++h) acc[h] = fma(s[h][c], v, acc[h]);
     }
     for (int h = 0; h < HPG; ++h) {
@@ -475,6 +552,9 @@ kernel void qsa_merge(device const float* part [[buffer(0)]], device const float
     // are NaN; a bare divide then writes a canonical qNaN into xp and from there into the residual stream.  Nothing
     // to attend to means zero, which is what the rest of the path assumes.  (L > 0 is false for NaN as well.)
     o = (L > 0.0f) ? o / L : 0.0f;
+#ifdef STRATA_KV_K4
+    o = fwht256_tg(o, msum, tid, tid & 31);
+#endif
     const float gate = qfull[(t * QH + h) * 2 * QD + QD + tid];
     const float y = o * (1.0f / (1.0f + exp(-gate)));
     // prepared planes (xprep layout) of the n = QH * QD vector

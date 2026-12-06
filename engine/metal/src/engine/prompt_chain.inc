@@ -67,7 +67,7 @@ bool Window::pc_setup(int C) {
         auto cc = [&](const MslLib& L) { return cx_->compile(L.files, L.prelude); };
         b.lib = cc(lib_prompt(kq_down_prelude(f_)));
         b.lgdn = cc(lib_prompt_gdn());
-        b.lqsa = cc(lib_prompt_qsa(kv_v4_));
+        b.lqsa = cc(lib_prompt_qsa(kv_v4_, kv_k4_));
         b.k4 = coop_k4();
     }
     // pc_chunk's GPU submissions complete before it returns. Only scratch buffers are replaced;

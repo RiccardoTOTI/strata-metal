@@ -31,7 +31,11 @@ kernel void qsa_attn_mm(device const half* qh [[buffer(0)]], device const char* 
     threadgroup float s[16 * QCH];
     threadgroup half p[16 * QCH];
     threadgroup int cid[QCH];
+#ifdef STRATA_KV_K4
+    threadgroup half vs[QCH][8];
+#else
     threadgroup half vs[QCH][4];
+#endif
     const int chunk = int(tg.x), g = int(tg.y), t = int(tg.z);
     const uint n_kv = a.pos0 + uint(t) + 1, width = min(n_kv, uint(QBUDGET));
     const int c0 = chunk * QCH;
@@ -44,7 +48,11 @@ kernel void qsa_attn_mm(device const half* qh [[buffer(0)]], device const char* 
     for (int c = lane; c < QCH; c += 32) {
         const int id = c < nc ? ids[t * QBUDGET + c0 + c] : -1;
         cid[c] = id;
+#ifdef STRATA_KV_K4
+        for (int j = 0; j < 8; ++j) vs[c][j] = id >= 0 ? vsc[(uint(id) * QKV + g) * 8 + j] : half(0.0f);
+#else
         for (int j = 0; j < 4; ++j) vs[c][j] = id >= 0 ? vsc[(uint(id) * QKV + g) * 4 + j] : half(0.0f);
+#endif
     }
     simdgroup_barrier(mem_flags::mem_threadgroup);
     if (qsa_stop == 1) { if (lane < HPG) { pp[lane * (QD + 2) + QD] = 1.0f; pp[lane * (QD + 2) + QD + 1] = 1.0f; } return; }
@@ -67,7 +75,11 @@ kernel void qsa_attn_mm(device const half* qh [[buffer(0)]], device const char* 
                     // the row is clamped and the select is on the value: a select with the device load in the arm
                     // loses the threadgroup on the M1 (macOS 26, measured); the discarded value cannot matter
                     const uint row = uint(max(id, 0)) * QKV + g;
+#ifdef STRATA_KV_K4
+                    const float v = load_kq_elem(kq, row, uint(k)) * float(ksc[row * 8 + (k >> 5)]);
+#else
                     const float v = float(kq[row * QD + k]) * float(ksc[row * 4 + (k >> 6)]);
+#endif
                     rk[i] = id >= 0 ? half(v) : half(0.0f);
                 }
             } else
@@ -78,8 +90,16 @@ kernel void qsa_attn_mm(device const half* qh [[buffer(0)]], device const char* 
                 half4 w = half4(0.0h);
                 if (id >= 0) {
                     const uint row = uint(id) * QKV + g;
+#ifdef STRATA_KV_K4
+                    const uchar2 b2 = *(device const uchar2*)(((device const uchar*)kq) + row * (QD / 2) + (k >> 1));
+                    const float sc = float(ksc[row * 8 + (k >> 5)]);
+                    const float bias = -8.0f * sc;
+                    w = half4(fma(float(b2.x & 0xFu), sc, bias), fma(float(b2.x >> 4), sc, bias),
+                              fma(float(b2.y & 0xFu), sc, bias), fma(float(b2.y >> 4), sc, bias));
+#else
                     const char4 q4 = *(device const char4*)(kq + row * QD + k);
                     w = half4(float4(q4) * float(ksc[row * 4 + (k >> 6)]));
+#endif
                 }
                 rk[i] = w.x; rk[i + 1] = w.y; rk[i + 2] = w.z; rk[i + 3] = w.w;
             }
@@ -124,7 +144,11 @@ kernel void qsa_attn_mm(device const half* qh [[buffer(0)]], device const char* 
                     const auto ix = rv.get_multidimensional_index(i);   // (cell, dim)
                     const int c = c0 + ix[0], d = d0 + ix[1], id = cid[c];
                     const uint row = uint(max(id, 0)) * QKV + g;   // clamped, as in the S fill above
+#ifdef STRATA_KV_K4
+                    const float v = load_vq_elem(vq, row, uint(d)) * float(vs[c][d >> 5]);
+#else
                     const float v = load_vq_elem(vq, row, uint(d)) * float(vs[c][d >> 6]);
+#endif
                     rv[i] = id >= 0 ? half(v) : half(0.0f);
                 }
                 tPh = tP.template slice<32, 16>(c0, 0);
@@ -159,6 +183,9 @@ kernel void qsa_q_f16(device const float* q [[buffer(0)]], device half* qh [[buf
 kernel void qsa_merge_h(device const float* part [[buffer(0)]], device const float* qfull [[buffer(1)]],
                         device half* xh [[buffer(2)]], constant QsaArgs& a [[buffer(3)]],
                         uint3 tg [[threadgroup_position_in_grid]], ushort tid [[thread_index_in_threadgroup]]) {
+#ifdef STRATA_KV_K4
+    threadgroup float row[256];
+#endif
     const int h = int(tg.x), t = int(tg.y);
     const int nchunks = (QBUDGET + QCH - 1) / QCH;
     const uint n_kv = a.pos0 + uint(t) + 1, width = min(n_kv, uint(QBUDGET));
@@ -174,6 +201,9 @@ kernel void qsa_merge_h(device const float* part [[buffer(0)]], device const flo
         o = fma(q[tid], e, o);
     }
     o = (L > 0.0f) ? o / L : 0.0f;   // an empty row (M stays -INFINITY) makes exp(-inf - -inf) NaN; see qsa.metal
+#ifdef STRATA_KV_K4
+    o = fwht256_tg(o, row, tid, tid & 31);
+#endif
     const float gate = qfull[(t * QH + h) * 2 * QD + QD + tid];
     const float y = o * (1.0f / (1.0f + exp(-gate)));
     xh[(uint(t) * QH + uint(h)) * QD + tid] = half(y);
@@ -283,17 +313,50 @@ kernel void qsa_flash(device const half* qh [[buffer(0)]], device const char* kq
             const int id0 = cid[lane], id1 = cid[lane + 32];
             const uint row0 = uint(max(id0, 0)) * QKV + g;
             const uint row1 = uint(max(id1, 0)) * QKV + g;
+#ifndef STRATA_KV_K4
             const float sc0 = id0 >= 0 ? float(ksc[row0 * 4 + sg]) : 0.0f;
             const float sc1 = id1 >= 0 ? float(ksc[row1 * 4 + sg]) : 0.0f;
+#endif
             auto tA = tQ.template slice<32, 16>(d0, 0);
             auto s = opS.template get_destination_cooperative_tensor<decltype(tA), decltype(tK), float>();
             for (uint16_t i = 0; i < s.get_capacity(); ++i)
                 if (s.is_valid_element(i)) s[i] = 0.0f;
             for (int k0 = d0; k0 < d0 + 64; k0 += 32) {
-                device const char4* kp0 = (device const char4*)(kq + row0 * QD + k0);
-                device const char4* kp1 = (device const char4*)(kq + row1 * QD + k0);
                 threadgroup half4* dst0 = (threadgroup half4*)(kv_tg + lane * 32);
                 threadgroup half4* dst1 = (threadgroup half4*)(kv_tg + (lane + 32) * 32);
+#ifdef STRATA_KV_K4
+                const int grp = k0 >> 5;
+                if (id0 >= 0) {
+                    const float sc0 = float(ksc[row0 * 8 + grp]);
+                    const float b0 = -8.0f * sc0;
+                    device const uchar4* kp0 = (device const uchar4*)(((device const uchar*)kq) + row0 * (QD / 2) + (k0 >> 1));
+                    for (int j = 0; j < 4; ++j) {
+                        const uchar4 u4 = kp0[j];
+                        dst0[2 * j + 0] = half4(fma(float(u4.x & 0xFu), sc0, b0), fma(float(u4.x >> 4), sc0, b0),
+                                                fma(float(u4.y & 0xFu), sc0, b0), fma(float(u4.y >> 4), sc0, b0));
+                        dst0[2 * j + 1] = half4(fma(float(u4.z & 0xFu), sc0, b0), fma(float(u4.z >> 4), sc0, b0),
+                                                fma(float(u4.w & 0xFu), sc0, b0), fma(float(u4.w >> 4), sc0, b0));
+                    }
+                } else {
+                    for (int j = 0; j < 8; ++j) dst0[j] = half4(0.0h);
+                }
+                if (id1 >= 0) {
+                    const float sc1 = float(ksc[row1 * 8 + grp]);
+                    const float b1 = -8.0f * sc1;
+                    device const uchar4* kp1 = (device const uchar4*)(((device const uchar*)kq) + row1 * (QD / 2) + (k0 >> 1));
+                    for (int j = 0; j < 4; ++j) {
+                        const uchar4 u4 = kp1[j];
+                        dst1[2 * j + 0] = half4(fma(float(u4.x & 0xFu), sc1, b1), fma(float(u4.x >> 4), sc1, b1),
+                                                fma(float(u4.y & 0xFu), sc1, b1), fma(float(u4.y >> 4), sc1, b1));
+                        dst1[2 * j + 1] = half4(fma(float(u4.z & 0xFu), sc1, b1), fma(float(u4.z >> 4), sc1, b1),
+                                                fma(float(u4.w & 0xFu), sc1, b1), fma(float(u4.w >> 4), sc1, b1));
+                    }
+                } else {
+                    for (int j = 0; j < 8; ++j) dst1[j] = half4(0.0h);
+                }
+#else
+                device const char4* kp0 = (device const char4*)(kq + row0 * QD + k0);
+                device const char4* kp1 = (device const char4*)(kq + row1 * QD + k0);
                 if (id0 >= 0) {
                     for (int j = 0; j < 8; ++j) dst0[j] = half4(float4(kp0[j]) * sc0);
                 } else {
@@ -304,6 +367,7 @@ kernel void qsa_flash(device const half* qh [[buffer(0)]], device const char* kq
                 } else {
                     for (int j = 0; j < 8; ++j) dst1[j] = half4(0.0h);
                 }
+#endif
                 simdgroup_barrier(mem_flags::mem_threadgroup);
                 tA = tQ.template slice<32, 16>(k0, 0);
                 opS.run(tA, tK, s);
@@ -341,8 +405,26 @@ kernel void qsa_flash(device const half* qh [[buffer(0)]], device const char* kq
             const int id = cid[c0 + lane];
             if (id >= 0) {
                 const uint row = uint(id) * QKV + g;
+#ifdef STRATA_KV_K4
+                const float sc0 = float(vsc[row * 8 + sg * 2 + 0]);
+                const float sc1 = float(vsc[row * 8 + sg * 2 + 1]);
+                const float b0 = -8.0f * sc0, b1 = -8.0f * sc1;
+                device const uchar* vp = ((device const uchar*)vq) + row * (QD / 2) + (d0 >> 1);
+                for (int j = 0; j < 32; j += 4) {
+                    const float sc = (j < 16) ? sc0 : sc1;
+                    const float bias = (j < 16) ? b0 : b1;
+                    const uchar4 b4 = *(device const uchar4*)(vp + j);
+                    kv_tg[(2 * j + 0) * 32 + lane] = half(fma(float(b4.x & 0xFu), sc, bias));
+                    kv_tg[(2 * j + 1) * 32 + lane] = half(fma(float(b4.x >> 4),   sc, bias));
+                    kv_tg[(2 * j + 2) * 32 + lane] = half(fma(float(b4.y & 0xFu), sc, bias));
+                    kv_tg[(2 * j + 3) * 32 + lane] = half(fma(float(b4.y >> 4),   sc, bias));
+                    kv_tg[(2 * j + 4) * 32 + lane] = half(fma(float(b4.z & 0xFu), sc, bias));
+                    kv_tg[(2 * j + 5) * 32 + lane] = half(fma(float(b4.z >> 4),   sc, bias));
+                    kv_tg[(2 * j + 6) * 32 + lane] = half(fma(float(b4.w & 0xFu), sc, bias));
+                    kv_tg[(2 * j + 7) * 32 + lane] = half(fma(float(b4.w >> 4),   sc, bias));
+                }
+#elif defined(STRATA_KV_V4)
                 const float sc = float(vsc[row * 4 + sg]);
-#ifdef STRATA_KV_V4
                 const float bias = -8.0f * sc;
                 device const uchar* vp = ((device const uchar*)vq) + row * (QD / 2) + (d0 >> 1);
                 for (int j = 0; j < 32; j += 4) {
@@ -357,6 +439,7 @@ kernel void qsa_flash(device const half* qh [[buffer(0)]], device const char* kq
                     kv_tg[(2 * j + 7) * 32 + lane] = half(fma(float(b4.w >> 4),   sc, bias));
                 }
 #else
+                const float sc = float(vsc[row * 4 + sg]);
                 device const char* vp = vq + row * QD + d0;
                 for (int j = 0; j < 64; j += 4) {
                     const char4 v4 = *(device const char4*)(vp + j);
@@ -378,6 +461,45 @@ kernel void qsa_flash(device const half* qh [[buffer(0)]], device const char* kq
             if (acc.is_valid_element(i)) tot[i] = fma(tot[i], fac[acc.get_multidimensional_index(i)[1]], acc[i]);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
+#ifdef STRATA_KV_K4
+    // Reuse sp[4][16 * QCH] (4096 floats >= HPG * 256) to assemble each head's 256 dims and apply inverse FWHT-256
+    threadgroup float* flat_o = &sp[0][0];
+    for (uint16_t i = 0; i < acc.get_capacity(); ++i)
+        if (acc.is_valid_element(i)) {
+            const auto ix = acc.get_multidimensional_index(i);   // (dim, row)
+            const int h = ix[1], d = d0 + ix[0];
+            if (h < HPG) {
+                const float ls = lsum[h];
+                flat_o[h * QD + d] = (ls > 0.0f) ? (tot[i] / ls) : 0.0f;
+            }
+        }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (int h = sg; h < HPG; h += 4) {
+        float reg[8];
+        for (int j = 0; j < 8; ++j) reg[j] = flat_o[h * QD + j * 32 + lane] * 0.0625f;
+        for (ushort step = 1; step < 32; step <<= 1) {
+            for (int j = 0; j < 8; ++j) {
+                const float y = simd_shuffle_xor(reg[j], step);
+                reg[j] = ((lane & step) == 0u) ? (reg[j] + y) : (y - reg[j]);
+            }
+        }
+        for (int st = 1; st < 8; st <<= 1) {
+            for (int j = 0; j < 8; j += 2 * st) {
+                for (int k = 0; k < st; ++k) {
+                    const float a0 = reg[j + k], b0 = reg[j + k + st];
+                    reg[j + k] = a0 + b0;
+                    reg[j + k + st] = a0 - b0;
+                }
+            }
+        }
+        const int hh = g * HPG + h;
+        for (int j = 0; j < 8; ++j) {
+            const int d = j * 32 + lane;
+            const float gate = qfull[(uint(t) * QH + hh) * 2 * QD + QD + d];
+            xqh[(uint(t) * QH + hh) * QD + d] = half(reg[j] * (1.0f / (1.0f + exp(-gate))));
+        }
+    }
+#else
     for (uint16_t i = 0; i < acc.get_capacity(); ++i)
         if (acc.is_valid_element(i)) {
             const auto ix = acc.get_multidimensional_index(i);   // (dim, row)
@@ -393,4 +515,5 @@ kernel void qsa_flash(device const half* qh [[buffer(0)]], device const char* kq
                 xqh[(uint(t) * QH + hh) * QD + d] = half((ls > 0.0f ? tot[i] / ls : 0.0f) * (1.0f / (1.0f + exp(-gate))));
             }
         }
+#endif
 }

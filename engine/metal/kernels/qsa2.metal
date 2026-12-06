@@ -34,11 +34,23 @@ kernel void qsa_attn2(device const float* qcur [[buffer(0)]], device const char*
     threadgroup_barrier(mem_flags::mem_threadgroup);
     for (int c = sg; c < nc; c += 8) {
         const uint rowi = uint(cid[c]) * QKV + uint(g);
+#ifdef STRATA_KV_K4
+        const uchar4 b4 = ((device const uchar4*)(((device const uchar*)kq) + rowi * (QD / 2)))[lane];
+        const float scl = float(ksc[rowi * 8 + (lane >> 2)]);
+        const float bias = -8.0f * scl;
+        const float kv[8] = {
+            fma(float(b4.x & 0xFu), scl, bias), fma(float(b4.x >> 4), scl, bias),
+            fma(float(b4.y & 0xFu), scl, bias), fma(float(b4.y >> 4), scl, bias),
+            fma(float(b4.z & 0xFu), scl, bias), fma(float(b4.z >> 4), scl, bias),
+            fma(float(b4.w & 0xFu), scl, bias), fma(float(b4.w >> 4), scl, bias)
+        };
+#else
         device const char4* kr = (device const char4*)(kq + rowi * QD + lane * 8);
         const char4 k0 = kr[0], k1 = kr[1];
         const float scl = float(ksc[rowi * 4 + (lane >> 3)]);
         const float kv[8] = {float(k0.x) * scl, float(k0.y) * scl, float(k0.z) * scl, float(k0.w) * scl,
                              float(k1.x) * scl, float(k1.y) * scl, float(k1.z) * scl, float(k1.w) * scl};
+#endif
         for (int h = 0; h < HPG; ++h) {
             float d = 0.0f;
             for (int i = 0; i < 8; ++i) d = fma(qs[h][lane * 8 + i], kv[i], d);
@@ -66,7 +78,11 @@ kernel void qsa_attn2(device const float* qcur [[buffer(0)]], device const char*
             v[c] = 0.0f;
             if (c < m) {
                 const uint rowi = uint(cid[cb + c]) * QKV + uint(g);
+#ifdef STRATA_KV_K4
+                v[c] = load_vq_elem(vq, rowi, tid) * float(vsc[rowi * 8 + (tid >> 5)]);
+#else
                 v[c] = load_vq_elem(vq, rowi, tid) * float(vsc[rowi * 4 + (tid >> 6)]);
+#endif
             }
         }
         for (int c = 0; c < m; ++c)
@@ -98,6 +114,9 @@ kernel void qsa_merge2(device const float* part [[buffer(0)]], device const floa
         o = fma(q[tid], e, o);
     }
     o = (L > 0.0f) ? o / L : 0.0f;   // an empty row (M stays -INFINITY) makes exp(-inf - -inf) NaN; see qsa.metal
+#ifdef STRATA_KV_K4
+    o = fwht256_tg(o, msum, tid, tid & 31);
+#endif
     const float gate = qfull[(t * QH + h) * 2 * QD + QD + tid];
     const float y = o * (1.0f / (1.0f + exp(-gate)));
     const uint n = QH * QD, plane = a.n_tok * n, d = uint(h) * QD + tid;
@@ -228,8 +247,33 @@ kernel void qsa_attn3(device const float* qcur [[buffer(0)]], device const char*
         const int c = 32 * half_ + lane;
         if (c < nc) {
             const uint rowi = uint(cid[c]) * QKV + uint(g);
-            device const char4* kr = (device const char4*)(kq + rowi * QD);
             float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f;
+#ifdef STRATA_KV_K4
+            device const uchar4* kr = (device const uchar4*)(((device const uchar*)kq) + rowi * (QD / 2));
+            for (int gq = 0; gq < 8; ++gq) {
+                const float scl = float(ksc[rowi * 8 + gq]);
+                float e0 = 0.0f, e1 = 0.0f, e2 = 0.0f;
+                for (int i = 0; i < 4; ++i) {
+                    const uchar4 b4 = kr[gq * 4 + i];
+                    const int base = gq * 32 + 8 * i;
+                    const float kv[8] = {
+                        float(int(b4.x & 0xFu) - 8), float(int(b4.x >> 4) - 8),
+                        float(int(b4.y & 0xFu) - 8), float(int(b4.y >> 4) - 8),
+                        float(int(b4.z & 0xFu) - 8), float(int(b4.z >> 4) - 8),
+                        float(int(b4.w & 0xFu) - 8), float(int(b4.w >> 4) - 8)
+                    };
+                    for (int e = 0; e < 8; ++e) {
+                        e0 = fma(qs[3 * hgrp][base + e], kv[e], e0);
+                        e1 = fma(qs[3 * hgrp + 1][base + e], kv[e], e1);
+                        e2 = fma(qs[3 * hgrp + 2][base + e], kv[e], e2);
+                    }
+                }
+                d0 = fma(e0, scl, d0);
+                d1 = fma(e1, scl, d1);
+                d2 = fma(e2, scl, d2);
+            }
+#else
+            device const char4* kr = (device const char4*)(kq + rowi * QD);
             for (int gq = 0; gq < 4; ++gq) {
                 const float scl = float(ksc[rowi * 4 + gq]);
                 float e0 = 0.0f, e1 = 0.0f, e2 = 0.0f;
@@ -247,6 +291,7 @@ kernel void qsa_attn3(device const float* qcur [[buffer(0)]], device const char*
                 d1 = fma(e1, scl, d1);
                 d2 = fma(e2, scl, d2);
             }
+#endif
             s[3 * hgrp][c] = d0 * 0.0625f;
             s[3 * hgrp + 1][c] = d1 * 0.0625f;
             s[3 * hgrp + 2][c] = d2 * 0.0625f;
@@ -276,7 +321,11 @@ kernel void qsa_attn3(device const float* qcur [[buffer(0)]], device const char*
             v[c] = 0.0f;
             if (c < m) {
                 const uint rowi = uint(cid[cb + c]) * QKV + uint(g);
+#ifdef STRATA_KV_K4
+                v[c] = load_vq_elem(vq, rowi, tid) * float(vsc[rowi * 8 + (tid >> 5)]);
+#else
                 v[c] = load_vq_elem(vq, rowi, tid) * float(vsc[rowi * 4 + (tid >> 6)]);
+#endif
             }
         }
         for (int c = 0; c < m; ++c)
