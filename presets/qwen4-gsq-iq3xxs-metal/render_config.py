@@ -1,0 +1,254 @@
+#!/usr/bin/env python3
+"""Generate portable Strata Metal configs for Qwen4-35B-A3B GSQ-RCO-IQ3_XXS (T=1, Looped T=2, Looped T=3 Phase-Adaptive)."""
+from __future__ import annotations
+
+import argparse
+import json
+import subprocess
+from pathlib import Path
+
+
+def detect_ram_gib() -> float:
+    try:
+        out = subprocess.check_output(["sysctl", "-n", "hw.memsize"], text=True).strip()
+        return int(out) / (1024 ** 3)
+    except Exception:
+        return 24.0
+
+
+def default_arena_gb(ram_gib: float, mode: str) -> str:
+    # GSQ-RCO-IQ3_XXS total experts file is ~11.0 GB; FWHT K4V4 saves ~0.6-1.06 GB KV.
+    if ram_gib >= 44:
+        return "11.5"  # 100% resident on 48+ GB Macs
+    if ram_gib >= 30:
+        return "11.5" if mode == "t1" else "11.0"
+    if ram_gib >= 22:
+        return {"t1": "10.4", "t2": "9.4", "t3": "8.6"}[mode]
+    return {"t1": "5.5", "t2": "4.8", "t3": "4.2"}[mode]
+
+
+def default_prompt_chunk(ram_gib: float) -> str:
+    return "4096" if ram_gib >= 44 else "2048"
+
+
+def default_spill_mib(ram_gib: float) -> int:
+    return 12288 if ram_gib >= 44 else 6144
+
+
+def default_conv_cache_mib(ram_gib: float) -> int:
+    return 2048 if ram_gib >= 44 else 1024
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(
+        description="Render portable Strata Metal config.json for Qwen4-35B-A3B GSQ-RCO-IQ3_XXS"
+    )
+    ap.add_argument("--repo-root", required=True, help="Path to Strata checkout")
+    ap.add_argument("--data-dir", required=True, help="Directory holding trunk40.gguf, pack/, PLE, spill/, etc.")
+    ap.add_argument("--out", required=True, help="Output config.json path")
+    ap.add_argument("--mode", default="t1", choices=["t1", "t2", "t3"], help="t1 (40L), t2 (56L looped), t3 (72L looped)")
+    ap.add_argument("--binary", default="", help="Override path to strata binary (default: <repo>/build-q4-metal/strata)")
+    ap.add_argument("--vision-binary", default="", help="Override path to strata-vision binary")
+    ap.add_argument("--trunk", default="", help="Override path to trunk40.gguf")
+    ap.add_argument("--ple", default="", help="Override path to Qwen4-35B-A3B-PLE-Q4.gguf")
+    ap.add_argument("--loop-adapter", default="", help="Override path to loop_adapter_mlx.safetensors")
+    ap.add_argument("--dflash2", default="", help="Override path to dflash2-q4_0-sel4.pack")
+    ap.add_argument("--draft-vocab", default="", help="Override path to zero-CJK draft vocab .bin")
+    ap.add_argument("--profile", default="", help="Override path to REAP expert routing profile .bin")
+    ap.add_argument("--cvec", default="", help="Override path to control vector .gguf (default: auto if present)")
+    ap.add_argument("--mmproj", default="", help="Override path to mmproj-F16.gguf (default: auto if present)")
+    ap.add_argument(
+        "--reap-mask",
+        default="none",
+        help="Optional REAP router mask: none (lossless, default) | 10 | 165 | /path/to/mask.strm",
+    )
+    ap.add_argument("--no-adaptive", action="store_true", help="Disable Stage 4B Phase-Adaptive Depth on t2/t3")
+    ap.add_argument("--no-dflash2", action="store_true", help="Disable DFlash 2 speculative decoding")
+    ap.add_argument("--no-cvec", action="store_true", help="Disable control vector steering")
+    ap.add_argument("--no-vision", action="store_true", help="Disable elastic CPU Vision sidecar")
+    ap.add_argument("--host", default="127.0.0.1")
+    ap.add_argument("--port", type=int, default=10101)
+    ap.add_argument("--max-context", type=int, default=262144)
+    ap.add_argument("--arena-gb", default="", help="Expert arena size in GB (default: auto by RAM & mode)")
+    ap.add_argument("--prompt-chunk", default="", help="Prefill chunk tokens (default: 2048 on <=36GB, 4096 on >=48GB)")
+    args = ap.parse_args()
+
+    repo = Path(args.repo_root).resolve()
+    data = Path(args.data_dir).resolve()
+    preset_dir = Path(__file__).resolve().parent
+
+    binary = Path(args.binary).resolve() if args.binary else repo / "build-q4-metal" / "strata"
+    vision_bin = Path(args.vision_binary).resolve() if args.vision_binary else repo / "build-vision" / "bin" / "strata-vision"
+    trunk = Path(args.trunk).resolve() if args.trunk else data / "trunk40.gguf"
+    pack = data / "pack"
+    ple = Path(args.ple).resolve() if args.ple else data / "Qwen4-35B-A3B-PLE-Q4.gguf"
+    loop_adapter = Path(args.loop_adapter).resolve() if args.loop_adapter else data / "loop_adapter_mlx.safetensors"
+    dflash2 = Path(args.dflash2).resolve() if args.dflash2 else data / "dflash2-q4_0-sel4.pack"
+    draft_vocab = (
+        Path(args.draft_vocab).resolve()
+        if args.draft_vocab
+        else data / "vocabs" / "draft_vocab_en_code_ru_85k.bin"
+    )
+    profile = Path(args.profile).resolve() if args.profile else data / "expert-profile-en-code-ru.bin"
+    cvec = Path(args.cvec).resolve() if args.cvec else data / "qwen4-35b-a3b-cvec-nht.gguf"
+    mmproj = Path(args.mmproj).resolve() if args.mmproj else data / "mmproj-F16.gguf"
+    spill_dir = data / "spill"
+    log_name = {"t1": "gsq-iq3xxs-t1.log", "t2": "gsq-iq3xxs-looped-t2.log", "t3": "gsq-iq3xxs-looped-t3.log"}[args.mode]
+    log_path = data / "logs" / log_name
+
+    # Resolve optional REAP mask
+    mask_path: Path | None = None
+    if args.reap_mask and args.reap_mask.lower() != "none":
+        if args.reap_mask in ("10", "165"):
+            cand_data = data / "reap" / f"mask_reap_{args.reap_mask}.strm"
+            cand_preset = preset_dir / f"mask_reap_{args.reap_mask}.strm"
+            mask_path = cand_data if cand_data.is_file() else cand_preset
+        else:
+            mask_path = Path(args.reap_mask).resolve()
+
+    ram_gib = detect_ram_gib()
+    arena_gb = args.arena_gb or default_arena_gb(ram_gib, args.mode)
+    prompt_chunk = args.prompt_chunk or default_prompt_chunk(ram_gib)
+    conv_mib = default_conv_cache_mib(ram_gib)
+    spill_mib = default_spill_mib(ram_gib)
+
+    use_dflash2 = (not args.no_dflash2) and (dflash2.is_file() or bool(args.dflash2))
+    use_draft_vocab = use_dflash2 and (draft_vocab.is_file() or bool(args.draft_vocab))
+    use_cvec = (not args.no_cvec) and (cvec.is_file() or bool(args.cvec))
+    use_vision = (not args.no_vision) and (mmproj.is_file() or bool(args.mmproj)) and (
+        vision_bin.is_file() or bool(args.vision_binary)
+    )
+    loop_passes = {"t1": 1, "t2": 2, "t3": 3}[args.mode]
+
+    engine_args: list[str] = [
+        "--pack", str(pack),
+        "--native", str(trunk),
+        "--native-dense-gguf", str(trunk),
+        "--ple-gguf", str(ple),
+    ]
+    if profile.is_file() or args.profile:
+        engine_args += ["--expert-profile", str(profile)]
+    engine_args += [
+        "--expert-cache", "64",
+        "--mmap-experts",
+        "--prefill", "auto",
+    ]
+    user_args: list[str] = []
+    if use_dflash2:
+        engine_args += [
+            "--draft", "dflash2",
+            "--draft-model", str(dflash2),
+            "--draft-tap", "block-input",
+            "--draft-fallback", "none",
+        ]
+        if use_draft_vocab:
+            engine_args += ["--mtp-draft-vocab", str(draft_vocab)]
+        engine_args += ["--spec", "8", "--draft-conf", "0.35"]
+        user_args += ["--spec", "8", "--draft-conf", "0.35", "--draft-tap", "block-input"]
+        if use_draft_vocab:
+            user_args += ["--mtp-draft-vocab", str(draft_vocab)]
+
+    engine_args += [
+        "--max-context", str(args.max_context),
+        "--prompt-cache-root", "1024",
+        "--prompt-cache-spread",
+        "--conversation-cache-mib", str(conv_mib),
+        "--conversation-cache-slots", "2",
+        "--conversation-cache-min-tokens", "512",
+        "--conversation-cache-min-free-mib", "384",
+        "--conversation-spill-dir", str(spill_dir),
+        "--conversation-spill-mib", str(spill_mib),
+        "--conversation-spill-persist",
+    ]
+    if loop_passes > 1:
+        engine_args += [
+            "--loop-adapter", str(loop_adapter),
+            "--loop-passes", str(loop_passes),
+            "--loop-coda", "universal",
+        ]
+    if use_cvec:
+        engine_args += [
+            "--control-vector-scaled", f"{cvec}:1.0",
+            "--cvec-mode", "project",
+            "--control-vector-layer-range", "1", "39",
+        ]
+    if use_vision:
+        engine_args += ["--vision"]
+
+    env: dict[str, str] = {
+        "STRATA_METAL_STREAM": "1",
+        "STRATA_HC_Q8": "0",
+        "STRATA_PREFILL_CPU_SHARE": "0",
+        "STRATA_METAL_KV_V4": "0",
+        "STRATA_METAL_KV_K4": "1",
+        "STRATA_METAL_ARENA_GB": str(arena_gb),
+        "STRATA_METAL_WIRE_ARENA": "1",
+        "STRATA_METAL_PREFETCH": "0",
+        "STRATA_METAL_SPLIT_MOE": "1",
+        "STRATA_METAL_F16": "1",
+        "STRATA_METAL_SEG_FILL": "cut",
+        "STRATA_METAL_PROMPT_STANDALONE": "1",
+        "STRATA_METAL_PROMPT_CHUNK": str(prompt_chunk),
+        "STRATA_METAL_GDN_SCANF": "1",
+        "STRATA_CACHE_MESSAGE_BOUNDARY": "1",
+    }
+    if profile.is_file() or args.profile:
+        env["STRATA_METAL_EXPERT_PROFILE"] = str(profile)
+    if loop_passes > 1 and not args.no_adaptive:
+        env["STRATA_METAL_LOOP_ADAPTIVE"] = "1"
+    if mask_path is not None:
+        env["STRATA_METAL_EXPERT_MASK"] = str(mask_path)
+
+    model_name = {
+        "t1": "Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS",
+        "t2": "Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-Looped-T2",
+        "t3": "Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-Looped-T3",
+    }[args.mode]
+
+    cfg: dict = {
+        "exe": str(binary),
+        "args": engine_args,
+        "cwd": str(repo),
+        "tokenizer": str(pack / "tokenizer"),
+        "model_name": model_name,
+        "backend": "metal",
+        "drafting": "dflash2" if use_dflash2 else "off",
+        "lib_dirs": [],
+        "sampling": {"experimental_speed_projection": True},
+        "env": env,
+        "log": str(log_path),
+        "host": args.host,
+        "port": args.port,
+    }
+    if use_dflash2:
+        cfg["dflash2"] = {"pack": str(dflash2), "tap": "block-input"}
+        cfg["user_args"] = user_args
+    if use_vision:
+        cfg["vision"] = {
+            "exe": str(vision_bin),
+            "mmproj": str(mmproj),
+            "model": str(trunk),
+            "gpu": False,
+            "threads": 8,
+            "max_tokens": 512,
+            "elastic": True,
+            "elastic_idle_s": 120,
+        }
+
+    out_path = Path(args.out).resolve()
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    with open(out_path, "w", encoding="utf-8") as f:
+        json.dump(cfg, f, indent=2)
+        f.write("\n")
+
+    print(
+        f"Wrote {out_path} (mode={args.mode}, RAM={ram_gib:.0f} GiB -> arena={arena_gb} GB, "
+        f"kv=FWHT-K4V4, dflash2={'on' if use_dflash2 else 'off'}, "
+        f"adaptive={'on' if (loop_passes > 1 and not args.no_adaptive) else 'off'}, "
+        f"mask={mask_path.name if mask_path else 'none'}, vision={'on' if use_vision else 'off'})"
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
