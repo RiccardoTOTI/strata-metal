@@ -29,6 +29,7 @@
 #include "strata/artifact/gguf_reader.hpp"
 #include "strata/core/weights.hpp"
 #include "strata/core/dflash2.hpp"
+#include "strata/core/dflash2_attention_mode.hpp"
 #include "strata/core/layer.hpp"
 #include "strata/core/conversation_cache.hpp"
 #include "strata/core/session.hpp"
@@ -316,7 +317,7 @@ public:
                    float min_p, int* n_drafts, std::string& err);
     bool mtp_loaded() const { return mtp_on_; }
     // ---- DFlash2 (dflash2.inc): the taps of the tapped layers and the drafter
-    bool taps_enable(const std::vector<int>& layers, std::string& err);
+    bool taps_enable(const std::vector<int>& layers, bool block_input, std::string& err);
     void taps_set_cb(int64_t first_pos, const std::function<bool(const float*, int64_t, int64_t, std::string&)>& cb) { tap_first_ = first_pos; tap_cb_ = cb; }
     const float* tap_dec_ptr() const { return tap_dec_.as<float>(); }
     bool tap_deliver(const mtl::Buffer& buf, int rows, int64_t pos0, std::string& err);
@@ -479,6 +480,7 @@ private:
     void df2_dump_write(int64_t s, int32_t anchor);
     void df2_prof(const std::vector<mtl::Dispatch>& ds);
     bool taps_on_ = false;
+    bool tap_block_ = false;
     std::vector<int> tap_layers_;
     int tap_slot_[64] = {};
     int ldf2_ = -1;
@@ -488,6 +490,7 @@ private:
     int64_t tap_first_ = 0;
     std::function<bool(const float*, int64_t, int64_t, std::string&)> tap_cb_;
     void tap_dispatch(std::vector<mtl::Dispatch>& ds, int l, const mtl::Buffer& R, const mtl::Buffer& bo, const mtl::Buffer& inj, const mtl::Buffer& out, int rows);
+    void tap_copy_dispatch(std::vector<mtl::Dispatch>& ds, int l, const mtl::Buffer& src, const mtl::Buffer& out, int rows);
     mtl::Buffer& tap_pro_buf(int rows);
     int max_t_ = 1;
     int nexp_ = NEXP;   // the trunk's routed experts per layer (512, or 256 for the Coder); the MTP layer is always NEXP
@@ -1501,6 +1504,7 @@ void Window::layer(std::vector<mtl::Dispatch>& ds, int l, int ntok, int64_t pos0
     const std::string b = "blk." + std::to_string(l) + ".";
     // ---- the mixer: layer 1's read after the PLE is not applied again (its pending write was applied before it)
     gr_read(ds, b + "hc_attn", l > 0 && !(l == 1 && ple_on_) && !r_live_, XA_, false, ntok);
+    if (taps_on_ && tap_block_ && tap_slot_[l] >= 0 && loop_tap_here(l)) tap_copy_dispatch(ds, l, XA_.b, tap_dec_, ntok);   // DFlash2: --draft-tap block-input
     act_rot(ds, XA_, N, ntok);
     r_live_ = false;
     if (l % G_QI != G_QI - 1) {
@@ -1955,7 +1959,7 @@ void Window::layer(std::vector<mtl::Dispatch>& ds, int l, int ntok, int64_t pos0
         push(ds, d);
     }
     loop_lora(ds, l, kMlp, XF_.b, N, bo_, 0, N, ntok);   // (strata_dual_coda_loop_v1: the MoE input to the MoE output)
-    if (taps_on_ && tap_slot_[l] >= 0 && loop_tap_here(l)) tap_dispatch(ds, l, R_, bo_, inj_[cur_inj_], tap_dec_, ntok);   // DFlash2: the layers completed output (dflash2.inc)
+    if (taps_on_ && !tap_block_ && tap_slot_[l] >= 0 && loop_tap_here(l)) tap_dispatch(ds, l, R_, bo_, inj_[cur_inj_], tap_dec_, ntok);   // DFlash2: the layers completed output (dflash2.inc)
     if (strata::kernels::cvec().covers(l)) {
         cvec_dispatch(ds, R_, bo_, inj_[cur_inj_], l, ntok, true);
         r_live_ = true;
@@ -3985,6 +3989,7 @@ bool Window::prompt_chunk(const int32_t* tokens, int Tn, int64_t pos0, std::stri
     auto run_layer = [&](int l) {
         const std::string b = "blk." + std::to_string(l) + ".";
         hc_read(b + "hc_attn", pending);
+        if (taps_on_ && tap_block_ && tap_slot_[l] >= 0 && loop_tap_here(l)) tap_copy_dispatch(ds, l, p.mixed, tap_pro_buf(std::max(p.MT, T) + MAXT), T);   // DFlash2: --draft-tap block-input
         if (l % 4 != 3) {
             const int gi = loop_gi(l);
             dq(TN(b + "attn_qkv.weight"), p.Wqkv);
@@ -4210,7 +4215,7 @@ bool Window::prompt_chunk(const int32_t* tokens, int Tn, int64_t pos0, std::stri
         const uint32_t oa[2] = {(uint32_t) T, N};
         D(PP(p.lib, "moe_out"), {mtl::Arg::B(p.yr), mtl::Arg::B(p.ys), mtl::Arg::B(p.sgv), mtl::Arg::B(p.bo), mtl::Arg::V(oa)},
           (T * N + 255) / 256, 1, 256);
-        if (taps_on_ && tap_slot_[l] >= 0 && loop_tap_here(l)) tap_dispatch(ds, l, p.R, p.bo, p.inj[ci], tap_pro_buf(std::max(p.MT, T) + MAXT), T);   // DFlash2
+        if (taps_on_ && !tap_block_ && tap_slot_[l] >= 0 && loop_tap_here(l)) tap_dispatch(ds, l, p.R, p.bo, p.inj[ci], tap_pro_buf(std::max(p.MT, T) + MAXT), T);   // DFlash2
         pending = true;
         if (strata::kernels::cvec().covers(l)) {
             cvec_dispatch(ds, p.R, p.bo, p.inj[ci], l, T, true);

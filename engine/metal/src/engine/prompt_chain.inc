@@ -369,6 +369,7 @@ bool Window::pc_chunk(const int64_t* tokens, int nT, int64_t pos0, std::string& 
     auto run_layer = [&](int l) {
         const std::string bl = "blk." + std::to_string(l) + ".";
         hc_read(bl + "hc_attn", pending);
+        if (taps_on_ && tap_block_ && tap_slot_[l] >= 0 && loop_tap_here(l)) tap_copy_dispatch(ds, l, b.mixed, tap_pro_buf(b.C + MAXT), nT);   // DFlash2: --draft-tap block-input
         if (l % G_QI != G_QI - 1) {
             const int gi = loop_gi(l);
             dq(T(bl + "ssm_out.weight"), b.Wout);
@@ -640,7 +641,7 @@ bool Window::pc_chunk(const int64_t* tokens, int nT, int64_t pos0, std::string& 
         const uint32_t oa[2] = {(uint32_t) nT, N};
         D(P_(b.lib, "moe_out"), {mtl::Arg::B(b.yr), mtl::Arg::B(b.ys), mtl::Arg::B(b.sgv), mtl::Arg::B(b.bo), mtl::Arg::V(oa)},
           (nT * N + 255) / 256, 1, 256);
-        if (taps_on_ && tap_slot_[l] >= 0 && loop_tap_here(l)) tap_dispatch(ds, l, b.R, b.bo, b.inj[cur_inj], tap_pro_buf(b.C + MAXT), nT);   // DFlash2
+        if (taps_on_ && !tap_block_ && tap_slot_[l] >= 0 && loop_tap_here(l)) tap_dispatch(ds, l, b.R, b.bo, b.inj[cur_inj], tap_pro_buf(b.C + MAXT), nT);   // DFlash2
         pending = true;
         if (strata::kernels::cvec().covers(l)) {
             cvec_dispatch(ds, b.R, b.bo, b.inj[cur_inj], l, nT, true);
