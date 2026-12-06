@@ -283,8 +283,9 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "EXPERT_F16: Q2_0 gate/up and down only, without --dn-prep and Hadamard\n");
         return 2;
     }
-    // the host defines STRATA_KQ_DOWN only for a model whose downs are K-quant / IQ4_XS / IQ3_S (window.cpp kq_down_prelude)
-    const bool kq_dn = dn == ref::Q2_K || dn == ref::Q3_K || dn == ref::Q4_K || dn == ref::Q5_K || dn == ref::Q6_K || dn == ref::IQ3_S || dn == ref::IQ4_XS;
+    // the host defines STRATA_KQ_DOWN only for a model whose downs are K-quant / IQ4_XS / IQ3_S / GSQ-RCO (window.cpp kq_down_prelude)
+    const bool kq_dn = dn == ref::Q2_K || dn == ref::Q3_K || dn == ref::Q4_K || dn == ref::Q5_K || dn == ref::Q6_K || dn == ref::IQ3_S ||
+                       dn == ref::IQ4_XS || dn == ref::IQ3_XXS || dn == ref::IQ2_XXS || dn == ref::IQ2_XS || dn == ref::IQ2_S || dn == ref::IQ1_M;
     const int lib = cx.compile({"quant.metal", "units.metal", "moe.metal"},
                                std::string(g_f16 ? "#define STRATA_METAL_F16 1\n" : "") + (kq_dn ? "#define STRATA_KQ_DOWN 1\n" : ""));
     const Layout L = layout(gu, dn);
@@ -501,8 +502,9 @@ int main(int argc, char** argv) {
             uint8_t* b = W.as<uint8_t>() + e * L.blob;
             if (tg_) {   // real experts of the file: expert `ex` of the layer's three tensors
                 int ex;
+                const int file_ne = tg_->shape.size() >= 3 ? (int)tg_->shape[2] : strata_metal::geo::NEXP;
                 if (experts_first) ex = e % experts_first;   // (a sparse copy holds only the first experts: reused when NE is larger)
-                else do ex = (int)(rng.next() % 512); while (std::find(pick.begin(), pick.end(), ex) != pick.end());
+                else do ex = (int)(rng.next() % file_ne); while (std::find(pick.begin(), pick.end(), ex) != pick.end());
                 pick.push_back(ex);
                 std::memcpy(b, (const uint8_t*)gf.map + tg_->offset + (size_t)ex * L.gu_row * N_FF, L.gu_row * N_FF);
                 std::memcpy(b + L.up_off, (const uint8_t*)gf.map + tu_->offset + (size_t)ex * L.gu_row * N_FF, L.gu_row * N_FF);

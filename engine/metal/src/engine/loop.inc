@@ -573,6 +573,7 @@ bool Window::loop_has(int l, int t) const { return lp_ && lp_->find(pass_, l, t)
 // R_ with the last sublayer's pending write applied (gr_norm with apply; its xn_ output unused), as the PLE block does;
 // the next layer's first read then must not apply it again (r_live_)
 void Window::loop_materialize(std::vector<mtl::Dispatch>& ds, int l, int ntok) {
+    if (r_live_) return;
     const gguf::Tensor& tn = T("blk." + std::to_string(l) + ".hc_attn_norm.weight");
     GrArgs a{N, HC, LR, (uint32_t) ntok, 1u, eps_};
     mtl::Dispatch d;

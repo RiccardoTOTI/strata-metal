@@ -32,6 +32,7 @@
 #include "strata/core/layer.hpp"
 #include "strata/core/conversation_cache.hpp"
 #include "strata/core/session.hpp"
+#include "strata/kernels/cvec.hpp"
 #include "strata/kernels/ngram.hpp"
 #include "strata/kernels/rope.hpp"
 #include "strata/kernels/rope_scaling.hpp"
@@ -72,6 +73,13 @@ std::string engine_msl_dir() { return strata_metal::resource("STRATA_METAL_ENGIN
 }  // namespace
 
 namespace strata::metal_engine {
+
+// Runtime control vector state shared between strata::kernels::cvec_* and Window (msl/cvec.metal).
+strata::kernels::Cvec g_cvec_state;
+std::vector<float> g_cvec_dir_host;
+std::vector<float> g_cvec_s_host;
+int g_cvec_on_host = 0;
+int* g_cvec_metal_on = nullptr;
 
 // The prompt GDN scan kernel, chosen by chip and prompt length (gdn_prompt.metal, gdn_scan_r<IB, TB>; every choice is
 // bit-identical to gdn_scanr_4: the token order and the arithmetic are the same, only the staged block size TB changes, which
@@ -121,7 +129,8 @@ std::string kq_down_prelude(const gguf::File& f) {
         const gguf::Tensor* t = f.find("blk." + std::to_string(l) + ".ffn_down_exps.weight");
         if (!t) continue;
         if (t->type == ref::Q2_K || t->type == ref::Q3_K || t->type == ref::Q4_K || t->type == ref::Q5_K || t->type == ref::Q6_K || t->type == ref::IQ3_S ||
-            t->type == ref::IQ4_XS)
+            t->type == ref::IQ4_XS || t->type == ref::IQ3_XXS || t->type == ref::IQ2_XXS || t->type == ref::IQ2_XS || t->type == ref::IQ2_S ||
+            t->type == ref::IQ1_M)
             return "#define STRATA_KQ_DOWN 1\n";
     }
     return "";
@@ -790,9 +799,15 @@ private:
     bool prof_printed_ = false;
 public:
     void print_prof(bool periodic = false);
+    void cvec_sync_buffers();
     ~Window();
     void prof_add(bool draft, double ms) { Prof& x = draft ? dprof_ : cprof_; ++x.n; x.all += ms; }
 private:
+    // Runtime control vector (--control-vector-scaled, msl/cvec.metal)
+    int lcvec_ = -1;
+    mtl::Buffer cvec_dir_, cvec_s_, cvec_on_;
+    void cvec_dispatch(std::vector<mtl::Dispatch>& ds, const mtl::Buffer& R, const mtl::Buffer& bo,
+                       const mtl::Buffer& inj, int l, int ntok, bool write);
     // the Q8_0 copies of the hyper-connection matrices (the default; STRATA_HC_Q8=0: the BF16 originals)
     // Gyro (agentionai's Hadamard-folded trellis experts, native_experts.txt v5 + hadamard.txt): the gate/up input is
     // H (s * x) and the down input H h, per block of 128; XR_ holds the rotated rows, hsx_/hsh_ the +/-1 signs
@@ -1081,6 +1096,7 @@ bool Window::init(const strata::core::ModelGeometry& g, strata::core::SessionSta
         lple_ = cc(lib_ple(engine_msl_dir()));
         if (sx_on_) lsx_ = cx_->compile({"sk_codes.metal", "q4m_moe.metal"}, "");
     }
+    if (strata::kernels::cvec().loaded()) cvec_sync_buffers();
     if (loop_adapter_wanted() && !loop_open(err)) return false;
 
     const int MAXC = (int) std::max<int64_t>(4096, (max_cells + 64) / 4 * 4 + 64), MB = MAXC / 4 + 2;
@@ -1940,6 +1956,10 @@ void Window::layer(std::vector<mtl::Dispatch>& ds, int l, int ntok, int64_t pos0
     }
     loop_lora(ds, l, kMlp, XF_.b, N, bo_, 0, N, ntok);   // (strata_dual_coda_loop_v1: the MoE input to the MoE output)
     if (taps_on_ && tap_slot_[l] >= 0 && loop_tap_here(l)) tap_dispatch(ds, l, R_, bo_, inj_[cur_inj_], tap_dec_, ntok);   // DFlash2: the layers completed output (dflash2.inc)
+    if (strata::kernels::cvec().covers(l)) {
+        cvec_dispatch(ds, R_, bo_, inj_[cur_inj_], l, ntok, true);
+        r_live_ = true;
+    }
 }
 
 namespace {
@@ -2098,20 +2118,24 @@ bool Window::run(int Tn, const int32_t* tokens, int64_t pos0, bool head, int32_t
         nb_ = true;
         gemv(ds, T("blk.1.ple_value.weight"), XE_, pval_, N, Tn);
     }
+    r_live_ = false;
     cur_inj_ = 0;
     layer(ds, 0, Tn, pos0);
     if (ple_on_) {
-        // layer 0's FFN write applied to R (gr_norm with apply writes R back; its xn is not used)
-        const gguf::Tensor& tn = T("blk.1.hc_attn_norm.weight");
-        GrArgs a{N, HC, LR, (uint32_t) Tn, 1u, eps_};
-        mtl::Dispatch d1;
-        d1.p = P(lib_, k_norm(), {}, k_norm());
-        d1.args = {mtl::Arg::B(R_), mtl::Arg::B(bo_), mtl::Arg::B(inj_[cur_inj_]), mtl::Arg::B(W_, tn.offset), mtl::Arg::B(xn_),
-                   mtl::Arg::V(a)};
-        d1.grid[0] = HC;
-        d1.grid[1] = Tn;
-        d1.tg[0] = 256;
-        push(ds, d1);
+        if (!r_live_) {
+            // layer 0's FFN write applied to R (gr_norm with apply writes R back; its xn is not used)
+            const gguf::Tensor& tn = T("blk.1.hc_attn_norm.weight");
+            GrArgs a{N, HC, LR, (uint32_t) Tn, 1u, eps_};
+            mtl::Dispatch d1;
+            d1.p = P(lib_, k_norm(), {}, k_norm());
+            d1.args = {mtl::Arg::B(R_), mtl::Arg::B(bo_), mtl::Arg::B(inj_[cur_inj_]), mtl::Arg::B(W_, tn.offset), mtl::Arg::B(xn_),
+                       mtl::Arg::V(a)};
+            d1.grid[0] = HC;
+            d1.grid[1] = Tn;
+            d1.tg[0] = 256;
+            push(ds, d1);
+        }
+        r_live_ = false;
         // the PLE block on the GPU (msl/ple.metal): norms, gate, conv, the residual update
         struct PleArgs { uint32_t n_embd, hc; float eps; } pa{N, HC, strata::kernels::NG_RMS_EPS};
         auto off = [&](const char* n) { return T(n).offset; };
@@ -2139,7 +2163,8 @@ bool Window::run(int Tn, const int32_t* tokens, int64_t pos0, bool head, int32_t
     }
     loop_layers(ds, Tn, pos0);   // layers 1..NL-1 (the looped core visited T times when --loop-adapter)
     // ---- the final mixer and the head
-    gr_read(ds, "output_hc", true, XA_, true, Tn);
+    gr_read(ds, "output_hc", !r_live_, XA_, true, Tn);
+    r_live_ = false;
     if (head) gemv(ds, T("output.weight"), XA_, lm_, (size_t) n_vocab_, Tn);
     if (head) {
         ArgArgs a{(uint32_t) n_vocab_, 120};
@@ -2604,7 +2629,50 @@ void Window::stepprof(const std::vector<mtl::Dispatch>& ds, int Tn) {
     std::fflush(stderr);
 }
 
+void Window::cvec_sync_buffers() {
+    if (!cx_ || !strata::kernels::cvec().loaded()) return;
+    if (lcvec_ < 0) {
+        const strata_metal::MslLib L = strata_metal::lib_cvec(engine_msl_dir());
+        lcvec_ = cx_->compile(L.files, L.prelude);
+    }
+    if (cvec_on_.ptr != nullptr && g_cvec_metal_on == cvec_on_.as<int>()) g_cvec_metal_on = nullptr;
+    if (cvec_dir_.handle) cx_->free(cvec_dir_);
+    if (cvec_s_.handle) cx_->free(cvec_s_);
+    if (cvec_on_.handle) cx_->free(cvec_on_);
+    cvec_dir_ = cx_->alloc(std::max<size_t>(256, g_cvec_dir_host.size() * sizeof(float)));
+    cvec_s_ = cx_->alloc(std::max<size_t>(256, g_cvec_s_host.size() * sizeof(float)));
+    cvec_on_ = cx_->alloc(256);
+    if (!g_cvec_dir_host.empty())
+        std::memcpy(cvec_dir_.as<float>(), g_cvec_dir_host.data(), g_cvec_dir_host.size() * sizeof(float));
+    if (!g_cvec_s_host.empty())
+        std::memcpy(cvec_s_.as<float>(), g_cvec_s_host.data(), g_cvec_s_host.size() * sizeof(float));
+    *cvec_on_.as<int>() = g_cvec_on_host;
+    g_cvec_metal_on = cvec_on_.as<int>();
+    g_cvec_state.dir = cvec_dir_.as<float>();
+    g_cvec_state.s = cvec_s_.as<float>();
+    g_cvec_state.on = cvec_on_.as<int>();
+}
+
+void Window::cvec_dispatch(std::vector<mtl::Dispatch>& ds, const mtl::Buffer& R, const mtl::Buffer& bo,
+                           const mtl::Buffer& inj, int l, int ntok, bool write) {
+    const auto& cv = strata::kernels::cvec();
+    if (!cv.covers(l) || lcvec_ < 0 || ntok < 1) return;
+    struct CvecArgs { uint32_t mode, layer, n, hc, r_ld, bo_ld, inj_ld, write; };
+    const CvecArgs a{(uint32_t) cv.mode, (uint32_t) l, (uint32_t) N, (uint32_t) HC,
+                     (uint32_t) (HC * N), (uint32_t) N, (uint32_t) HC, write ? 1u : 0u};
+    mtl::Dispatch d;
+    d.p = P(lcvec_, "cvec_apply", {}, "cvec_apply");
+    d.args = {mtl::Arg::B(R), mtl::Arg::B(cvec_dir_), mtl::Arg::B(cvec_s_), mtl::Arg::B(cvec_on_),
+              mtl::Arg::B(write ? bo : R), mtl::Arg::B(write ? inj : R), mtl::Arg::V(a)};
+    d.grid[0] = HC;
+    d.grid[1] = (uint32_t) ntok;
+    d.tg[0] = 256;
+    nb_ = false;
+    push(ds, d);
+}
+
 Window::~Window() {
+    if (cvec_on_.ptr != nullptr && g_cvec_metal_on == cvec_on_.as<int>()) g_cvec_metal_on = nullptr;
     df2_free();
     if (logpos_) std::fclose(logpos_);
     print_prof();
@@ -3625,7 +3693,10 @@ struct PgEpi { uint32_t n_tok, n_embd, hc, hc_lr; };
 struct PgGdnP { uint32_t n_tok, h_k, h_v, channels; float eps; uint32_t f32; };
 struct PgPlan { uint32_t n_ent, topk, n_expert, tm, n_blocks, gu_gx, dn_gx; };   // moe_mm.metal's MmPlanArgs
 struct PgMm { uint64_t gate_off, up_off, down_off, gu_stride, d_stride; uint32_t gu_row, d_row, n_embd, n_ff; };
-int pg_unit(int t) { return t == ref::Q2_0 || t == ref::IQ3_S || t == ref::BF16 || t == ref::F32 ? 16 : 32; }
+int pg_unit(int t) {
+    return t == ref::Q2_0 || t == ref::IQ3_S || t == ref::IQ3_XXS || t == ref::IQ2_XXS || t == ref::IQ2_XS ||
+           t == ref::IQ2_S || t == ref::IQ1_M || t == ref::BF16 || t == ref::F32 ? 16 : 32;
+}
 }  // namespace
 
 struct Window::PromptGemm {
@@ -3690,11 +3761,13 @@ bool Window::prompt_gemm_init(std::string& err) {
     if (!p.gu_v3 && !p.dn_v3) {
         auto gu_r_ok = [](int t) {
             return t == ref::IQ4_XS || t == ref::Q8_0 || t == ref::Q3_K || t == ref::Q2_K || t == ref::IQ3_S ||
+                   t == ref::IQ3_XXS || t == ref::IQ2_XXS || t == ref::IQ2_XS || t == ref::IQ2_S || t == ref::IQ1_M ||
                    t == ref::Q4_K || t == ref::Q5_K || t == ref::Q6_K;
         };
         auto dn_r_ok = [](int t) {
             return t == ref::Q4_K || t == ref::Q5_K || t == ref::Q6_K || t == ref::IQ4_XS || t == ref::Q2_K ||
-                   t == ref::Q3_K || t == ref::IQ3_S || t == ref::Q8_0 || t == ref::Q5_0 || t == ref::Q5_1 ||
+                   t == ref::Q3_K || t == ref::IQ3_S || t == ref::IQ3_XXS || t == ref::IQ2_XXS || t == ref::IQ2_XS ||
+                   t == ref::IQ2_S || t == ref::IQ1_M || t == ref::Q8_0 || t == ref::Q5_0 || t == ref::Q5_1 ||
                    t == ref::IQ4_NL;
         };
         bool ok = true;
@@ -4139,12 +4212,19 @@ bool Window::prompt_chunk(const int32_t* tokens, int Tn, int64_t pos0, std::stri
           (T * N + 255) / 256, 1, 256);
         if (taps_on_ && tap_slot_[l] >= 0 && loop_tap_here(l)) tap_dispatch(ds, l, p.R, p.bo, p.inj[ci], tap_pro_buf(std::max(p.MT, T) + MAXT), T);   // DFlash2
         pending = true;
+        if (strata::kernels::cvec().covers(l)) {
+            cvec_dispatch(ds, p.R, p.bo, p.inj[ci], l, T, true);
+            pending = false;
+        }
         if (l == 0 && ple_on_) {
-            // layer 0's FFN write applied to R, then the PLE block (as the window, for T rows)
-            const gguf::Tensor& tn = TN("blk.1.hc_attn_norm.weight");
-            GrArgs a{N, HC, LR, (uint32_t) T, 1u, eps_};
-            D(P(lib_, "gr_norm", {}, "gr_norm"), {mtl::Arg::B(p.R), mtl::Arg::B(p.bo), mtl::Arg::B(p.inj[ci]), mtl::Arg::B(W_, tn.offset),
-                                                  mtl::Arg::B(p.YE), mtl::Arg::V(a)}, HC, T, 256);
+            if (pending) {
+                // layer 0's FFN write applied to R, then the PLE block (as the window, for T rows)
+                const gguf::Tensor& tn = TN("blk.1.hc_attn_norm.weight");
+                GrArgs a{N, HC, LR, (uint32_t) T, 1u, eps_};
+                D(P(lib_, "gr_norm", {}, "gr_norm"), {mtl::Arg::B(p.R), mtl::Arg::B(p.bo), mtl::Arg::B(p.inj[ci]), mtl::Arg::B(W_, tn.offset),
+                                                      mtl::Arg::B(p.YE), mtl::Arg::V(a)}, HC, T, 256);
+                pending = false;
+            }
             struct PleArgs { uint32_t n_embd, hc; float eps; } pl{N, HC, strata::kernels::NG_RMS_EPS};
             auto off = [&](const char* n) { return TN(n).offset; };
             D(P(lple_, "ple_gnorm", {}, "ple_gnorm"), {mtl::Arg::B(p.pkey), mtl::Arg::B(W_, off("blk.1.ple_norm_key.weight")),
@@ -4607,6 +4687,81 @@ void mrope_table_set(const int32_t* device_table) {
         device_table ? (const int32_t*) strata::gpu::host_view(device_table) : nullptr;
 }
 const int32_t* mrope_table() { return strata::metal_engine::g_mrope_dev; }
+
+const Cvec& cvec() { return strata::metal_engine::g_cvec_state; }
+
+bool cvec_upload(const std::vector<float>& dir, const std::vector<float>& s, int mode, int first, int last,
+                 int64_t n_embd, int64_t hc, std::string& err) {
+    if (n_embd < 1 || n_embd > 4096) { err = "control vector: unsupported n_embd"; return false; }
+    if (s.empty() || dir.size() != s.size() * (size_t) n_embd) { err = "control vector: bad table sizes"; return false; }
+    strata::metal_engine::g_cvec_dir_host = dir;
+    strata::metal_engine::g_cvec_s_host = s;
+    strata::metal_engine::g_cvec_on_host = 1;
+    auto& cv = strata::metal_engine::g_cvec_state;
+    cv.dir = strata::metal_engine::g_cvec_dir_host.data();
+    cv.s = strata::metal_engine::g_cvec_s_host.data();
+    cv.on = &strata::metal_engine::g_cvec_on_host;
+    cv.mode = mode;
+    cv.first = first;
+    cv.last = last;
+    cv.n_embd = n_embd;
+    cv.hc = hc;
+    cv.steered.assign(s.size(), false);
+    for (size_t l = 0; l < s.size(); ++l) cv.steered[l] = s[l] != 0.0f;
+    if (strata::metal_engine::g_the_window != nullptr) strata::metal_engine::g_the_window->cvec_sync_buffers();
+    return true;
+}
+
+bool cvec_replicate(std::string&) { return true; }
+
+void cvec_set_enabled(bool on) {
+    if (!strata::metal_engine::g_cvec_state.loaded()) return;
+    const int v = on ? 1 : 0;
+    strata::metal_engine::g_cvec_on_host = v;
+    if (strata::metal_engine::g_cvec_metal_on != nullptr) *strata::metal_engine::g_cvec_metal_on = v;
+}
+
+bool cvec_enabled() {
+    return strata::metal_engine::g_cvec_state.loaded() && strata::metal_engine::g_cvec_on_host != 0;
+}
+
+bool cvec_tables(const float** dir, const float** s, const int** on) {
+    const auto& cv = strata::metal_engine::g_cvec_state;
+    if (!cv.loaded()) return false;
+    *dir = cv.dir;
+    *s = cv.s;
+    *on = strata::metal_engine::g_cvec_metal_on ? strata::metal_engine::g_cvec_metal_on : &strata::metal_engine::g_cvec_on_host;
+    return true;
+}
+
+void cvec_apply(float* R, int64_t layer, int64_t T, int64_t r_ld, const float* bo, int64_t bo_ld, const float* inj,
+                int64_t inj_ld, bool write, void*) {
+    const auto& cv = strata::metal_engine::g_cvec_state;
+    if (!cv.loaded() || T < 1 || layer < 0 || (size_t) layer >= strata::metal_engine::g_cvec_s_host.size()) return;
+    const float s = strata::metal_engine::g_cvec_s_host[(size_t) layer];
+    const bool steer = strata::metal_engine::g_cvec_on_host != 0 && s != 0.0f;
+    if (!steer && !write) return;
+    const float* v = strata::metal_engine::g_cvec_dir_host.data() + (size_t) layer * (size_t) cv.n_embd;
+    for (int64_t t = 0; t < T; ++t) {
+        for (int64_t c = 0; c < cv.hc; ++c) {
+            float* r = R + t * r_ld + c * cv.n_embd;
+            const float w = write ? 2.0f / (1.0f + std::exp(-inj[t * inj_ld + c] / (float) cv.hc)) : 0.0f;
+            const float* b = write ? bo + t * bo_ld : nullptr;
+            double dot = 0.0;
+            for (int64_t d = 0; d < cv.n_embd; ++d) {
+                float xv = r[d];
+                if (write) xv = std::fma(b[d], w, xv);
+                r[d] = xv;
+                if (steer && cv.mode == 0) dot += (double) xv * (double) v[d];
+            }
+            if (steer) {
+                const float scale_dot = (float) dot * s;
+                for (int64_t d = 0; d < cv.n_embd; ++d)
+                    r[d] = (cv.mode == 0) ? std::fma(-scale_dot, v[d], r[d]) : (r[d] + v[d]);
+            }
+        }
+    }
+}
 }  // namespace strata::kernels
 namespace strata::metal_engine {
 

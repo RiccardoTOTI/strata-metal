@@ -35,7 +35,7 @@ float h16(float v) { return ref::f16_to_f32(ref::f32_to_f16(v)); }
 
 int main(int argc, char** argv) {
     int gu = ref::Q2_0, dn = ref::Q2_0, T = 256, TM = 16, TN = 64, TK = 64, SG = 2, DTN = -1, DTK = -1, DSG = -1;
-    bool bench = false, v2 = false, v3 = false, v4 = false, v5 = false, v6 = false, tile_given = false;
+    bool bench = false, v2 = false, v3 = false, v4 = false, v5 = false, v6 = false, r2 = false, tile_given = false;
     int MS = 1;
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
@@ -48,6 +48,7 @@ int main(int argc, char** argv) {
         else if (a == "--dtile") std::sscanf(argv[++i], "%d,%d,%d", &DTN, &DTK, &DSG);   // the down kernel's TN,TK,SG
         else if (a == "--bench") bench = true;
         else if (a == "--v2") v2 = true;
+        else if (a == "--r2") { v2 = r2 = true; MS = std::atoi(argv[++i]); }   // M4-native ragged v2 (mm_gu2_r / mm_down2_r + mm_scan6)
         else if (a == "--v3") v2 = v3 = true;   // v2's gather + the register-operand GEMMs (TN per simdgroup)
         else if (a == "--v4") { v2 = v3 = v4 = true; MS = std::atoi(argv[++i]); }   // mm_gu4 with MS 16-row subtiles
         else if (a == "--v6") { v2 = v3 = true; v6 = true; MS = std::atoi(argv[++i]); }   // mm_gu6 / mm_down6 / mm_scan6: groups of MS 16-row subtiles
@@ -58,11 +59,18 @@ int main(int argc, char** argv) {
     // It has no IQ4_XS gate/up, so that type runs the v2 path here instead of failing at the pipeline lookup.
     if (!v2 && gu == ref::IQ4_XS) { v2 = true; std::printf("note: IQ4_XS gate/up has no v1 kernel (the engine does not use v1): running v2\n"); }
     if (v4) TM = 16 * MS;   // the plan's tile height; mm_gu4's name carries MS instead
-    if (v6) TM = 16;   // ragged tiles: the padding is 16 rows, the group size is MS
+    if (v6 || r2) TM = 16;   // ragged tiles: the padding is 16 rows, the group size is MS
     // plain --v2 without --tile: the tile the engine picks for these two types, so this run covers what the engine
     // actually dispatches.  It did not, and the engine's gate/up grid was the constant N_FF / 64 while the K-quants'
     // tile writes 16 columns per threadgroup: a parity run over the real pairing is what was missing (src/moe_tiles.h).
-    if (v2 && !v3 && !tile_given) {
+    if (r2 && !tile_given) {
+        TN = 64; TK = 32; SG = 4;
+        if (gu == ref::Q4_K || gu == ref::Q5_K || gu == ref::Q6_K) { TN = 32; TK = 128; }
+        if (DTN < 0) {
+            DTN = 64; DTK = 32; DSG = 4;
+            if (dn == ref::Q4_K || dn == ref::Q5_K || dn == ref::Q6_K) { DTN = 32; DTK = 128; }
+        }
+    } else if (v2 && !v3 && !tile_given) {
         const strata::metal_engine::MoeTile gt = strata::metal_engine::gu2_tile(gu);
         const strata::metal_engine::MoeTile dt = strata::metal_engine::dn2_tile(dn);
         int tm = 0, tn = 0, tk = 0, sg = 0, dtm = 0, dtn = 0, dtk = 0, dsg = 0;
@@ -76,8 +84,9 @@ int main(int argc, char** argv) {
         if (DTN < 0) { DTN = dtn; DTK = dtk; DSG = dsg; }   // an explicit --dtile stays
     }
     mtl::Context cx;
-    // the host defines STRATA_KQ_DOWN only for a model whose downs are K-quant / IQ4_XS / IQ3_S (window.cpp kq_down_prelude)
-    const bool kq_dn = dn == ref::Q2_K || dn == ref::Q3_K || dn == ref::Q4_K || dn == ref::Q5_K || dn == ref::Q6_K || dn == ref::IQ3_S || dn == ref::IQ4_XS;
+    // the host defines STRATA_KQ_DOWN only for a model whose downs are K-quant / IQ4_XS / IQ3_S / GSQ-RCO (window.cpp kq_down_prelude)
+    const bool kq_dn = dn == ref::Q2_K || dn == ref::Q3_K || dn == ref::Q4_K || dn == ref::Q5_K || dn == ref::Q6_K || dn == ref::IQ3_S ||
+                       dn == ref::IQ4_XS || dn == ref::IQ3_XXS || dn == ref::IQ2_XXS || dn == ref::IQ2_XS || dn == ref::IQ2_S || dn == ref::IQ1_M;
     const int lib = cx.compile({"quant.metal", "units.metal", "mma.metal", "moe_mm.metal"}, kq_dn ? "#define STRATA_KQ_DOWN 1\n" : "");
     const int NE = bench ? 512 : 64, LAYERS = bench ? 4 : 1;
     const size_t gu_row = ref::row_bytes(gu, N_EMBD), d_row = ref::row_bytes(dn, N_FF);
@@ -115,7 +124,7 @@ int main(int argc, char** argv) {
         }
         for (int k = 0; k < TOPK; ++k) w.as<float>()[t * TOPK + k] /= s;
     }
-    mtl::Pipeline phist = cx.pipeline(lib, "mm_hist"), pscan = cx.pipeline(lib, v6 ? "mm_scan6" : "mm_scan"), pplace = cx.pipeline(lib, "mm_place"),
+    mtl::Pipeline phist = cx.pipeline(lib, "mm_hist"), pscan = cx.pipeline(lib, (v6 || r2) ? "mm_scan6" : "mm_scan"), pplace = cx.pipeline(lib, "mm_place"),
                   pclear = cx.pipeline(lib, "mm_clear"), pcomb = cx.pipeline(lib, "mm_combine");
     if (DTN < 0) { DTN = TN; DTK = TK; DSG = SG; }
     if ((dn == ref::IQ4_NL || dn == ref::Q5_0 || dn == ref::Q2_K || dn == ref::Q3_K) && DTK < 32) DTK = 32;   // 32-value units (the v2 / v3 down tiles of IQ4_NL / Q5_0 / Q2_K / Q3_K need TK >= 32)
@@ -126,23 +135,25 @@ int main(int argc, char** argv) {
     probe.i(5, std::getenv("MM_PROBE") ? std::atoi(std::getenv("MM_PROBE")) : 0);
     const bool k4 = coop_k4(cx);
     if (v3) std::printf("right-input layout: %s\n", k4 ? "runs of 4 k" : "other (per-element decode)");
-    if (v6) {   // the ragged-tile kernels: names carry MS, TN, TK, SG (TM is the plan's 16-row padding)
+    if (v6 || r2) {   // the ragged-tile kernels: names carry MS, TN, TK, SG (TM is the plan's 16-row padding)
         const std::string tl6 = std::to_string(MS) + "_" + std::to_string(TN) + "_" + std::to_string(TK) + "_" + std::to_string(SG);
         const std::string dtl6 = std::to_string(MS) + "_" + std::to_string(DTN) + "_" + std::to_string(DTK) + "_" + std::to_string(DSG);
-        v6_gu = "mm_gu6_" + std::to_string(gu) + "_" + tl6;
-        v6_dn = "mm_down6_" + std::to_string(dn) + "_" + dtl6;
+        v6_gu = (r2 ? "mm_gu2_r_" : "mm_gu6_") + std::to_string(gu) + "_" + tl6;
+        v6_dn = (r2 ? "mm_down2_r_" : "mm_down6_") + std::to_string(dn) + "_" + dtl6;
     }
-    mtl::Pipeline pgu = v6 ? cx.pipeline(lib, v6_gu, mtl::Constants().b(7, k4)) : v5 ? cx.pipeline(lib, "mm_gu5_" + std::to_string(gu) + "_" + std::to_string(TN) + "_" + std::to_string(SG),
+    mtl::Pipeline pgu = r2 ? cx.pipeline(lib, v6_gu, probe)
+                      : v6 ? cx.pipeline(lib, v6_gu, mtl::Constants().b(7, k4)) : v5 ? cx.pipeline(lib, "mm_gu5_" + std::to_string(gu) + "_" + std::to_string(TN) + "_" + std::to_string(SG),
                                          mtl::Constants().b(7, k4))
                       : v4 ? cx.pipeline(lib, "mm_gu4_" + std::to_string(gu) + "_" + std::to_string(MS) + tl.substr(tl.find('_')),
                                          mtl::Constants().b(7, k4).i(5, std::getenv("MM_PROBE") ? std::atoi(std::getenv("MM_PROBE")) : 0))
                       : v3 ? cx.pipeline(lib, "mm_gu3_" + std::to_string(gu) + "_" + tl, mtl::Constants().b(7, k4).i(5, std::getenv("MM_PROBE") ? std::atoi(std::getenv("MM_PROBE")) : 0).b(23, std::getenv("QUANT_CTAB") != nullptr))
                            : cx.pipeline(lib, (v2 ? "mm_gu2_" : "mm_gu_") + std::to_string(gu) + "_" + tl, probe),
-                  pdn = v6 ? cx.pipeline(lib, v6_dn, mtl::Constants().b(7, k4)) : v3 ? cx.pipeline(lib, "mm_down3_" + std::to_string(dn) + "_" + dtl, mtl::Constants().b(7, k4))
+                  pdn = r2 ? cx.pipeline(lib, v6_dn)
+                      : v6 ? cx.pipeline(lib, v6_dn, mtl::Constants().b(7, k4)) : v3 ? cx.pipeline(lib, "mm_down3_" + std::to_string(dn) + "_" + dtl, mtl::Constants().b(7, k4))
                            : cx.pipeline(lib, (v2 ? "mm_down2_" : "mm_down_") + std::to_string(dn) + "_" + (v2 ? dtl : tl)),
                   pgat = cx.pipeline(lib, "mm_gather");
     // the two grids mm_scan publishes for the GEMMs of one layer: the tile's TN (and, for v3, its SG) decides them
-    MmPlanArgs pa{(uint32_t)nent, TOPK, (uint32_t)NE, (uint32_t)(v6 ? MS : TM), (uint32_t)nblk,
+    MmPlanArgs pa{(uint32_t)nent, TOPK, (uint32_t)NE, (uint32_t)((v6 || r2) ? MS : TM), (uint32_t)nblk,
                   (uint32_t)(N_FF / (v3 ? TN * SG : TN)),
                   (uint32_t)(N_EMBD / (v3 ? DTN * DSG : v2 ? DTN : TN))};
     auto encode = [&](int layer, std::vector<mtl::Dispatch>& ds, bool plan, bool gemm) {

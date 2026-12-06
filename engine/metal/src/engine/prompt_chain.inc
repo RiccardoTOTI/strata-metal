@@ -31,7 +31,7 @@ bool pc_rotated(const std::string& name) {
     return false;
 }
 int pc_unit_of(int t) {
-    return t == ref::Q2_0 || t == ref::NVFP4 || t == ref::IQ3_S || t == ref::BF16 || t == ref::F32 || t == 18 || t == 16 || t == 17 || t == 22 ? 16 : 32;
+    return t == ref::Q2_0 || t == ref::NVFP4 || t == ref::IQ3_S || t == ref::BF16 || t == ref::F32 || t == 18 || t == 16 || t == 17 || t == 22 || t == 29 ? 16 : 32;
 }
 }  // namespace
 
@@ -93,10 +93,10 @@ bool Window::pc_setup(int C) {
         // the ragged-tile kernels exist for these expert types only (every layer's must be one of them)
         auto gu_ok = [](int t) { return t == ref::Q2_K || t == ref::Q3_K || t == ref::Q4_K || t == ref::Q5_K || t == ref::Q6_K || t == ref::Q8_0 ||
                                         t == ref::IQ3_XXS || t == ref::IQ2_S || t == ref::IQ4_XS || t == ref::IQ3_S || t == ref::IQ2_XS || t == ref::IQ2_XXS ||
-                                        t == ref::NVFP4; };
+                                        t == ref::IQ1_M || t == ref::NVFP4; };
         auto dn_ok = [](int t) { return t == ref::Q5_1 || t == ref::Q8_0 || t == ref::Q5_0 || t == ref::IQ4_NL || t == ref::Q2_0 || t == ref::IQ3_XXS ||
                                         t == ref::NVFP4 || t == ref::Q2_K || t == ref::Q4_K || t == ref::Q5_K || t == ref::Q6_K || t == ref::Q3_K ||
-                                        t == ref::IQ4_XS || t == ref::IQ3_S; };   // (the last seven: Q4-KQ, UD downs at widths divisible by 256)
+                                        t == ref::IQ4_XS || t == ref::IQ3_S || t == ref::IQ2_XXS || t == ref::IQ2_XS || t == ref::IQ2_S || t == ref::IQ1_M; };   // (the last eleven: Q4-KQ / GSQ-RCO downs at widths divisible by 256)
         bool types_ok = true;
         for (int l = 0; l < G_NL && types_ok; ++l) {
             const std::string bl = "blk." + std::to_string(l) + ".";
@@ -642,12 +642,19 @@ bool Window::pc_chunk(const int64_t* tokens, int nT, int64_t pos0, std::string& 
           (nT * N + 255) / 256, 1, 256);
         if (taps_on_ && tap_slot_[l] >= 0 && loop_tap_here(l)) tap_dispatch(ds, l, b.R, b.bo, b.inj[cur_inj], tap_pro_buf(b.C + MAXT), nT);   // DFlash2
         pending = true;
+        if (strata::kernels::cvec().covers(l)) {
+            cvec_dispatch(ds, b.R, b.bo, b.inj[cur_inj], l, nT, true);
+            pending = false;
+        }
         if (l == 0 && ple_on_) {
-            // layer 0's FFN write applied to R, then the PLE block (as the window: msl/ple.metal over nT rows)
-            GrArgs a{N, HC, LR, (uint32_t) nT, 1u, eps_};
-            D(P_(b.lib, "gr_norm"), {mtl::Arg::B(b.R), mtl::Arg::B(b.bo), mtl::Arg::B(b.inj[cur_inj]),
-                                    mtl::Arg::B(W_, T("blk.1.hc_attn_norm.weight").offset), mtl::Arg::B(b.xn), mtl::Arg::V(a)},
-              HC, nT, 256);
+            if (pending) {
+                // layer 0's FFN write applied to R, then the PLE block (as the window: msl/ple.metal over nT rows)
+                GrArgs a{N, HC, LR, (uint32_t) nT, 1u, eps_};
+                D(P_(b.lib, "gr_norm"), {mtl::Arg::B(b.R), mtl::Arg::B(b.bo), mtl::Arg::B(b.inj[cur_inj]),
+                                        mtl::Arg::B(W_, T("blk.1.hc_attn_norm.weight").offset), mtl::Arg::B(b.xn), mtl::Arg::V(a)},
+                  HC, nT, 256);
+                pending = false;
+            }
             act16(b.pemb, b.pembh, (size_t) nT * N);
             dq(T("blk.1.ple_key.weight"), b.Wpk);
             dq(T("blk.1.ple_value.weight"), b.Wpv);

@@ -33,6 +33,8 @@ inline MslLib lib_qsa(bool kv_v4 = false) {
 }
 inline MslLib lib_sample() { return {{"sample.metal"}, kNoQuantHeader}; }
 inline MslLib lib_ple(const std::string& engine_dir) { return {{engine_dir + "/ple.metal"}, kNoQuantHeader}; }
+// runtime control vector (--control-vector-scaled, msl/cvec.metal)
+inline MslLib lib_cvec(const std::string& engine_dir) { return {{engine_dir + "/cvec.metal"}, kNoQuantHeader}; }
 // the looped recurrent core (--loop-adapter, loop.inc)
 inline MslLib lib_loop(const std::string& engine_dir) { return {{engine_dir + "/loop.metal"}, kNoQuantHeader}; }
 // the MTP draft layer
