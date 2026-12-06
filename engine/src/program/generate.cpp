@@ -14475,6 +14475,10 @@ int main(int argc, char** argv) {
                 for (auto& m : strata::core::session_mtp_pack_files(o.mtp, o.mtp_draft_vocab,
                                                                     mtp_gguf_env ? mtp_gguf_env : ""))
                     files.push_back(std::move(m));
+#if defined(STRATA_GPU_METAL)
+                if (!o.loop_adapter.empty() && o.loop_passes > 1)
+                    files.push_back({"loop adapter", o.loop_adapter});
+#endif
                 uint64_t fp = 0;
                 // each file is one blocking read of at most 2 MiB (head and tail): announced before it starts
                 if (next_file) next_file();
@@ -14487,6 +14491,8 @@ int main(int argc, char** argv) {
                 c.engine_version = STRATA_VERSION;
 #if defined(STRATA_USE_HIP)
                 c.backend = "hip";
+#elif defined(STRATA_GPU_METAL)
+                c.backend = "metal";
 #else
                 c.backend = "cuda";
 #endif
@@ -14512,6 +14518,20 @@ int main(int argc, char** argv) {
                     {"keep_canonical", o.keep_canonical}, {"no_fused_gr", o.no_fused_gr},
                     {"no_fast_attn", o.no_fast_attn}, {"no_fused_gdn", o.no_fused_gdn},
                     {"no_fast_select", o.no_fast_select}, {"vision", o.vision}};
+#if defined(STRATA_GPU_METAL)
+                {
+                    const char* ek4 = std::getenv("STRATA_METAL_KV_K4");
+                    const bool kv_k4 = ek4 && (std::atoi(ek4) != 0);
+                    const char* ev4 = std::getenv("STRATA_METAL_KV_V4");
+                    const bool kv_v4 = !kv_k4 && (ev4 ? (std::atoi(ev4) != 0) : (o.max_context >= 200000));
+                    c.switches.push_back({"metal_kv_k4", kv_k4 ? 1 : 0});
+                    c.switches.push_back({"metal_kv_v4", kv_v4 ? 1 : 0});
+                    if (!o.loop_adapter.empty() && o.loop_passes > 1) {
+                        c.switches.push_back({"metal_loop_passes", o.loop_passes});
+                        c.switches.push_back({"metal_loop_coda_compact", o.loop_coda == "compact" ? 1 : 0});
+                    }
+                }
+#endif
 #ifdef STRATA_WITH_LOOP
                 if (strata::kernels::loop_adapter().loaded()) {
                     const auto& lad = strata::kernels::loop_adapter();
