@@ -482,6 +482,11 @@ bool Window::pc_chunk(const int64_t* tokens, int nT, int64_t pos0, std::string& 
         dq(T(bl + "ffn_down_shexp.weight"), b.Wshd);
         gemm(b.mixh, b.Wr, b.logits, nT, nexp_, N);
         const uint32_t nt = (uint32_t) nT;
+        if (emask_.handle) {
+            const uint32_t st_e = (uint32_t) nexp_;
+            D(P_(b.lib, "apply_logit_mask"), {mtl::Arg::B(b.logits), mtl::Arg::B(emask_, (size_t) l * 512), mtl::Arg::V(nt), mtl::Arg::V(st_e), mtl::Arg::V(st_e)},
+              (nt * st_e + 255) / 256, 1, 256);
+        }
         D(P_(b.lib, "route_topk"), {mtl::Arg::B(b.logits), mtl::Arg::B(b.ids), mtl::Arg::B(b.wts), mtl::Arg::V(nt), mtl::Arg::V((uint32_t) nexp_)}, (nT + 7) / 8, 1, 256);
         if (sx_on_) {
             // Qwen4 .strata routed experts for the chunk: pair kernels (q4m_moe.metal) on the router's ids / weights, the weighted sum into yr;

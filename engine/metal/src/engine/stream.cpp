@@ -519,6 +519,10 @@ bool ExpertStream::make_arena(mtl::Context& cx, uint64_t budget, const std::stri
     shrink_to_ = 0;
     for (auto& k : cls_) k.n = 0;   // a second try (after a shrink) lays the arena out again
     // the ranking: the profile's pairs, then every pair it misses, layer-interleaved
+    auto is_masked = [&](int l, int e) -> bool {
+        const size_t idx = (size_t) l * NE + (size_t) e;
+        return idx < emask_.size() && emask_[idx] != 0;
+    };
     std::vector<std::pair<int, int>> rank;
     std::vector<uint8_t> seen((size_t) nl_ * NE, 0);
     if (FILE* f = std::fopen(profile.c_str(), "rb")) {
@@ -531,7 +535,7 @@ bool ExpertStream::make_arena(mtl::Context& cx, uint64_t budget, const std::stri
                 if (std::fread(p, 2, 2, f) != 2) break;
                 if (p[0] < nl_ && p[1] < ne_ && !seen[(size_t) p[0] * NE + p[1]]) {
                     seen[(size_t) p[0] * NE + p[1]] = 1;
-                    rank.push_back({p[0], p[1]});
+                    if (!is_masked(p[0], p[1])) rank.push_back({p[0], p[1]});
                 }
             }
         }
@@ -549,29 +553,37 @@ bool ExpertStream::make_arena(mtl::Context& cx, uint64_t budget, const std::stri
     if (core_w_ > 1 && core_lo_ >= 0 && core_hi_ > core_lo_) {
         for (int e = 0; e < ne_; ++e)
             for (int l = core_lo_; l < std::min(core_hi_, nl_); ++l)
-                if (!seen[(size_t) l * NE + e]) { seen[(size_t) l * NE + e] = 1; rank.push_back({l, e}); }
+                if (!seen[(size_t) l * NE + e]) {
+                    seen[(size_t) l * NE + e] = 1;
+                    if (!is_masked(l, e)) rank.push_back({l, e});
+                }
     }
     for (int e = 0; e < ne_; ++e)
         for (int l = 0; l < nl_; ++l)
-            if (!seen[(size_t) l * NE + e]) rank.push_back({l, e});
-    // the pool of each size class: at least min_slots (a prompt chunk's layer needs up to 512 at once), then the
-    // top-ranked pairs that fit in the budget
+            if (!seen[(size_t) l * NE + e] && !is_masked(l, e)) rank.push_back({l, e});
+    // the pool of each size class: at least min(min_slots, active_experts_in_class) so small size classes never waste
+    // empty RAM slots that can never be filled, then the top-ranked active pairs that fit in the budget.
+    std::vector<int> cls_cap(cls_.size(), 0);
+    for (const auto& p : rank) ++cls_cap[(size_t) lay_[(size_t) p.first].cls];
     uint64_t used = 0;
-    for (const auto& k : cls_) used += (uint64_t) min_slots * k.pages * PAGE;
+    for (size_t ci = 0; ci < cls_.size(); ++ci)
+        used += (uint64_t) std::min(min_slots, cls_cap[ci]) * cls_[ci].pages * PAGE;
     std::vector<std::pair<int, int>> fill;
     for (const auto& p : rank) {
-        Cls& k = cls_[(size_t) lay_[(size_t) p.first].cls];
-        const uint64_t cost = k.n < min_slots ? 0 : k.pages * PAGE;
+        const size_t ci = (size_t) lay_[(size_t) p.first].cls;
+        Cls& k = cls_[ci];
+        const int ms = std::min(min_slots, cls_cap[ci]);
+        const uint64_t cost = k.n < ms ? 0 : k.pages * PAGE;
         if (used + cost > budget) break;
         used += cost;
         ++k.n;
         fill.push_back(p);
     }
     int base = 0;
-    for (auto& k : cls_) {
-        k.n = std::max(k.n, min_slots);
-        k.base = base;
-        base += k.n;
+    for (size_t ci = 0; ci < cls_.size(); ++ci) {
+        cls_[ci].n = std::max(cls_[ci].n, std::min(min_slots, cls_cap[ci]));
+        cls_[ci].base = base;
+        base += cls_[ci].n;
     }
     // the slots placed in chunks of at most maxBufferLength (and 8 GB), up to 4 (the kernels' buffers 0, 7, 8, 9)
     // (8 GB each unless the arena needs bigger ones to fit in 4; STRATA_METAL_ARENA_CHUNK_GB sets it)

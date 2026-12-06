@@ -91,3 +91,14 @@ kernel void slc_touch(device const uint4* src [[buffer(0)]], device uint* sink [
     }
     if (s == 0x9e3779b9u) sink[0] = s;
 }
+
+// Mask pruned experts to -INFINITY before moe_route top-k selection (REAP / STRATA_METAL_EXPERT_MASK).
+// grid (ceil(n_tok * n_exp / 256)), 256 threads.
+kernel void apply_logit_mask(device float* logits [[buffer(0)]], device const uchar* mask_l [[buffer(1)]],
+                             constant uint& n_tok [[buffer(2)]], constant uint& stride [[buffer(3)]],
+                             constant uint& n_exp [[buffer(4)]], uint gid [[thread_position_in_grid]]) {
+    const uint total = n_tok * n_exp;
+    if (gid >= total) return;
+    const uint t = gid / n_exp, e = gid % n_exp;
+    if (mask_l[e] != 0) logits[ulong(t) * stride + e] = -INFINITY;
+}

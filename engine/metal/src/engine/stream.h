@@ -120,6 +120,8 @@ public:
     void set_core_range(int lo, int hi, int passes);
     // Dump cumulative decode routing counts as an STRP profile (atomic rename), for building a real workload profile.
     bool dump_profile(const std::string& path) const;
+    // Pruned expert mask (nl * 512 bytes, non-zero = pruned): make_arena() skips masked experts so RAM holds only active ones.
+    void set_expert_mask(const std::vector<uint8_t>& mask) { emask_ = mask; }
     // TWO BYTE HIT RATES, and they are not interchangeable.
     //   byte_hit_rate()       1 - the DEMAND path's missed bytes / demanded bytes.  An expert the read-ahead
     //                         already fetched, or still has in flight, counts as a HIT here, so this is the rate
@@ -247,6 +249,7 @@ private:
     int core_weight_ = -1;  // < 0: auto (core_w_); >= 1: explicit multiplier for [core_lo_, core_hi_)
     std::vector<uint16_t> freq_;      // (l * 512 + e) exponentially decayed decode frequency
     std::vector<uint64_t> prof_hits_; // (l * 512 + e) cumulative decode lookups for dump_profile()
+    std::vector<uint8_t> emask_;      // optional (nl * 512) non-zero = masked/pruned expert (never loaded into arena)
     bool prefetch_ = true, fake_ = false, pre_mru_ = false, ahead_early_ = false;
     // begin_layer -> finish_layer
     int pend_l_ = -1, pend_T_ = 0, pend_next_l_ = -1;

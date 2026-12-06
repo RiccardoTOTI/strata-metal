@@ -191,3 +191,60 @@ kernel void gemm_hc_up(device half* A [[buffer(0)]], device half* B [[buffer(1)]
 template [[host_name("gemm_hc_up_64_64_4")]] kernel decltype(gemm_hc_up<64, 64, 4>) gemm_hc_up<64, 64, 4>;
 template [[host_name("gemm_hc_up_64_32_4")]] kernel decltype(gemm_hc_up<64, 32, 4>) gemm_hc_up<64, 32, 4>;
 template [[host_name("gemm_hc_up_32_64_4")]] kernel decltype(gemm_hc_up<32, 64, 4>) gemm_hc_up<32, 64, 4>;
+
+// Mask pruned experts to -INFINITY before route_topk (REAP / STRATA_METAL_EXPERT_MASK).
+kernel void apply_logit_mask(device float* logits [[buffer(0)]], device const uchar* mask_l [[buffer(1)]],
+                             constant uint& n_tok [[buffer(2)]], constant uint& stride [[buffer(3)]],
+                             constant uint& n_exp [[buffer(4)]], uint gid [[thread_position_in_grid]]) {
+    const uint total = n_tok * n_exp;
+    if (gid >= total) return;
+    const uint t = gid / n_exp, e = gid % n_exp;
+    if (mask_l[e] != 0) logits[ulong(t) * stride + e] = -INFINITY;
+}
+
+static inline void atomic_add_f32(device atomic_uint* addr, float val) {
+    uint cur = atomic_load_explicit(addr, memory_order_relaxed);
+    while (true) {
+        uint nxt = as_type<uint>(as_type<float>(cur) + val);
+        if (atomic_compare_exchange_weak_explicit(addr, &cur, nxt, memory_order_relaxed, memory_order_relaxed)) break;
+    }
+}
+
+// Exact REAP saliency telemetry (Cerebras ICLR 2026) on prompt_standalone YE rows:
+//   stats[(l * 512 + e) * 4 + 0] += 1                   (u32 activation count)
+//   stats[(l * 512 + e) * 4 + 1] += g_j * ||f_j(x)||_2  (f32 bits: REAP energy)
+//   stats[(l * 512 + e) * 4 + 2] += ||f_j(x)||_2        (f32 bits: unweighted norm sum)
+//   stats[(l * 512 + e) * 4 + 3] += g_j                 (f32 bits: router weight sum)
+// grid (T * TOPK), 256 threads.
+kernel void reap_prompt_accum(device const float* YE [[buffer(0)]], device const int* ids [[buffer(1)]],
+                              device const float* wts [[buffer(2)]], device const int* pos [[buffer(3)]],
+                              device atomic_uint* stats [[buffer(4)]], constant uint4& a [[buffer(5)]],
+                              uint tg [[threadgroup_position_in_grid]], ushort tid [[thread_index_in_threadgroup]],
+                              ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]]) {
+    threadgroup float part[8];
+    if (tg >= a.x) return;
+    const int e = ids[tg];
+    const int r = pos[tg];
+    if (e < 0 || e >= 512 || r < 0) return;
+    const uint n = a.y;
+    device const float* y = YE + ulong(r) * n;
+    float ss = 0.0f;
+    for (uint d = tid; d < n; d += 256u) {
+        const float v = y[d];
+        ss = fma(v, v, ss);
+    }
+    ss = simd_sum(ss);
+    if (lane == 0) part[sg] = ss;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0) {
+        float tot = 0.0f;
+        for (int i = 0; i < 8; ++i) tot += part[i];
+        const float nrm = sqrt(tot);
+        const float g = wts[tg];
+        const ulong base = (ulong(a.z) * 512ul + ulong(e)) * 4ul;
+        atomic_fetch_add_explicit(stats + base + 0, 1u, memory_order_relaxed);
+        atomic_add_f32(stats + base + 1, g * nrm);
+        atomic_add_f32(stats + base + 2, nrm);
+        atomic_add_f32(stats + base + 3, g);
+    }
+}

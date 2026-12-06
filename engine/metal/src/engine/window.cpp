@@ -616,6 +616,9 @@ private:
     float tail_skip_ = 0.0f;               // STRATA_METAL_TAIL_SKIP=tau (default 0 = off): skip missed tail experts with w < tau
     float tail_keep_min_ = 0.85f;          // STRATA_METAL_TAIL_KEEP_MIN: minimum resident weight sum to allow tail skip
     uint64_t tail_skipped_ = 0;            // cumulative missed tail experts skipped
+    mtl::Buffer emask_, reap_buf_;         // STRATA_METAL_EXPERT_MASK (nl*512 u8) and STRATA_METAL_REAP_DUMP (nl*512*4 u32)
+    std::vector<uint8_t> emask_host_;
+    std::string reap_path_;
     std::vector<int>* cuts_ = nullptr;
     std::vector<int>* cut_wait_ = nullptr;
     std::vector<int8_t>* cut_role_ = nullptr;
@@ -653,6 +656,21 @@ public:
     }
     void stream_dump_profile(const char* path) const {
         if (st_ && path && *path) st_->dump_profile(path);
+    }
+    void reap_dump() const {
+        if (reap_path_.empty() || !reap_buf_.ptr) return;
+        const std::string tmp = reap_path_ + ".tmp";
+        FILE* f = std::fopen(tmp.c_str(), "wb");
+        if (!f) return;
+        const char magic[4] = {'R', 'E', 'A', 'P'};
+        const uint32_t hdr[4] = {1u, (uint32_t) G_NL, (uint32_t) nexp_, 0u};
+        bool ok = std::fwrite(magic, 1, 4, f) == 4 && std::fwrite(hdr, 4, 4, f) == 4;
+        const uint32_t* p = reap_buf_.as<uint32_t>();
+        for (int l = 0; ok && l < G_NL; ++l)
+            if (std::fwrite(p + (size_t) l * 512 * 4, 16, (size_t) nexp_, f) != (size_t) nexp_) ok = false;
+        if (std::fclose(f) != 0) ok = false;
+        if (!ok) { std::remove(tmp.c_str()); return; }
+        std::rename(tmp.c_str(), reap_path_.c_str());
     }
     int win_n_[MAXT + 1] = {};
     double win_ms_[MAXT + 1] = {}, win_gpu_[MAXT + 1] = {};
@@ -1330,6 +1348,40 @@ bool Window::init(const strata::core::ModelGeometry& g, strata::core::SessionSta
                         for (int c = nexp_; c < NEXP; ++c) pb->as<float>()[r * 512 + c] = -INFINITY;
         }
     }
+    if (const char* em = std::getenv("STRATA_METAL_EXPERT_MASK"); em && *em) {
+        if (FILE* mf = std::fopen(em, "rb")) {
+            char magic[4]; uint32_t h[3];
+            if (std::fread(magic, 1, 4, mf) == 4 && std::memcmp(magic, "STRM", 4) == 0 &&
+                std::fread(h, 4, 3, mf) == 3 && h[0] == 1u && h[1] == (uint32_t) G_NL && h[2] == (uint32_t) nexp_) {
+                emask_host_.assign((size_t) G_NL * 512, 0);
+                size_t masked = 0;
+                for (int l = 0; l < G_NL; ++l) {
+                    std::vector<uint8_t> row((size_t) nexp_);
+                    if (std::fread(row.data(), 1, (size_t) nexp_, mf) == (size_t) nexp_)
+                        for (int e = 0; e < nexp_; ++e) {
+                            emask_host_[(size_t) l * 512 + (size_t) e] = row[(size_t) e];
+                            if (row[(size_t) e]) ++masked;
+                        }
+                }
+                emask_ = A((size_t) G_NL * 512);
+                std::memcpy(emask_.ptr, emask_host_.data(), (size_t) G_NL * 512);
+                if (st_) st_->set_expert_mask(emask_host_);
+                std::fprintf(stderr, "strata metal: expert mask %s loaded: %zu/%d (%.1f%%) experts pruned before top-k\n",
+                             em, masked, G_NL * nexp_, 100.0 * (double) masked / (double) (G_NL * nexp_));
+            } else {
+                std::fprintf(stderr, "strata metal: invalid expert mask header in %s (ignored)\n", em);
+            }
+            std::fclose(mf);
+        } else {
+            std::fprintf(stderr, "strata metal: cannot open STRATA_METAL_EXPERT_MASK=%s (ignored)\n", em);
+        }
+    }
+    if (const char* er = std::getenv("STRATA_METAL_REAP_DUMP"); er && *er) {
+        reap_path_ = er;
+        reap_buf_ = A((size_t) G_NL * 512 * 4 * sizeof(uint32_t));
+        std::memset(reap_buf_.ptr, 0, reap_buf_.bytes);
+        std::fprintf(stderr, "strata metal: REAP saliency telemetry ON -> %s\n", reap_path_.c_str());
+    }
     ple_on_ = ss.ple.ready() && f_.find("blk.1.ple_key.weight") != nullptr;
     // ple_conv_add reads F16.  F32 (Unsloth's UD-IQ3_XXS and up, Q8_0) and BF16 (Unsloth's UD-IQ1_S / IQ1_M / Q2_0 /
     // IQ2_XS / Q2_K_XL and their BF16 file) are narrowed here, as tools/iq_pack.py does for the host's pack; a BF16 tensor
@@ -1703,6 +1755,15 @@ void Window::layer(std::vector<mtl::Dispatch>& ds, int l, int ntok, int64_t pos0
         a.n_tok = ntok;
         a.topk = TOPK;
         a.n_expert = nexp_;
+        if (emask_.handle) {
+            mtl::Dispatch md;
+            const uint32_t nt = (uint32_t) ntok, st_l = 512u, ne_m = (uint32_t) nexp_;
+            md.p = P(lib_, "apply_logit_mask", {}, "apply_logit_mask");
+            md.args = {mtl::Arg::B(logits_), mtl::Arg::B(emask_, (size_t) l * 512), mtl::Arg::V(nt), mtl::Arg::V(st_l), mtl::Arg::V(ne_m)};
+            md.grid[0] = (nt * ne_m + 255) / 256; md.tg[0] = 256;
+            nb_ = false;
+            push(ds, md);
+        }
         mtl::Dispatch r;
         r.p = P(lib_, "moe_route", {}, "moe_route");
         r.args = {mtl::Arg::B(logits_), mtl::Arg::B(ids_), mtl::Arg::B(wts_), mtl::Arg::B(plan_), mtl::Arg::V(a)};
@@ -1838,6 +1899,15 @@ void Window::layer(std::vector<mtl::Dispatch>& ds, int l, int ntok, int64_t pos0
         const bool m16 = f16_enc_ && !stream_ && tg_.type == ref::Q2_0 && dq2 && !had_gu(l) && !had_dn(l);
         a.gx_gu = NFF / (gs * (32 / gl) * gr);
         a.gx_dn = N / (ds_ * (32 / dl) * dr);
+        if (emask_.handle) {
+            mtl::Dispatch md;
+            const uint32_t nt = (uint32_t) ntok, st_l = 512u, ne_m = (uint32_t) nexp_;
+            md.p = P(lib_, "apply_logit_mask", {}, "apply_logit_mask");
+            md.args = {mtl::Arg::B(logits_), mtl::Arg::B(emask_, (size_t) l * 512), mtl::Arg::V(nt), mtl::Arg::V(st_l), mtl::Arg::V(ne_m)};
+            md.grid[0] = (nt * ne_m + 255) / 256; md.tg[0] = 256;
+            nb_ = false;
+            push(ds, md);
+        }
         mtl::Dispatch r;
         r.p = P(lib_, "moe_route", {}, "moe_route");
         r.args = {mtl::Arg::B(logits_), mtl::Arg::B(ids_), mtl::Arg::B(wts_), mtl::Arg::B(plan_), mtl::Arg::V(a)};
@@ -4105,6 +4175,11 @@ bool Window::prompt_chunk(const int32_t* tokens, int Tn, int64_t pos0, std::stri
         dq(td_, p.Wshd);
         gemm(p.mixh, p.Wr, p.logits, T, nexp_, N);
         const uint32_t nt = (uint32_t) T;
+        if (emask_.handle) {
+            const uint32_t ne_m = (uint32_t) nexp_;
+            D(PP(p.lib, "apply_logit_mask"), {mtl::Arg::B(p.logits), mtl::Arg::B(emask_, (size_t) l * 512), mtl::Arg::V(nt), mtl::Arg::V(ne_m), mtl::Arg::V(ne_m)},
+              (nt * ne_m + 255) / 256, 1, 256);
+        }
         D(PP(p.lib, "route_topk"), {mtl::Arg::B(p.logits), mtl::Arg::B(p.ids), mtl::Arg::B(p.wts), mtl::Arg::V(nt), mtl::Arg::V((uint32_t) nexp_)}, (T + 7) / 8, 1, 256);
         static const bool cut_ovl = [] { const char* e = std::getenv("STRATA_METAL_PROMPT_OVERLAP"); return !(e && std::string(e) == "0"); }();
         if (stream_ && cut_ovl) { cuts.push_back((int) ds.size()); cut_l.push_back(l); }
@@ -4214,6 +4289,11 @@ bool Window::prompt_chunk(const int32_t* tokens, int Tn, int64_t pos0, std::stri
         dn.indirect = &p.meta;
         dn.ind_off = 5 * 4;
         push(ds, dn);
+        if (reap_buf_.handle) {
+            const uint32_t ra[4] = {(uint32_t) (T * TOPK), (uint32_t) N, (uint32_t) l, 0u};
+            D(PP(p.lib, "reap_prompt_accum"), {mtl::Arg::B(p.YE), mtl::Arg::B(p.ids), mtl::Arg::B(p.wts), mtl::Arg::B(p.pos),
+                                               mtl::Arg::B(reap_buf_), mtl::Arg::V(ra)}, (uint32_t) (T * TOPK), 1, 256);
+        }
         const uint32_t ca[4] = {(uint32_t) T, N, TOPK, 0};
         D(PP(p.lib, "mm_combine"), {mtl::Arg::B(p.YE), mtl::Arg::B(p.pos), mtl::Arg::B(p.sw), mtl::Arg::B(p.yr), mtl::Arg::V(ca)},
           (T * N + 255) / 256, 1, 256);
@@ -4511,6 +4591,7 @@ void window_destroy(void* w) {
 }
 void window_stream_on_request_end() {
     if (!g_stream_window) return;
+    g_stream_window->reap_dump();
     if (const char* p = std::getenv("STRATA_METAL_DUMP_PROFILE"); p && *p)
         g_stream_window->stream_dump_profile(p);
     if (const char* s = std::getenv("STRATA_METAL_STREAM_STATS"); s && std::atoi(s) != 0) {
