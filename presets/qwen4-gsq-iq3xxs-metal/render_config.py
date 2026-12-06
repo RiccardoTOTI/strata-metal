@@ -23,12 +23,16 @@ def default_arena_gb(ram_gib: float, mode: str) -> str:
     if ram_gib >= 30:
         return "11.5" if mode == "t1" else "11.0"
     if ram_gib >= 22:
-        return {"t1": "10.4", "t2": "9.4", "t3": "8.6"}[mode]
+        return {"t1": "10.4", "t2": "9.0", "t3": "7.5"}[mode]
     return {"t1": "5.5", "t2": "4.8", "t3": "4.2"}[mode]
 
 
-def default_prompt_chunk(ram_gib: float) -> str:
-    return "4096" if ram_gib >= 44 else "2048"
+def default_prompt_chunk(ram_gib: float, mode: str) -> str:
+    if ram_gib >= 44:
+        return "4096"
+    if ram_gib < 30 and mode == "t3":
+        return "1024"
+    return "2048"
 
 
 def default_spill_mib(ram_gib: float) -> int:
@@ -108,7 +112,7 @@ def main() -> int:
 
     ram_gib = detect_ram_gib()
     arena_gb = args.arena_gb or default_arena_gb(ram_gib, args.mode)
-    prompt_chunk = args.prompt_chunk or default_prompt_chunk(ram_gib)
+    prompt_chunk = args.prompt_chunk or default_prompt_chunk(ram_gib, args.mode)
     conv_mib = default_conv_cache_mib(ram_gib)
     spill_mib = default_spill_mib(ram_gib)
 
