@@ -219,6 +219,7 @@ bool window_slot_copy_main(bool into_slot, int slot, int64_t upto, bool kv_only,
 std::string draft_vocab_default();   // metal/src/engine/window.cpp: the packaged default draft subset (data/draft_vocab.bin)
 bool draft_vocab_whole_head();       // STRATA_METAL_DRAFT_VOCAB=full
 void window_stream_on_request_end(); // metal/src/engine/window.cpp: STRATA_METAL_DUMP_PROFILE / STRATA_METAL_STREAM_STATS
+int64_t window_adaptive_skip_pos();  // metal/src/engine/window.cpp: earliest pos where Phase-Adaptive Depth skipped pass 1..T-1
 }
 #endif
 
@@ -24304,6 +24305,28 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "strata serve: cancelled request keeps its conversation: %lld tokens live\n",
                              (long long) pp_reached);
             }
+#if defined(STRATA_GPU_METAL)
+            if (live_ok) {
+                const int64_t skip_pos = strata::metal_engine::window_adaptive_skip_pos();
+                if (skip_pos < (int64_t) live.size()) {
+                    // Phase-Adaptive Depth (STRATA_METAL_LOOP_ADAPTIVE=1) skipped pass 1..T-1 KV/GDN at >= skip_pos.
+                    // Rewind the live session to the deepest full-T checkpoint at <= skip_pos (e.g. turn_at) so
+                    // multi-turn reuse and conversation-cache parking never inherit partial-pass KV/GDN state.
+                    const ConvCheckpoint* clean = nullptr;
+                    for (const ConvCheckpoint& c : checks)
+                        if ((int64_t) c.ids.size() <= skip_pos && c.ids.size() <= live.size() &&
+                            std::equal(c.ids.begin(), c.ids.end(), live.begin()) &&
+                            (clean == nullptr || c.ids.size() > clean->ids.size()))
+                            clean = &c;
+                    if (clean != nullptr && checkpoint_restore(*clean, ss, g)) {
+                        live = clean->ids;
+                        live_imgs = clean->imgs;
+                    } else {
+                        live_ok = false;
+                    }
+                }
+            }
+#endif
             if (nib::config().recheck && nib::any_on() && !cancelled) {
                 // STRATA_EXPERT_NIBBLE_RECHECK=1 (debug): every converted slot's hash again on its own device, against the
                 // hash recorded at load - a path that wrote a slot after the seal is found here

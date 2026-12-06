@@ -557,7 +557,10 @@ private:
         mtl::Buffer mrope;
         std::vector<float> ple_hist;
         std::vector<float> last_norm;
+        std::vector<uint8_t> think_after;
         int hp = 0, pend_fold = 0, last_T = 0;
+        bool pend_fold_t1 = false;
+        int64_t adaptive_skip_pos = INT64_MAX;
         bool last_head = true;
         int32_t last_tokens[MAXT] = {};
         strata::core::SessionState* ss = nullptr;
@@ -843,6 +846,7 @@ private:
 public:
     void print_prof(bool periodic = false);
     void cvec_sync_buffers();
+    int64_t adaptive_skip_pos() const { return adaptive_skip_pos_; }
     ~Window();
     void prof_add(bool draft, double ms) { Prof& x = draft ? dprof_ : cprof_; ++x.n; x.all += ms; }
 private:
@@ -3005,7 +3009,10 @@ void Window::swap_state(SeqSet& o) {
     std::swap(pleHist_, o.pleHist);
     ple_hist_.swap(o.ple_hist);
     last_norm_.swap(o.last_norm);
-    std::swap(hp_, o.hp); std::swap(pend_fold_, o.pend_fold); std::swap(last_T_, o.last_T); std::swap(last_head_, o.last_head);
+    think_after_.swap(o.think_after);
+    std::swap(hp_, o.hp); std::swap(pend_fold_, o.pend_fold); std::swap(pend_fold_t1_, o.pend_fold_t1);
+    std::swap(adaptive_skip_pos_, o.adaptive_skip_pos);
+    std::swap(last_T_, o.last_T); std::swap(last_head_, o.last_head);
     for (int t = 0; t < MAXT; ++t) std::swap(last_tokens_[t], o.last_tokens[t]);
     std::swap(ss_, o.ss);
 }
@@ -3287,6 +3294,16 @@ bool Window::checkpoint_restore(const strata::core::ConversationCheckpoint& c, s
     adaptive_t1_ = false;
     adaptive_skip_pos_ = INT64_MAX;
     last_T_ = 0;
+    if (think_cvec_dir_.handle || cvec_tap_sum_.handle || loop_adaptive_) {
+        if ((size_t) max_cells_ > think_after_.size()) think_after_.assign((size_t) max_cells_, 0);
+        bool st = false;
+        const size_t n_ids = std::min<size_t>(c.ids.size(), think_after_.size());
+        for (size_t i = 0; i < n_ids; ++i) {
+            if (c.ids[i] == 248068) st = true;
+            else if (c.ids[i] == 248069) st = false;
+            think_after_[i] = st ? 1u : 0u;
+        }
+    }
     // The blob being restored is UNTRUSTED.  A layer of NaN cannot come out of the contractive GDN scan (every
     // ssm_a is negative, so the decay is <= 1 and the delta rule is bounded), so if it is already in the record it
     // arrived through the checkpoint - and the #879 recovery restores this very buffer, which is what made one bad
@@ -4744,6 +4761,9 @@ void window_stream_on_request_end() {
         g_stream_window->stream_report(stderr);
         std::fflush(stderr);
     }
+}
+int64_t window_adaptive_skip_pos() {
+    return g_the_window ? g_the_window->adaptive_skip_pos() : INT64_MAX;
 }
 bool window_init(void* w, const strata::core::ModelGeometry& g, strata::core::SessionState& ss, int max_t, int64_t max_cells,
                  int64_t* n_vocab, std::string& err) {
