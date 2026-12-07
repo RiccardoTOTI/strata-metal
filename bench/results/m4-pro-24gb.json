@@ -1,0 +1,171 @@
+{
+  "engine": "Strata-Metal",
+  "commit": "aece6fe",
+  "host": {
+    "chip": "Apple M4 Pro",
+    "ram_gib": 24.0,
+    "macos": "27.2.1",
+    "arch": "arm64"
+  },
+  "model": "Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-Looped-T3",
+  "config_summary": {
+    "quant": "GSQ-RCO-IQ3_XXS",
+    "loop_adapter": "Looped-Qwen4-35B-A3B v2.2 (T=3, Phase-Adaptive, Tail-2K, LoopCD 0.15 think-only)",
+    "kv_cache": "FWHT-256 K4V4 + FP16 QSA indexer + MFlashKV 512K (64K hot RAM)",
+    "gdn_checkpoints": "FP16 (STRATA_METAL_GDN_CKPT_F16=1)",
+    "drafter": "DFlash 2 (--spec 8, zero-CJK 85k draft vocab)",
+    "wired_arena_gb": 7.5
+  },
+  "short_0k": [
+    {
+      "label": "Default (server config)",
+      "pass": 3,
+      "total": 3,
+      "think_tok_s": 82.6,
+      "direct_tok_s": 75.6,
+      "mean_tok_s": 80.3,
+      "mem": {
+        "proc_rss_gb": 7.12,
+        "swap_used_mb": 13818.2
+      },
+      "cases": [
+        {
+          "name": "think_code_lru",
+          "pass": true,
+          "prompt_tokens": 78,
+          "cached_tokens": 0,
+          "new_prompt_tokens": 78,
+          "completion_tokens": 171,
+          "reasoning_tokens": 11,
+          "ttft_s": 1.149,
+          "decode_s": 2.201,
+          "wall_s": 3.35,
+          "prefill_tok_s": 67.9,
+          "decode_tok_s": 77.2
+        },
+        {
+          "name": "think_math_mod",
+          "pass": true,
+          "prompt_tokens": 49,
+          "cached_tokens": 0,
+          "new_prompt_tokens": 49,
+          "completion_tokens": 443,
+          "reasoning_tokens": 437,
+          "ttft_s": 0.902,
+          "decode_s": 5.022,
+          "wall_s": 5.924,
+          "prefill_tok_s": 54.3,
+          "decode_tok_s": 88.0
+        },
+        {
+          "name": "direct_code_edit",
+          "pass": true,
+          "prompt_tokens": 69,
+          "cached_tokens": 0,
+          "new_prompt_tokens": 69,
+          "completion_tokens": 225,
+          "reasoning_tokens": 0,
+          "ttft_s": 1.189,
+          "decode_s": 2.963,
+          "wall_s": 4.153,
+          "prefill_tok_s": 58.0,
+          "decode_tok_s": 75.6
+        }
+      ]
+    },
+    {
+      "label": "Stock T=1 (loop_passes=1)",
+      "pass": 3,
+      "total": 3,
+      "think_tok_s": 79.5,
+      "direct_tok_s": 77.1,
+      "mean_tok_s": 78.7,
+      "mem": {
+        "proc_rss_gb": 7.35,
+        "swap_used_mb": 14052.7
+      },
+      "cases": [
+        {
+          "name": "think_code_lru",
+          "pass": true,
+          "prompt_tokens": 78,
+          "cached_tokens": 0,
+          "new_prompt_tokens": 78,
+          "completion_tokens": 166,
+          "reasoning_tokens": 11,
+          "ttft_s": 1.108,
+          "decode_s": 2.175,
+          "wall_s": 3.283,
+          "prefill_tok_s": 70.4,
+          "decode_tok_s": 75.9
+        },
+        {
+          "name": "think_math_mod",
+          "pass": true,
+          "prompt_tokens": 49,
+          "cached_tokens": 0,
+          "new_prompt_tokens": 49,
+          "completion_tokens": 329,
+          "reasoning_tokens": 323,
+          "ttft_s": 0.93,
+          "decode_s": 3.952,
+          "wall_s": 4.882,
+          "prefill_tok_s": 52.7,
+          "decode_tok_s": 83.0
+        },
+        {
+          "name": "direct_code_edit",
+          "pass": true,
+          "prompt_tokens": 69,
+          "cached_tokens": 0,
+          "new_prompt_tokens": 69,
+          "completion_tokens": 233,
+          "reasoning_tokens": 0,
+          "ttft_s": 1.319,
+          "decode_s": 3.01,
+          "wall_s": 4.328,
+          "prefill_tok_s": 52.3,
+          "decode_tok_s": 77.1
+        }
+      ]
+    }
+  ],
+  "long_context": [
+    {
+      "target_tokens": 32768,
+      "label": "32K",
+      "prompt_tokens": 48417,
+      "cold_prefill_tok_s": 387.4,
+      "cold_ttft_s": 124.987,
+      "cold_decode_tok_s": 43.9,
+      "niah_passed": 3,
+      "niah_total": 3,
+      "warm_cached_tokens": 48412,
+      "warm_ttft_s": 2.542,
+      "warm_decode_tok_s": 44.4,
+      "warm_recall_ok": true,
+      "mem": {
+        "proc_rss_gb": 7.44,
+        "swap_used_mb": 13967.1
+      }
+    },
+    {
+      "target_tokens": 131072,
+      "label": "128K",
+      "prompt_tokens": 193620,
+      "cold_prefill_tok_s": 314.6,
+      "cold_ttft_s": 615.543,
+      "cold_decode_tok_s": 29.0,
+      "niah_passed": 3,
+      "niah_total": 3,
+      "warm_cached_tokens": 193615,
+      "warm_ttft_s": 4.351,
+      "warm_decode_tok_s": 36.0,
+      "warm_recall_ok": true,
+      "mem": {
+        "proc_rss_gb": 7.59,
+        "swap_used_mb": 14916.4
+      }
+    }
+  ]
+}

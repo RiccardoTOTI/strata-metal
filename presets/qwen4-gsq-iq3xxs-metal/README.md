@@ -1,13 +1,13 @@
-# Qwen4-35B-A3B (`GSQ-RCO-IQ3_XXS` / `IQ3_S`, Uncensored Runtime `cvec`) on Strata Metal — 256K–1M `FWHT K4V4` + MFlashKV + DFlash 2 + Looped v4 Phase-Adaptive
+# Qwen4-35B-A3B (`GSQ-RCO-IQ3_XXS` / `IQ3_S`) on Strata Metal — 256K–1M `FWHT K4V4` + MFlashKV + DFlash 2 + Looped v4 Phase-Adaptive
 
-One-command reproducible preset for running **Qwen4-35B-A3B `GSQ-RCO-IQ3_XXS`** (or `IQ3_S`) on **Apple Silicon (24 GB+ Unified Memory, macOS 26+ Metal 4)** up to its full **native `1,048,576` (`1M`) context** (zero YaRN needed), **uncensored by default via a lossless runtime control vector (`qwen4-35b-a3b-cvec-nht.gguf`, weights untouched; pass `--no-cvec` for stock behavior)**, in three modes:
+One-command reproducible preset for running **Qwen4-35B-A3B `GSQ-RCO-IQ3_XXS`** (or `IQ3_S`) on **Apple Silicon (24 GB+ Unified Memory, macOS 26+ Metal 4)** up to its full **native `1,048,576` (`1M`) context** (zero YaRN needed), with **stock model behavior by default** and an optional **non-destructive runtime control vector (`--uncensored`, 316 KB, weights untouched)**, in three modes:
 
 - **`t1` (Lossless 40-layer):** `10.4 GB` wired expert arena at 256K (`9.5 GB` at **512K**, `9.0 GB` at **1M**), `99.0%` hit rate, **`93.0 tok/s`** on `<think>` math+code (`10/10` pass), **`44.6 tok/s`** decode at 40K inside a 1M context window.
 - **`t2` (Looped v4 `T=2` Phase-Adaptive):** `56` logical layers inside `<think>`, switches to `T=1 + DFlash 2` after `</think>`.
 - **`t3` (Looped v4 `T=3` Phase-Adaptive + `Tail-2K` prefill, recommended daily driver):** `72` logical layers inside `<think>`, switches to `T=1 + DFlash 2` after `</think>` (`7.5 GB` wired arena at **512K** with `0` swap) — **`-43%` wall time**, **`+72%` decode speed (`48.4 -> 83.4 tok/s`)**, and **`2.77×` faster deep prefill (`167.5 -> 464.1 tok/s` at 65K)**.
 
 All three modes share:
-- **Runtime Uncensoring / Abliteration (`qwen4-35b-a3b-cvec-nht.gguf`, 316 KB):** Gram-Schmidt orthogonalized NHT refusal-removal control vector applied on Metal (`cvec.metal`, `--cvec-mode project --control-vector-layer-range 1 39`). The base `GSQ-RCO` weights remain 100% untouched; pass `--no-cvec` to stay stock.
+- **Optional Runtime Control Vector (`--uncensored`, `qwen4-35b-a3b-cvec-nht.gguf`, 316 KB):** Gram-Schmidt orthogonalized NHT refusal-removal control vector applied on Metal (`cvec.metal`, `--cvec-mode project --control-vector-layer-range 1 39`). Disabled by default (stock model behavior); base `GSQ-RCO` weights always remain 100% untouched.
 - **Metal `FWHT-256 + per-32 K4V4` KV cache** (`STRATA_METAL_KV_K4=1`) + **FP16 QSA indexer** (`STRATA_METAL_IDX_FP16=1`, halves indexer RAM to `0.67 GB` at 1M `T=1`, `mean_KL = 0.000006`, `100%` top-1, `3/3` NIAH).
 - **MFlashKV 100%-lossless tiered NVMe SSD QSA KV cache** (`STRATA_METAL_KV_SSD=1`, auto-on above `262144`): keeps a fixed `64K`-cell hot RAM pool (`360 MiB` on `T=1`, `648 MiB` on `T=3`) backed by an unlinked, 4 KiB-aligned OS-cached sparse NVMe file with 6 parallel I/O threads and gap-coalesced reads (`mean_KL = 0.000000`, `46/46` bit-exact parity under 372K forced evictions, `99.97%` hit rate at 65K, full park/restore SSD spill support).
 - **Tail-Looped `T=1` Prefill (`STRATA_METAL_LOOP_PREFILL_TAIL=2048`):** runs background prompt prefill at `T=1` (cloning pass-0 KV/GDN/QSA state to pass `1..T-1`), keeps the final `2048` prompt tokens and all `<think>` decode at full `T=3` (`mean_KL = 0.00129`, `97.9%` top-1, `3/3` NIAH, **`2.77×` faster deep prefill**).
@@ -34,13 +34,13 @@ All three modes share:
 
 ## Quick Start on a Fresh Apple Silicon Mac (One Command)
 
-`setup.sh` automatically downloads the turnkey bundle from HuggingFace (`alesha-pro/Qwen4-35B-A3B-GSQ-RCO-Uncensored-GGUF`, `strata-engine/Qwen4-35B-A3B-Strata`, and `sliderforthewin/Looped-Qwen4-35B-A3B`), builds `strata` + `strata-vision`, repacks experts to `STRX`, generates the zero-CJK draft vocab, and renders ready-to-run `t1`, `t2`, and `t3` configs at **512K native context** with runtime uncensoring (`cvec-nht`) enabled:
+`setup.sh` automatically downloads the turnkey bundle from HuggingFace (`alesha-pro/Qwen4-35B-A3B-GSQ-RCO-Uncensored-GGUF`, `strata-engine/Qwen4-35B-A3B-Strata`, and `sliderforthewin/Looped-Qwen4-35B-A3B`), builds `strata` + `strata-vision`, repacks experts to `STRX`, generates the zero-CJK draft vocab, and renders ready-to-run `t1`, `t2`, and `t3` configs at **512K native context** (stock behavior by default; add `--uncensored` to attach `cvec-nht.gguf`):
 
 ```bash
 git clone -b feat/looped-v4-t3-metal https://github.com/qoder3/Strata.git strata-looped
 cd strata-looped
 
-# 1. One-command full setup (512K MFlashKV + Uncensored cvec + DFlash 2 + Vision + Looped v4)
+# 1. One-command full setup (512K MFlashKV + DFlash 2 + Vision + Looped v4 v2.2; stock behavior)
 ./presets/qwen4-gsq-iq3xxs-metal/setup.sh
 
 # 2. Start Looped v4 T=3 Phase-Adaptive (recommended) or T=1 lossless
@@ -59,8 +59,8 @@ cd strata-looped
 # Full 1M (1,048,576) native context with MFlashKV:
 ./presets/qwen4-gsq-iq3xxs-metal/setup.sh --max-context 1048576
 
-# Stock refusal behavior (skip downloading/enabling cvec-nht.gguf):
-./presets/qwen4-gsq-iq3xxs-metal/setup.sh --no-cvec
+# Opt-in runtime uncensoring (316 KB cvec-nht.gguf, weights untouched) + LoopCD 0.15 + FP16 GDN checkpoints:
+./presets/qwen4-gsq-iq3xxs-metal/setup.sh --uncensored --loop-cd-omega 0.15 --gdn-ckpt-f16
 
 # Higher-bit GSQ-RCO-IQ3_S quant (recommended on 32+ GB Macs):
 ./presets/qwen4-gsq-iq3xxs-metal/setup.sh --quant iq3_s

@@ -140,12 +140,21 @@ if [[ ! -x "$VENV_PY" ]]; then
   log "Creating Python virtualenv at $VENV_DIR"
   run_cmd "$PYTHON_BIN" -m venv "$VENV_DIR"
 fi
+pip_install() {
+  if "$VENV_PY" -m pip --version >/dev/null 2>&1; then
+    "$VENV_PY" -m pip install -q "$@"
+  elif command -v uv >/dev/null 2>&1; then
+    uv pip install -q --python "$VENV_PY" "$@"
+  else
+    "$VENV_PY" -m ensurepip --upgrade >/dev/null 2>&1 || die "Neither pip nor uv available for $VENV_PY"
+    "$VENV_PY" -m pip install -q "$@"
+  fi
+}
 log "Ensuring runtime Python dependencies (terminal/requirements.txt)"
 if [[ "$DRY_RUN" -eq 1 ]]; then
   echo "  [dry-run] $VENV_PY -m pip install -q -r $REPO_ROOT/terminal/requirements.txt"
-else
-  "$VENV_PY" -m pip install -q --upgrade pip
-  "$VENV_PY" -m pip install -q -r "$REPO_ROOT/terminal/requirements.txt"
+elif ! "$VENV_PY" -c "import numpy, jinja2, regex, yaml, tqdm, requests, psutil, zstandard" >/dev/null 2>&1; then
+  pip_install -r "$REPO_ROOT/terminal/requirements.txt"
 fi
 
 # Ensure cmake is available (use system cmake or install via requirements-build.txt)
@@ -155,7 +164,11 @@ if [[ -z "$CMAKE_BIN" ]]; then
     CMAKE_BIN="$VENV_DIR/bin/cmake"
   else
     log "Installing cmake/ninja into $VENV_DIR (terminal/requirements-build.txt)"
-    run_cmd "$VENV_PY" -m pip install -q -r "$REPO_ROOT/terminal/requirements-build.txt"
+    if [[ "$DRY_RUN" -eq 1 ]]; then
+      echo "  [dry-run] pip_install -r $REPO_ROOT/terminal/requirements-build.txt"
+    else
+      pip_install -r "$REPO_ROOT/terminal/requirements-build.txt"
+    fi
     CMAKE_BIN="$VENV_DIR/bin/cmake"
   fi
 fi
@@ -181,7 +194,7 @@ BUILD_DIR="$REPO_ROOT/build-q4-metal"
 BINARY="$BUILD_DIR/strata"
 if [[ "$SKIP_BUILD" -eq 0 ]]; then
   log "Configuring & building Strata Metal engine (q4_lite) -> $BINARY"
-  run_cmd "$CMAKE_BIN" -S "$REPO_ROOT/engine" -B "$BUILD_DIR" \
+  run_cmd "$CMAKE_BIN" -S "$REPO_ROOT/engine/metal" -B "$BUILD_DIR" \
     -DCMAKE_BUILD_TYPE=Release \
     -DSTRATA_METAL_ENGINE=ON \
     -DSTRATA_GEOMETRY=q4_lite \

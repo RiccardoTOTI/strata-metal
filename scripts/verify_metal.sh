@@ -1,0 +1,39 @@
+#!/usr/bin/env bash
+# Build & verify Strata Metal (q4_lite) + host/GPU unit tests + Python control tests + preset dry-runs.
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+BUILD_DIR="${BUILD_DIR:-$REPO_ROOT/build-q4-metal}"
+VENV_PY="${VENV_PY:-$REPO_ROOT/.venv/bin/python}"
+NCPUS="$(sysctl -n hw.ncpu 2>/dev/null || echo 8)"
+
+log() { printf '\033[1;36m[verify-metal]\033[0m %s\n' "$*"; }
+
+log "1/5 Building strata + Metal verification targets in $BUILD_DIR"
+cmake --build "$BUILD_DIR" --target strata moe_tile_grid_test runtime_hello cvec_parity -j"$NCPUS"
+
+log "2/5 Running C++ Metal unit & parity tests"
+"$BUILD_DIR/moe_tile_grid_test"
+"$BUILD_DIR/runtime_hello"
+"$BUILD_DIR/cvec_parity"
+
+log "3/5 Running Python HTTP & loop-control unit tests"
+PYTHONPATH="$REPO_ROOT/terminal" "$VENV_PY" -m unittest serve.test_loop_controls -v
+
+log "4/5 Checking preset shell syntax & --dry-run paths"
+bash -n "$REPO_ROOT/presets/qwen4-gsq-iq3xxs-metal/setup.sh"
+bash -n "$REPO_ROOT/presets/qwen4-gsq-iq3xxs-metal/run.sh"
+bash -n "$REPO_ROOT/presets/qwen4-looped-metal/setup.sh"
+bash -n "$REPO_ROOT/presets/qwen4-looped-metal/run.sh"
+"$REPO_ROOT/presets/qwen4-gsq-iq3xxs-metal/setup.sh" --dry-run --skip-build --skip-vision-build >/dev/null
+"$REPO_ROOT/presets/qwen4-gsq-iq3xxs-metal/setup.sh" --dry-run --skip-build --skip-vision-build --uncensored --loop-cd-omega 0.15 --gdn-ckpt-f16 >/dev/null
+"$REPO_ROOT/presets/qwen4-looped-metal/setup.sh" --dry-run --skip-build >/dev/null
+
+log "5/5 Checking Metal/preset hygiene (no hardcoded local home paths)"
+if git -C "$REPO_ROOT" grep -n "/Users/" -- engine/metal/ presets/ scripts/ README.md THIRD_PARTY_NOTICES.md 2>/dev/null; then
+  echo "ERROR: found hardcoded /Users/ path in Metal/preset files!" >&2
+  exit 1
+fi
+
+log "ALL VERIFICATION CHECKS PASSED!"

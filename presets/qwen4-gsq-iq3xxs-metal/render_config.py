@@ -74,7 +74,7 @@ def main() -> int:
     ap.add_argument("--dflash2", default="", help="Override path to dflash2-q4_0-sel4.pack")
     ap.add_argument("--draft-vocab", default="", help="Override path to zero-CJK draft vocab .bin")
     ap.add_argument("--profile", default="", help="Override path to REAP expert routing profile .bin")
-    ap.add_argument("--cvec", default="", help="Override path to control vector .gguf (default: auto if present)")
+    ap.add_argument("--cvec", default="", help="Optional control vector .gguf path (implies --uncensored)")
     ap.add_argument("--mmproj", default="", help="Override path to mmproj-F16.gguf (default: auto if present)")
     ap.add_argument(
         "--reap-mask",
@@ -83,7 +83,10 @@ def main() -> int:
     )
     ap.add_argument("--no-adaptive", action="store_true", help="Disable Stage 4B Phase-Adaptive Depth on t2/t3")
     ap.add_argument("--no-dflash2", action="store_true", help="Disable DFlash 2 speculative decoding")
-    ap.add_argument("--no-cvec", action="store_true", help="Disable control vector steering")
+    ap.add_argument("--uncensored", action="store_true", help="Enable optional runtime control vector (cvec-nht.gguf, weights untouched)")
+    ap.add_argument("--no-cvec", action="store_true", help="Explicitly disable control vector (default)")
+    ap.add_argument("--loop-cd-omega", type=float, default=0.0, help="Optional LoopCD-Hidden weight inside <think> for t2/t3 (e.g. 0.15)")
+    ap.add_argument("--gdn-ckpt-f16", action="store_true", help="Opt-in FP16 GDN checkpoint packing (-47.8% checkpoint RAM/SSD)")
     ap.add_argument("--no-vision", action="store_true", help="Disable elastic CPU Vision sidecar")
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=10101)
@@ -140,7 +143,7 @@ def main() -> int:
 
     use_dflash2 = (not args.no_dflash2) and (dflash2.is_file() or bool(args.dflash2))
     use_draft_vocab = use_dflash2 and (draft_vocab.is_file() or bool(args.draft_vocab))
-    use_cvec = (not args.no_cvec) and (cvec.is_file() or bool(args.cvec))
+    use_cvec = (not args.no_cvec) and (args.uncensored or bool(args.cvec)) and (cvec.is_file() or bool(args.cvec) or args.uncensored)
     use_vision = (not args.no_vision) and (mmproj.is_file() or bool(args.mmproj)) and (
         vision_bin.is_file() or bool(args.vision_binary)
     )
@@ -192,6 +195,8 @@ def main() -> int:
             "--loop-passes", str(loop_passes),
             "--loop-coda", "universal",
         ]
+        if args.loop_cd_omega != 0.0:
+            engine_args += ["--loop-cd-omega", f"{args.loop_cd_omega:g}", "--loop-cd-thinking"]
     if use_cvec:
         engine_args += [
             "--control-vector-scaled", f"{cvec}:1.0",
@@ -229,6 +234,8 @@ def main() -> int:
         env["STRATA_METAL_LOOP_ADAPTIVE"] = "1"
     if loop_passes > 1 and args.prefill_tail > 0:
         env["STRATA_METAL_LOOP_PREFILL_TAIL"] = str(args.prefill_tail)
+    if args.gdn_ckpt_f16:
+        env["STRATA_METAL_GDN_CKPT_F16"] = "1"
     if mask_path is not None:
         env["STRATA_METAL_EXPERT_MASK"] = str(mask_path)
 

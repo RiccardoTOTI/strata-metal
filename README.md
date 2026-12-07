@@ -1,96 +1,160 @@
-# Strata — Apple Silicon Metal 4 Fork (`Qwen4-35B-A3B` 512K–1M + Looped v4 `T=3` + DFlash 2 + Uncensored `cvec`)
+# Strata-Metal
 
-**Run `Qwen4-35B-A3B` (`GSQ-RCO-IQ3_XXS` / `IQ3_S` or `UD-IQ4_XS`) with Open-Channel Looped v4 (`T=3`, 72 logical layers), native `512K–1M` (`1,048,576`) context via lossless MFlashKV NVMe tiering, DFlash 2 speculative decoding, elastic CPU Vision, and runtime uncensoring (`cvec-nht`, weights untouched) — comfortably on a 24 GB Apple Silicon Mac.**
+**High-throughput Apple Silicon Metal 4 inference engine for Qwen4 Hybrid MoE models — up to `93–104 tok/s` (`T=1`), `80–88 tok/s` (`Looped v4 T=3`), and native `512K–1M` context with constant ~7.5 GB RSS on a 24 GB Mac.**
 
-This is a performance-focused Metal 4 fork of [Niko1221/Strata](https://github.com/Niko1221/Strata) (`v0.2.28`, original README preserved in [README.upstream.md](README.upstream.md)), developed and verified on **MacBook Pro Apple M4 Pro (16-core GPU, 24 GB Unified Memory, macOS 26+/27)**.
+Built as a heavily specialized Apple Silicon (Metal 4) fork of **[Niko1221/Strata](https://github.com/Niko1221/Strata)** (MIT License; upstream README preserved in [README.upstream.md](README.upstream.md), full credits in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)).
+
+> **Scope & Requirements**
+> - **Hardware / OS:** Apple Silicon (`arm64`), **macOS 26+ (Metal 4 / `MetalPerformancePrimitives`)**, 16–128 GB Unified Memory (flagship benchmarks on **M4 Pro 16-core, 24 GB RAM**).
+> - **Architecture focus:** Purpose-built for the **Qwen4 Hybrid MoE (`qwen4exp`)** family (`GDN + QSA + 4-stream Hyper-Connections + PLE + MoE`), sacrificing generality for maximum Apple Silicon throughput. Not a general-purpose `llama.cpp` replacement for Llama/Gemma/DeepSeek.
+> - **Flagship target:** **`Qwen4-35B-A3B`** (`GSQ-RCO-IQ3_XXS / IQ3_S`, `UD-IQ4_XS`, `UD-Q2..Q6_K_XL`, `Q8_0`, `NVFP4`, `.strata`).
+> - **Experimental targets:** **`Qwen3.8-Flash-Next (180B)`** (`-DSTRATA_GEOMETRY=flash_next`), **`HY4-Flash`** (`-DSTRATA_BUILD_HY4_FLASH_METAL=ON`), and custom `qwen4exp` geometries via `-DSTRATA_GEOMETRY_FILE`.
+
+---
+
+## Verified Benchmarks (Apple M4 Pro 16-core, 24 GB RAM)
+
+Reproduced with [`bench/repro_metal.py`](bench/repro_metal.py) (zero external dependencies, SSE first-to-last token decode speed, `temperature=0`, full JSON in [`bench/results/m4-pro-24gb.json`](bench/results/m4-pro-24gb.json)):
+
+```bash
+python3 bench/repro_metal.py --url http://127.0.0.1:10101 --contexts 0,32768,131072 --compare-t1
+```
+
+### Short Context (`0K`, `Qwen4-35B-A3B GSQ-RCO-IQ3_XXS`, DFlash 2 `--spec 8`)
+
+| Mode | Pass | `think_code_lru` | `think_math_mod` | `direct_code_edit` | Mean (`tok/s`) | RSS (`GB`) |
+|:---|:---:|---:|---:|---:|---:|---:|
+| **`Looped v4 v2.2 T=3`** Phase-Adaptive + `LoopCD 0.15` (`7.5 GB` arena, `512K` MFlashKV) | **3/3** | `77.2` | **`88.0`** | `75.6` | **`80.3`** | `7.12` |
+| **Stock `T=1`** (per-req `loop_passes=1`, same `7.5 GB` arena, zero restart) | **3/3** | `75.9` | `83.0` | `77.1` | **`78.7`** | `7.35` |
+| **Dedicated `t1` (`10.4 GB` arena, `256K` full RAM)** | **10/10** | — | **`93.0`** think | **`75–104`** code-edit | — | `~13.5` |
+
+### Long Context Scaling, 3-Needle NIAH & Prefix Cache Reuse (`512K MFlashKV`, `72L Looped T=3`)
+
+| Context | Actual Tokens | Cold Prefill (`tok/s`) | Decode (`Turn 1 / Turn 2`) | Warm Prefix Reuse (`cached` / `TTFT`) | 3-Needle NIAH | RSS (`GB`) |
+|:---|---:|---:|---:|:---|:---:|---:|
+| **`~48K`** | `48,417` | **`387.4`** (`125.0 s`) | **`43.9 / 44.4 tok/s`** | `48,412` tok in **`2.54 s`** | **3/3 + Turn 2 PASS** | `7.44` |
+| **`~194K`** | `193,620` | **`314.6`** (`615.5 s`) | **`29.0 / 36.0 tok/s`** | `193,615` tok in **`4.35 s`** | **3/3 + Turn 2 PASS** | `7.59` |
+| **`~330K`** *(live agentic IDE)* | `332,466` | `169` *(delta)* | **`36.0–37.8 tok/s`** | `330,884` tok in **`15.6 s`** | real coding session | `~7.8` |
+| **`1M` (`1,048,576`)** *(`t1` MFlashKV)* | `40K` test in `1M` window | **`455.8`** | **`44.6 tok/s`** | `99.88%` hot KV hit | **3/3 PASS** | `9.5 GB` arena |
+
+> **Constant RAM at long context:** with `MFlashKV`, server RSS grows by only **`+470 MB`** from `0K` (`7.12 GB`) to **`194K` (`7.59 GB`)**, while keeping `3/3` NIAH accuracy and **`4.35 s`** warm reuse.
 
 ---
 
 ## Quick Start (One Command on Apple Silicon, macOS 26+)
 
-### Recommended: `GSQ-RCO-IQ3_XXS` + Uncensored `cvec` + DFlash 2 + `512K–1M` MFlashKV + Looped v4 `T=3`
+### 1. Recommended Preset: `Qwen4-35B-A3B GSQ-RCO-IQ3_XXS` (`512K–1M` + `Looped v4 v2.2` + `DFlash 2` + `Vision`)
 
-One command builds `strata` + `strata-vision`, downloads the turnkey bundle from HuggingFace (untouched `GSQ-RCO-IQ3_XXS` weights + 316 KB runtime uncensoring `qwen4-35b-a3b-cvec-nht.gguf` + `DFlash 2` + `mmproj-F16` + `PLE-Q4` + `Looped v4` adapter), repacks experts into single-read `STRX`, builds the zero-CJK EN+Code+RU draft vocab, and generates RAM-tuned `t1` / `t2` / `t3` configs:
+Builds `strata` + `strata-vision`, downloads untouched `GSQ-RCO-IQ3_XXS` weights, `PLE-Q4`, `Looped v4 v2.2`, `DFlash 2`, and `mmproj-F16` from HuggingFace, repacks experts to single-read `STRX`, generates the zero-CJK `85k` draft vocab, and renders RAM-tuned `t1` / `t2` / `t3` configs (stock model behavior by default):
 
 ```bash
-git clone -b feat/looped-v4-t3-metal https://github.com/qoder3/Strata.git strata-looped
-cd strata-looped
+git clone https://github.com/qoder3/Strata.git strata-metal
+cd strata-metal
 
-# 1. Full one-command setup (512K MFlashKV + Uncensored cvec ON; add --no-cvec for stock, --max-context 1048576 for 1M)
+# 1. One-command build, download & setup (512K MFlashKV, stock behavior by default)
 ./presets/qwen4-gsq-iq3xxs-metal/setup.sh
 
-# 2. Start OpenAI-compatible server on http://127.0.0.1:10101/v1 (Looped T=3 Phase-Adaptive or lossless T=1)
+# 2. Start OpenAI/Anthropic-compatible API server on http://127.0.0.1:10101/v1
 ./presets/qwen4-gsq-iq3xxs-metal/run.sh start --mode t3
-# or:
+# or lossless 40-layer T=1 (~93-104 tok/s):
 ./presets/qwen4-gsq-iq3xxs-metal/run.sh start --mode t1
 
-# 3. Check status, memory pressure, and logs
+# 3. Inspect health, memory pressure, and logs
 ./presets/qwen4-gsq-iq3xxs-metal/run.sh status
 ./presets/qwen4-gsq-iq3xxs-metal/run.sh logs --mode t3
 ```
 
-Full preset options (`--quant iq3_s`, `--max-context 1048576`, `--no-cvec`, `--existing-*`, `--reap-mask`, `--dry-run`) are documented in **[presets/qwen4-gsq-iq3xxs-metal/README.md](presets/qwen4-gsq-iq3xxs-metal/README.md)**.
-
-### Alternative: `UD-IQ4_XS` 4-Bit (`presets/qwen4-looped-metal`)
-
-Prefer Unsloth's 4-bit `UD-IQ4_XS` (`256K K8V4` + Looped v4 `T=3`)? Add `--uncensored` to attach the same 316 KB runtime `cvec-nht.gguf`:
+**Popular opt-in flags for `setup.sh`:**
 
 ```bash
-./presets/qwen4-looped-metal/setup.sh --uncensored   # omit --uncensored for stock
+# Full native 1M (1,048,576) context via MFlashKV:
+./presets/qwen4-gsq-iq3xxs-metal/setup.sh --max-context 1048576
+
+# Power-user tuning: LoopCD-Hidden 0.15 (<think>-only) + FP16 GDN checkpoints (-47.8% ckpt RAM/SSD, 2x faster spill):
+./presets/qwen4-gsq-iq3xxs-metal/setup.sh --loop-cd-omega 0.15 --gdn-ckpt-f16
+
+# Optional non-destructive runtime control vector (316 KB cvec-nht.gguf, weights untouched):
+./presets/qwen4-gsq-iq3xxs-metal/setup.sh --uncensored
+
+# Higher-bit GSQ-RCO-IQ3_S quant (great on 32+ GB Macs):
+./presets/qwen4-gsq-iq3xxs-metal/setup.sh --quant iq3_s
+```
+
+See **[presets/qwen4-gsq-iq3xxs-metal/README.md](presets/qwen4-gsq-iq3xxs-metal/README.md)** for the full flag reference (including `--existing-*` and `--dry-run`).
+
+### 2. Alternative Preset: 4-Bit `UD-IQ4_XS` (`presets/qwen4-looped-metal`)
+
+```bash
+./presets/qwen4-looped-metal/setup.sh          # add --uncensored for opt-in cvec-nht
 ./presets/qwen4-looped-metal/run.sh start
 ```
 
 See **[presets/qwen4-looped-metal/README.md](presets/qwen4-looped-metal/README.md)** for details.
 
----
+### 3. Prebuilt macOS `arm64` Release Package
 
-## Measured Performance (Apple M4 Pro 16-core, 24 GB Unified Memory)
+To package a self-contained `arm64 macOS 26+` binary release (`strata` + `strata-vision` + presets + benchmark + SHA-256):
 
-### Flagship Stack: `GSQ-RCO-IQ3_XXS` + `FWHT K4V4` + `MFlashKV` + `DFlash 2` + `Looped v4`
+```bash
+./scripts/package_release.sh v0.1.0
+```
 
-| Mode & Context | Quality / Parity Gate | Speed (`tok/s`) | Hot KV / `cx_alloc` | Wired Arena (`mlock`) |
-|:---|:---|:---|:---|---:|
-| **`t1` 256K** (full RAM, 40L) | `10/10`, `KL=0.000`, NIAH `3/3` | **`93.0`** think / **`75–104`** code-edit | `1.51 GiB` KV | `10.4 GB` |
-| **`t1` 1M (`1,048,576`)** + MFlashKV `32K` | **40K 3-Needle NIAH `3/3`**, `99.88%` hit | **`455.8`** prefill / **`44.6`** decode @ 40K | `180 MiB` hot / `3.90 GiB` | **`9.5 GB`** |
-| **`t3` 256K** Phase-Adaptive (72L `<think>` → 40L) | `9/10` (= full `T=3`), multi-turn PASS | **`83.4`** think / **`66–84`** code-json | `2.72 GiB` (or `324 MiB` SSD) | `7.5 GB` (`9.5 GB` SSD) |
-| **`t3` 512K (`524,288`)** + MFlashKV `64K` + `Tail-2K` | **12.3K NIAH+Math `3/3 + 2/2`, `KL=0.00129`, `97.9%` top-1** | **`464.1`** prefill @ 65K (**2.77×**) / **`48.2–64.5`** decode | `648 MiB` hot / `4.3 GiB` | **`7.5 GB`** (`0` swap) |
-| **`t3` 1M (`1,048,576`)** + MFlashKV `32K` | `planned 14.6 / 18.8 GB` cap | **`61.5`** decode | `324 MiB` hot / `4.64 GiB` | **`8.0 GB`** |
-
-### Classic 4-Bit Stack (`UD-IQ4_XS` + Looped v4 `T=3`, 256K `K8V4`, `--spec 2`)
-
-| Metric | Baseline (`6.5 GB` LRU) | Wave 1 (`STRX` + Core-LFU) | Wave 2 (Split-MoE + F16) | **Wave 3** | Total Gain |
-|---|---:|---:|---:|---:|---:|
-| **Long Prefill (9 790 tok, 72L)** | 178.9 tok/s (`54.7 s`) | 213.5 tok/s (`45.9 s`) | 254.0 tok/s (`38.5 s`) | **325.3 tok/s (`30.1 s`)** | **+81.8%** (`-24.6 s`) |
-| **Mean Decode (6 benchmarks, 72L)** | 18.05 tok/s | 20.33 tok/s | 22.67 tok/s | **22.75 tok/s** | **+26.0%** |
-| **Subagent Prefix Reuse (9.8K sys)** | `44.5 s` TTFT | `1.18 s` RAM / `1.40 s` SSD | `1.18 s` / `1.40 s` | **`1.18 s` RAM / `1.40 s` SSD** | **31–37× faster** |
-| **Decode SSD Traffic / Step** | ~114.8 MB/win | 57.0 MB/win | 48.3 MB/win | **48.7 MB/win (`95.5%` hit)** | **-58% SSD I/O** |
+Users unpacking a prebuilt tarball can skip compilation by passing `--skip-build --skip-vision-build` to `setup.sh` with `BUILD_DIR=./bin`.
 
 ---
 
-## What Was Built in This Fork (Diff vs. Upstream `Strata v0.2.28`)
+## Key Metal 4 Engineering Highlights
 
-### 1. Native `512K–1M` Context on 24 GB Mac (`FWHT K4V4` + `FP16 Indexer` + `MFlashKV`)
-- **Files:** `engine/metal/src/engine/mflash_kv.h`, `engine/metal/src/engine/window.cpp`, `engine/metal/src/engine/msl/qsa_prompt.metal`, `engine/metal/src/engine/msl/qsa_decode.metal`, `engine/src/core/layer.cpp`, `engine/src/program/generate.cpp`
-- **FWHT-256 + per-32 `K4V4` (`STRATA_METAL_KV_K4=1`)** and **FP16 QSA pooled indexer (`STRATA_METAL_IDX_FP16=1`, `-50%` indexer RAM, `mean_KL = 0.000006`)**.
-- **MFlashKV (`STRATA_METAL_KV_SSD=1`, `STRATA_METAL_KV_HOT_K=64`, `STRATA_METAL_KV_SSD_CACHE=1`):** 100%-lossless 4-cell QSA-aligned NVMe SSD KV tiering with fixed hot RAM pool, 6 parallel I/O threads, gap-coalesced reads, `MTLSharedEvent` synchronization, and full conversation park/restore streaming (`mean_KL = 0.000000`, `46/46` bit-exact under 372K forced evictions).
-- **1M Metal fixes:** eliminated unused CUDA-side FP16 `QsaState` allocations (`6–44 GiB` saved), fixed native `1,048,576` RoPE fallback (zero YaRN needed), and pinned the `--vision` M-RoPE device table against `purge_device_allocations()` at `>= 512K`.
-
-### 2. Open-Channel Looped v4 (`T=2`/`T=3`), Phase-Adaptive Depth & Tail-Looped `T=1` Prefill
-- **Files:** `engine/metal/src/engine/loop.inc`, `engine/metal/src/engine/window.cpp`, `engine/src/program/generate.cpp`
-- Full Open-Channel Looped v4 (`core=[12,28)`, 72 logical layers at `T=3`) in both decode windows and streaming prefill, with FP32 `matmul2d` mixers (`34×` faster).
-- **Phase-Adaptive Depth (`STRATA_METAL_LOOP_ADAPTIVE=1`):** runs full `T=3` (72L) inside `<think>` and automatically shifts to `T=1 + DFlash 2` after `</think>`, rewinding `live` and pruning stale checkpoints cleanly so multi-turn conversation parking & SSD spill always succeed (`park` in `~50–70 ms`, `restore` in `~22 ms`).
-- **Tail-Looped `T=1` Prefill (`STRATA_METAL_LOOP_PREFILL_TAIL=2048`):** runs background prompt prefill at `T=1` (cloning pass-0 KV/GDN/QSA state across passes) while keeping the final `2048` prompt tokens + all `<think>` decode at full `T=3` — **`2.77×` faster deep prefill (`167.5 → 464.1 tok/s` at 65K)** with `mean_KL = 0.00129` and `3/3` NIAH.
-
-### 3. `GSQ-RCO` (`IQ2`/`IQ3`/`IQ1_M`) Kernels, Runtime Control Vectors (`cvec`) & `DFlash 2` on Metal
-- **Files:** `engine/metal/src/engine/msl/cvec.metal`, `engine/metal/src/engine/dflash2.cpp`, `engine/metal/src/engine/window.cpp`, `engine/metal/tools/metal_repack.py`
-- Native Metal `GSQ-RCO` quantized MoE/dense kernels (`IQ3_XXS`, `IQ3_S`, `IQ2_S`, `IQ1_M`), `DFlash 2` speculative decoding (`--spec 8`, block-input taps, zero-CJK 85k draft vocab), REAP saliency telemetry & calibrated lossless routing profiles, and runtime `cvec` steering (`--control-vector-scaled ... --cvec-mode project`) enabling non-destructive uncensoring on Apple Silicon.
-
-### 4. Bit-Exact Split-MoE SSD Overlap, `STRX` Streaming, M4 Pro Prefill Turbo & Persistent Prefix Cache
-- **Files:** `engine/metal/src/engine/stream.cpp`, `engine/metal/src/engine/window.cpp`, `engine/metal/src/mtl_rt.mm`, `engine/src/program/conversation_spill.cpp`
-- Single-read `STRX` NVMe expert layout (`4.38 GB/s`), bit-exact Split-MoE overlap with dual unidirectional `MTLSharedEvent`s, Core-Weighted LFU + `mlock` arena, M4-native `v2-r4` MoE GEMMs + TG-staged `qsa_flash` + fused `gdn_scanf_8`, standalone prefill scratch with `MADV_FREE_REUSABLE`, and direct-to-SSD persistent conversation & subagent prefix caching.
+1. **Native `512K–1M` Context on 24 GB Mac (`FWHT K4V4` + `FP16 Indexer` + `MFlashKV`)**
+   - `FWHT-256 + per-32 K4V4` KV cache (`STRATA_METAL_KV_K4=1`) + `FP16` QSA pooled indexer (`STRATA_METAL_IDX_FP16=1`, `-50%` indexer RAM, `mean_KL = 0.000006`).
+   - **MFlashKV (`STRATA_METAL_KV_SSD=1`):** 100%-lossless 4-cell QSA-aligned NVMe SSD KV cache with fixed hot RAM pool (`648 MiB` on `T=3` / `360 MiB` on `T=1`), 6 parallel I/O threads, gap-coalesced reads, `MTLSharedEvent` sync, and full conversation park/restore streaming (`mean_KL = 0.000000`, `46/46` bit-exact under 372K forced evictions).
+2. **Full Looped v4 (`v2.2`) Stack + Dynamic Runtime Controls on Metal**
+   - Open-Channel Pure-Recurrence v4 (`core=[12,28)`, 72 logical layers at `T=3`, `hooks=0`) with FP32 `matmul2d` mixers (`34×` faster).
+   - **Per-request `loop_passes=1|2|3`** (bit-exact `T=1` stock bypass without restarting) + **`LoopCD-Hidden`** (`--loop-cd-omega`, `--loop-cd-thinking`, per-request overrides, `-13.5%` to `-33.5%` `<think>` tokens) + **`loop_key` KV/checkpoint cache isolation**.
+   - **Phase-Adaptive Depth (`STRATA_METAL_LOOP_ADAPTIVE=1`):** `T=3` inside `<think>` → `T=1 + DFlash 2` after `</think>` with clean checkpoint rewind/pruning on multi-turn park/restore.
+   - **Tail-Looped `T=1` Prefill (`STRATA_METAL_LOOP_PREFILL_TAIL=2048`):** background prompt prefill at `T=1` (cloning pass-0 state across passes) + full `T=3` on the final `2048` tokens (`2.77×` faster deep prefill).
+3. **`DFlash 2` Speculative Decoding + `STRX` SSD Expert Streaming**
+   - Native Metal `DFlash 2` (`--spec 8`, block-input taps, zero-CJK `85k` draft vocab) + `GSQ-RCO` (`IQ3_XXS`, `IQ3_S`, `IQ2_S`, `IQ1_M`) Metal kernels.
+   - Single-read `STRX` expert layout (`4.38 GB/s`), bit-exact Split-MoE overlap (dual unidirectional `MTLSharedEvent`s), Core-Weighted LFU + `mlock` arena, REAP routing profiles, standalone `MADV_FREE` prefill buffers.
+4. **Opt-in FP16 GDN Checkpoint Compression (`STRATA_METAL_GDN_CKPT_F16=1`)**
+   - Compresses GDN recurrent matrices `S` inside parked snapshots and SSD spill files to IEEE FP16 while keeping conv1d history in exact FP32 (`113.1 → 59.1 MiB` per `T=3` checkpoint, **`-47.8%` GDN RAM/SSD**, **`2.1×` faster SSD spill**, auto-fallback to FP32 if `|S| > 65504`, bidirectional `FP32 ↔ FP16` spill compatibility; default `0` = exact FP32).
+5. **Elastic CPU Vision + Opt-in Runtime Control Vectors (`cvec`)**
+   - Elastic `strata-vision` sidecar (`0` idle RAM, M-RoPE pinned safe at `512K–1M`) and non-destructive Metal `cvec` projection (`cvec.metal`, `--cvec-mode project`).
 
 ---
 
-## Upstream Credits & License
+## Experimental Targets
 
-Built on top of **[Niko1221/Strata](https://github.com/Niko1221/Strata)** (MIT License — see [LICENSE](LICENSE) and [README.upstream.md](README.upstream.md)). Model weights, quantizations, adapters, drafters, and control vectors by [ISTA-DASLab](https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF), [alesha-pro](https://huggingface.co/alesha-pro/Qwen4-35B-A3B-GSQ-RCO-Uncensored-GGUF), [RadixArk](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2), [Unsloth](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF), [Strata Engine](https://huggingface.co/strata-engine/Qwen4-35B-A3B-Strata), and [sliderforthewin](https://huggingface.co/sliderforthewin/Looped-Qwen4-35B-A3B).
+The same Metal 4 CMake tree (`engine/metal`) also compiles experimental binaries for other geometries/models:
+
+```bash
+# Qwen3.8-Flash-Next (180B-A7B, experimental)
+cmake -S engine/metal -B build-flash-next -DCMAKE_BUILD_TYPE=Release \
+  -DSTRATA_METAL_ENGINE=ON -DSTRATA_GEOMETRY=flash_next \
+  -DSTRATA_OWN_CPU_QUANT=ON -DMETAL_CPP_DIR=./metal-cpp-dl/metal-cpp
+cmake --build build-flash-next --target strata -j
+
+# HY4-Flash (experimental)
+cmake -S engine/metal -B build-hy4 -DCMAKE_BUILD_TYPE=Release \
+  -DSTRATA_BUILD_HY4_FLASH_METAL=ON -DMETAL_CPP_DIR=./metal-cpp-dl/metal-cpp
+cmake --build build-hy4 --target strata_hy4_flash_metal -j
+```
+
+Custom `qwen4exp` model shapes can also be compiled via `-DSTRATA_GEOMETRY_FILE=/path/to/shape.hpp`.
+
+---
+
+## Verification
+
+Run the built-in Metal build, C++ parity, Python HTTP/loop-control, and preset checks:
+
+```bash
+./scripts/verify_metal.sh
+```
+
+---
+
+## License & Credits
+
+Licensed under the **MIT License** — see [LICENSE](LICENSE) and [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+Built on **[Niko1221/Strata](https://github.com/Niko1221/Strata)** (`v0.2.28`, [README.upstream.md](README.upstream.md)).

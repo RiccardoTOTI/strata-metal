@@ -36,9 +36,11 @@ KV_HOT_K="64"
 PREFILL_TAIL="2048"
 NO_IDX_FP16=0
 NO_ADAPTIVE=0
-NO_CVEC=0
+UNCENSORED=0
 NO_DFLASH2=0
 NO_VISION=0
+LOOP_CD_OMEGA="0.0"
+GDN_CKPT_F16=0
 REAP_MASK="none"
 SKIP_BUILD=0
 SKIP_VISION_BUILD=0
@@ -59,9 +61,9 @@ usage() {
 Usage: $0 [options]
 
 One-command Apple Silicon (Metal 4) installer for Qwen4-35B-A3B GSQ-RCO (IQ3_XXS / IQ3_S)
-with runtime uncensoring cvec (weights untouched; --no-cvec for stock), 512K–1M MFlashKV +
-FWHT-256 K4V4 + FP16 indexer, DFlash 2 zero-CJK 85k drafter, elastic CPU Vision, REAP-calibrated
-lossless routing profile, and Looped v4 Phase-Adaptive Depth + Tail-2K prefill.
+with 512K–1M MFlashKV + FWHT-256 K4V4 + FP16 indexer, DFlash 2 zero-CJK 85k drafter,
+elastic CPU Vision, REAP-calibrated lossless routing profile, Looped v4 Phase-Adaptive
+Depth + Tail-2K prefill, and optional runtime uncensoring (--uncensored, weights untouched).
 
 Options:
   --data-dir <DIR>         Model & artifact directory (default: <repo>/models/qwen4-gsq-iq3xxs)
@@ -74,9 +76,12 @@ Options:
   --no-kv-ssd              Force full-RAM KV cache even above 262144
   --kv-hot-k <K>           MFlashKV hot RAM pool in thousands of cells (default: 64 = 360/648 MiB)
   --prefill-tail <N>       Tail-Looped T=1 background prefill + full T on last N tokens (default: 2048; 0=off)
+  --loop-cd-omega <W>      Optional LoopCD-Hidden weight inside <think> for t2/t3 (e.g. 0.15; default: 0.0)
+  --gdn-ckpt-f16           Opt-in FP16 GDN checkpoint compression (-47.8% checkpoint RAM/SSD, 2x faster spill)
   --no-idx-fp16            Keep QSA pooled indexer keys in FP32 instead of FP16
   --no-adaptive            Disable Phase-Adaptive Depth (T=3/T=2 inside <think> -> T=1 after </think>)
-  --no-cvec                Disable runtime uncensoring control vector (stock refusal behavior)
+  --uncensored             Enable optional runtime control vector (cvec-nht.gguf, 316 KB, weights untouched)
+  --no-cvec                Disable control vector (default; kept as explicit alias)
   --no-dflash2             Disable DFlash 2 speculative decoding (skips downloading dflash2 pack)
   --no-vision              Disable elastic CPU Vision sidecar (skips strata-vision build & mmproj download)
   --reap-mask <MODE>       REAP router mask: none (default, lossless) | 10 | 165 | <path>
@@ -85,7 +90,7 @@ Options:
   --existing-loop <FILE>   Reuse local loop_adapter_mlx.safetensors (symlinked; downloaded if omitted)
   --existing-dflash2 <F>   Reuse local dflash2-q4_0-sel4.pack (symlinked; downloaded if omitted)
   --existing-mmproj <FILE> Reuse local mmproj-F16.gguf (symlinked; downloaded if omitted)
-  --existing-cvec <FILE>   Reuse local qwen4-35b-a3b-cvec-nht.gguf (symlinked; downloaded if omitted)
+  --existing-cvec <FILE>   Reuse local qwen4-35b-a3b-cvec-nht.gguf (implies --uncensored)
   --skip-build             Reuse existing build-q4-metal/strata
   --skip-vision-build      Skip building build-vision/bin/strata-vision
   --skip-download          Never download missing weights/artifacts from HuggingFace
@@ -108,9 +113,12 @@ while [[ $# -gt 0 ]]; do
     --no-kv-ssd)        NO_KV_SSD=1; shift ;;
     --kv-hot-k)         KV_HOT_K="$2"; shift 2 ;;
     --prefill-tail)     PREFILL_TAIL="$2"; shift 2 ;;
+    --loop-cd-omega)    LOOP_CD_OMEGA="$2"; shift 2 ;;
+    --gdn-ckpt-f16)     GDN_CKPT_F16=1; shift ;;
     --no-idx-fp16)      NO_IDX_FP16=1; shift ;;
     --no-adaptive)      NO_ADAPTIVE=1; shift ;;
-    --no-cvec)          NO_CVEC=1; shift ;;
+    --uncensored)       UNCENSORED=1; shift ;;
+    --no-cvec)          UNCENSORED=0; shift ;;
     --no-dflash2)       NO_DFLASH2=1; shift ;;
     --no-vision)        NO_VISION=1; shift ;;
     --reap-mask)        REAP_MASK="$2"; shift 2 ;;
@@ -119,7 +127,7 @@ while [[ $# -gt 0 ]]; do
     --existing-loop)    EXISTING_LOOP="$2"; shift 2 ;;
     --existing-dflash2) EXISTING_DFLASH2="$2"; shift 2 ;;
     --existing-mmproj)  EXISTING_MMPROJ="$2"; shift 2 ;;
-    --existing-cvec)    EXISTING_CVEC="$2"; shift 2 ;;
+    --existing-cvec)    EXISTING_CVEC="$2"; UNCENSORED=1; shift 2 ;;
     --skip-build)       SKIP_BUILD=1; shift ;;
     --skip-vision-build) SKIP_VISION_BUILD=1; shift ;;
     --skip-download)    SKIP_DOWNLOAD=1; shift ;;
@@ -185,11 +193,20 @@ if [[ ! -x "$VENV_PY" ]]; then
   log "Creating virtualenv at $VENV_DIR"
   run_cmd "$PYTHON_BIN" -m venv "$VENV_DIR"
 fi
+pip_install() {
+  if "$VENV_PY" -m pip --version >/dev/null 2>&1; then
+    "$VENV_PY" -m pip install -q "$@"
+  elif command -v uv >/dev/null 2>&1; then
+    uv pip install -q --python "$VENV_PY" "$@"
+  else
+    "$VENV_PY" -m ensurepip --upgrade >/dev/null 2>&1 || die "Neither pip nor uv available for $VENV_PY"
+    "$VENV_PY" -m pip install -q "$@"
+  fi
+}
 if [[ "$DRY_RUN" -eq 1 ]]; then
   echo "  [dry-run] $VENV_PY -m pip install -q -r $REPO_ROOT/terminal/requirements.txt"
-else
-  "$VENV_PY" -m pip install -q --upgrade pip
-  "$VENV_PY" -m pip install -q -r "$REPO_ROOT/terminal/requirements.txt"
+elif ! "$VENV_PY" -c "import numpy, jinja2, regex, yaml, tqdm, requests, psutil, zstandard" >/dev/null 2>&1; then
+  pip_install -r "$REPO_ROOT/terminal/requirements.txt"
 fi
 
 CMAKE_BIN="$(command -v cmake || true)"
@@ -198,7 +215,11 @@ if [[ -z "$CMAKE_BIN" ]]; then
     CMAKE_BIN="$VENV_DIR/bin/cmake"
   else
     log "Installing cmake/ninja into $VENV_DIR"
-    run_cmd "$VENV_PY" -m pip install -q -r "$REPO_ROOT/terminal/requirements-build.txt"
+    if [[ "$DRY_RUN" -eq 1 ]]; then
+      echo "  [dry-run] pip_install -r $REPO_ROOT/terminal/requirements-build.txt"
+    else
+      pip_install -r "$REPO_ROOT/terminal/requirements-build.txt"
+    fi
     CMAKE_BIN="$VENV_DIR/bin/cmake"
   fi
 fi
@@ -220,11 +241,11 @@ if [[ "$SKIP_BUILD" -eq 0 && ! -f "$METAL_CPP_DIR/Metal/Metal.hpp" ]]; then
 fi
 
 # 3. Build Strata Metal (q4_lite) + optional elastic CPU strata-vision
-BUILD_DIR="$REPO_ROOT/build-q4-metal"
+BUILD_DIR="${BUILD_DIR:-$REPO_ROOT/build-q4-metal}"
 BINARY="$BUILD_DIR/strata"
 if [[ "$SKIP_BUILD" -eq 0 ]]; then
   log "Building Strata Metal (q4_lite) -> $BINARY"
-  run_cmd "$CMAKE_BIN" -S "$REPO_ROOT/engine" -B "$BUILD_DIR" \
+  run_cmd "$CMAKE_BIN" -S "$REPO_ROOT/engine/metal" -B "$BUILD_DIR" \
     -DCMAKE_BUILD_TYPE=Release \
     -DSTRATA_METAL_ENGINE=ON \
     -DSTRATA_GEOMETRY=q4_lite \
@@ -236,9 +257,10 @@ else
   [[ "$DRY_RUN" -eq 1 || -x "$BINARY" ]] || die "--skip-build given, but $BINARY does not exist."
 fi
 
-VISION_BUILD_DIR="$REPO_ROOT/build-vision"
+VISION_BUILD_DIR="${VISION_BUILD_DIR:-$REPO_ROOT/build-vision}"
+VISION_BIN="${VISION_BIN:-$VISION_BUILD_DIR/bin/strata-vision}"
 if [[ "$NO_VISION" -eq 0 && "$SKIP_VISION_BUILD" -eq 0 && -f "$REPO_ROOT/terminal/tools/vision/CMakeLists.txt" ]]; then
-  log "Building elastic CPU Vision sidecar -> $VISION_BUILD_DIR/bin/strata-vision"
+  log "Building elastic CPU Vision sidecar -> $VISION_BIN"
   run_cmd "$CMAKE_BIN" -S "$REPO_ROOT/terminal/tools/vision" -B "$VISION_BUILD_DIR" -DCMAKE_BUILD_TYPE=Release
   run_cmd "$CMAKE_BIN" --build "$VISION_BUILD_DIR" -j"$NCPUS"
 fi
@@ -293,7 +315,7 @@ fi
 if [[ "$NO_VISION" -eq 0 ]]; then
   link_or_download "$EXISTING_MMPROJ" "$MMPROJ_FILE" "$MMPROJ_URL" "Vision projector mmproj-F16.gguf (858 MB)"
 fi
-if [[ "$NO_CVEC" -eq 0 ]]; then
+if [[ "$UNCENSORED" -eq 1 ]]; then
   link_or_download "$EXISTING_CVEC" "$CVEC_FILE" "$CVEC_URL" "Runtime uncensoring cvec-nht.gguf (316 KB)" "$CVEC_SHA256"
 fi
 
@@ -342,6 +364,8 @@ for mode in t1 t2 t3; do
     --out "$OUT_CFG"
     --mode "$mode"
     --quant "$QUANT"
+    --binary "$BINARY"
+    --vision-binary "$VISION_BIN"
     --port "$PORT"
     --max-context "$MAX_CONTEXT"
     --kv-hot-k "$KV_HOT_K"
@@ -352,7 +376,9 @@ for mode in t1 t2 t3; do
   [[ "$NO_KV_SSD" -eq 1 ]]    && R_ARGS+=(--no-kv-ssd)
   [[ "$NO_IDX_FP16" -eq 1 ]]  && R_ARGS+=(--no-idx-fp16)
   [[ "$NO_ADAPTIVE" -eq 1 ]]  && R_ARGS+=(--no-adaptive)
-  [[ "$NO_CVEC" -eq 1 ]]      && R_ARGS+=(--no-cvec)
+  [[ "$UNCENSORED" -eq 1 ]]   && R_ARGS+=(--uncensored)
+  [[ "$GDN_CKPT_F16" -eq 1 ]] && R_ARGS+=(--gdn-ckpt-f16)
+  [[ "$LOOP_CD_OMEGA" != "0.0" && "$LOOP_CD_OMEGA" != "0" ]] && R_ARGS+=(--loop-cd-omega "$LOOP_CD_OMEGA")
   [[ "$NO_DFLASH2" -eq 1 ]]   && R_ARGS+=(--no-dflash2)
   [[ "$NO_VISION" -eq 1 ]]    && R_ARGS+=(--no-vision)
   [[ -n "$ARENA_GB" ]]        && R_ARGS+=(--arena-gb "$ARENA_GB")
@@ -364,7 +390,7 @@ for mode in t1 t2 t3; do
   fi
 done
 
-log "Setup complete! (quant=$QUANT, ctx=$MAX_CONTEXT, uncensored_cvec=$([[ "$NO_CVEC" -eq 0 ]] && echo ON || echo OFF))"
+log "Setup complete! (quant=$QUANT, ctx=$MAX_CONTEXT, uncensored_cvec=$([[ "$UNCENSORED" -eq 1 ]] && echo ON || echo OFF), loop_cd_omega=$LOOP_CD_OMEGA, gdn_ckpt_f16=$GDN_CKPT_F16)"
 cat <<EOF
 
 Next steps:
