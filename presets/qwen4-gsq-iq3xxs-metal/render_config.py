@@ -65,6 +65,7 @@ def main() -> int:
     ap.add_argument("--data-dir", required=True, help="Directory holding trunk40.gguf, pack/, PLE, spill/, etc.")
     ap.add_argument("--out", required=True, help="Output config.json path")
     ap.add_argument("--mode", default="t1", choices=["t1", "t2", "t3"], help="t1 (40L), t2 (56L looped), t3 (72L looped)")
+    ap.add_argument("--quant", default="iq3_xxs", choices=["iq3_xxs", "iq3_s"], help="GSQ-RCO quant label for model_name")
     ap.add_argument("--binary", default="", help="Override path to strata binary (default: <repo>/build-q4-metal/strata)")
     ap.add_argument("--vision-binary", default="", help="Override path to strata-vision binary")
     ap.add_argument("--trunk", default="", help="Override path to trunk40.gguf")
@@ -86,7 +87,7 @@ def main() -> int:
     ap.add_argument("--no-vision", action="store_true", help="Disable elastic CPU Vision sidecar")
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=10101)
-    ap.add_argument("--max-context", type=int, default=262144, help="Native context up to 1048576 (1M) with MFlashKV")
+    ap.add_argument("--max-context", type=int, default=524288, help="Native context up to 1048576 (1M) with MFlashKV (default: 524288)")
     ap.add_argument("--kv-ssd", action="store_true", help="Enable MFlashKV lossless tiered NVMe SSD QSA KV cache (auto-on >262K)")
     ap.add_argument("--no-kv-ssd", action="store_true", help="Force full-RAM KV cache even above 262K")
     ap.add_argument("--kv-hot-k", type=int, default=64, help="MFlashKV hot RAM pool in thousands of cells (default: 64 = 360/648 MiB)")
@@ -231,10 +232,11 @@ def main() -> int:
     if mask_path is not None:
         env["STRATA_METAL_EXPERT_MASK"] = str(mask_path)
 
+    quant_label = {"iq3_xxs": "IQ3_XXS", "iq3_s": "IQ3_S"}[args.quant]
     model_name = {
-        "t1": "Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS",
-        "t2": "Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-Looped-T2",
-        "t3": "Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-Looped-T3",
+        "t1": f"Qwen4-35B-A3B-GSQ-RCO-{quant_label}",
+        "t2": f"Qwen4-35B-A3B-GSQ-RCO-{quant_label}-Looped-T2",
+        "t3": f"Qwen4-35B-A3B-GSQ-RCO-{quant_label}-Looped-T3",
     }[args.mode]
 
     cfg: dict = {
@@ -274,10 +276,11 @@ def main() -> int:
         f.write("\n")
 
     print(
-        f"Wrote {out_path} (mode={args.mode}, ctx={args.max_context}, RAM={ram_gib:.0f} GiB -> arena={arena_gb} GB, "
+        f"Wrote {out_path} (mode={args.mode}, quant={quant_label}, ctx={args.max_context}, RAM={ram_gib:.0f} GiB -> arena={arena_gb} GB, "
         f"kv=FWHT-K4V4{'+idx16' if use_idx_fp16 else ''}{f'+mflashkv({args.kv_hot_k}K)' if use_kv_ssd else ''}, "
-        f"dflash2={'on' if use_dflash2 else 'off'}, "
+        f"dflash2={'on' if use_dflash2 else 'off'}, cvec={'on' if use_cvec else 'off'}, "
         f"adaptive={'on' if (loop_passes > 1 and not args.no_adaptive) else 'off'}, "
+        f"tail={args.prefill_tail if loop_passes > 1 else 0}, "
         f"mask={mask_path.name if mask_path else 'none'}, vision={'on' if use_vision else 'off'})"
     )
     return 0

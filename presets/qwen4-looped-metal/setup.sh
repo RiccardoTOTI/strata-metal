@@ -13,6 +13,8 @@ GGUF_SHARD1_URL="https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/main/
 PLE_Q4_URL="https://huggingface.co/strata-engine/Qwen4-35B-A3B-Strata/resolve/main/Qwen4-35B-A3B-PLE-Q4.gguf"
 LOOP_ADAPTER_URL="https://huggingface.co/sliderforthewin/Looped-Qwen4-35B-A3B/resolve/main/mlx/default_t3/loop_adapter_mlx.safetensors"
 LOOP_ADAPTER_SHA256="524a79685d138a227196895d7d5aa833886bf2ea7042409305940ad2115f220a"
+CVEC_URL="https://huggingface.co/alesha-pro/Qwen4-35B-A3B-GSQ-RCO-Uncensored-GGUF/resolve/main/qwen4-35b-a3b-cvec-nht.gguf"
+CVEC_SHA256="71a74c303acf736f3b8c04938e124d55dc50465afdefa0a04d90c9c752121c55"
 
 DATA_DIR="$REPO_ROOT/models/qwen4-looped-iq4xs"
 PORT="10101"
@@ -20,6 +22,7 @@ ARENA_GB=""
 PROMPT_CHUNK=""
 MAX_CONTEXT="262144"
 EFFORT="low"
+UNCENSORED=0
 SKIP_BUILD=0
 SKIP_DOWNLOAD=0
 SKIP_STRX=0
@@ -28,6 +31,7 @@ DRY_RUN=0
 EXISTING_GGUF=""
 EXISTING_PLE=""
 EXISTING_LOOP=""
+EXISTING_CVEC=""
 EXISTING_PROFILE=""
 
 usage() {
@@ -48,6 +52,8 @@ Options:
   --existing-gguf <FILE> Reuse an already-downloaded UD-IQ4_XS shard 1 GGUF (symlinked)
   --existing-ple <FILE>  Reuse an already-downloaded Qwen4-35B-A3B-PLE-Q4.gguf (symlinked)
   --existing-loop <FILE> Reuse an already-downloaded loop_adapter_mlx.safetensors (symlinked)
+  --uncensored           Enable runtime uncensoring via qwen4-35b-a3b-cvec-nht.gguf (316 KB, weights untouched)
+  --existing-cvec <FILE> Reuse an already-downloaded qwen4-35b-a3b-cvec-nht.gguf (implies --uncensored)
   --profile <FILE>       Custom STRP expert routing profile (default: bundled default-profile.bin)
   --skip-build           Reuse existing build-q4-metal/strata binary
   --skip-download        Do not download missing model weights (expect files in --data-dir or --existing-*)
@@ -69,6 +75,8 @@ while [[ $# -gt 0 ]]; do
     --existing-gguf) EXISTING_GGUF="$2"; shift 2 ;;
     --existing-ple)  EXISTING_PLE="$2"; shift 2 ;;
     --existing-loop) EXISTING_LOOP="$2"; shift 2 ;;
+    --uncensored)    UNCENSORED=1; shift ;;
+    --existing-cvec) EXISTING_CVEC="$2"; UNCENSORED=1; shift 2 ;;
     --profile)       EXISTING_PROFILE="$2"; shift 2 ;;
     --skip-build)    SKIP_BUILD=1; shift ;;
     --skip-download) SKIP_DOWNLOAD=1; shift ;;
@@ -228,7 +236,11 @@ link_or_download() {
 
 link_or_download "$EXISTING_GGUF" "$SHARD1"    "$GGUF_SHARD1_URL" "Qwen4-35B-A3B UD-IQ4_XS shard 1 (~19.9 GB)"
 link_or_download "$EXISTING_PLE"  "$PLE_FILE"  "$PLE_Q4_URL"      "Qwen4-35B-A3B PLE-Q4 table (~11.5 GB)"
-link_or_download "$EXISTING_LOOP" "$LOOP_FILE" "$LOOP_ADAPTER_URL" "Looped v4 T=3 adapter (24.5 MB)" "$LOOP_ADAPTER_SHA256"
+link_or_download "$EXISTING_LOOP" "$LOOP_FILE" "$LOOP_ADAPTER_URL" "Looped v4 T=3 adapter (47 MB)" "$LOOP_ADAPTER_SHA256"
+CVEC_FILE="$DATA_DIR/qwen4-35b-a3b-cvec-nht.gguf"
+if [[ "$UNCENSORED" -eq 1 ]]; then
+  link_or_download "$EXISTING_CVEC" "$CVEC_FILE" "$CVEC_URL" "Runtime uncensoring cvec-nht.gguf (316 KB)" "$CVEC_SHA256"
+fi
 
 # 6. Build trunk40.gguf (40-layer split-tensor view for Strata Metal)
 if [[ ! -f "$TRUNK_FILE" ]]; then
@@ -282,6 +294,7 @@ RENDER_ARGS=(
 )
 [[ -n "$ARENA_GB" ]]     && RENDER_ARGS+=(--arena-gb "$ARENA_GB")
 [[ -n "$PROMPT_CHUNK" ]] && RENDER_ARGS+=(--prompt-chunk "$PROMPT_CHUNK")
+[[ "$UNCENSORED" -eq 1 ]] && RENDER_ARGS+=(--cvec "$CVEC_FILE")
 
 log "Generating runtime config -> $CFG_OUT"
 if [[ "$DRY_RUN" -eq 1 ]]; then

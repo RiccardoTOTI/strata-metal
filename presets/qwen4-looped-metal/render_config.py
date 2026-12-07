@@ -57,6 +57,7 @@ def main() -> int:
     ap.add_argument("--arena-gb", default="", help="Expert arena size in GB (default: auto by RAM)")
     ap.add_argument("--prompt-chunk", default="", help="Prefill chunk size (default: 2048 on <=36GB, 4096 on >=48GB)")
     ap.add_argument("--effort", default="low", choices=["low", "medium", "high"])
+    ap.add_argument("--cvec", default="", help="Optional runtime uncensoring control vector .gguf (--cvec-mode project)")
     ap.add_argument("--no-loop", action="store_true", help="Disable Looped v4 T=3 (run stock 40-layer T=1)")
     args = ap.parse_args()
 
@@ -105,6 +106,13 @@ def main() -> int:
         engine_args += [
             "--loop-adapter", str(loop_adapter),
             "--loop-passes", "3",
+        ]
+    cvec = Path(args.cvec).resolve() if args.cvec else None
+    if cvec is not None:
+        engine_args += [
+            "--control-vector-scaled", f"{cvec}:1.0",
+            "--cvec-mode", "project",
+            "--control-vector-layer-range", "1", "39",
         ]
 
     env = {

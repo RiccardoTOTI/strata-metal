@@ -11,15 +11,34 @@ REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 METAL_CPP_URL="https://developer.apple.com/metal/cpp/files/metal-cpp_26.zip"
 METAL_CPP_SHA256="4df3c078b9aadcb516212e9cb03004cbc5ce9a3e9c068fa3144d021db585a3a4"
 
+HF_BUNDLE_BASE="https://huggingface.co/alesha-pro/Qwen4-35B-A3B-GSQ-RCO-Uncensored-GGUF/resolve/main"
+GGUF_IQ3_XXS_URL="${HF_BUNDLE_BASE}/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf"
+GGUF_IQ3_S_URL="${HF_BUNDLE_BASE}/Qwen4-35B-A3B-GSQ-RCO-IQ3_S-00001-of-00002.gguf"
+DFLASH2_URL="${HF_BUNDLE_BASE}/dflash2-q4_0-sel4.pack"
+DFLASH2_SHA256="5998c27230a728413d0011a3f9522ea9f856b1ccd8d7f078c4a3335b62ff008b"
+MMPROJ_URL="${HF_BUNDLE_BASE}/mmproj-F16.gguf"
+CVEC_URL="${HF_BUNDLE_BASE}/qwen4-35b-a3b-cvec-nht.gguf"
+CVEC_SHA256="71a74c303acf736f3b8c04938e124d55dc50465afdefa0a04d90c9c752121c55"
+
 PLE_Q4_URL="https://huggingface.co/strata-engine/Qwen4-35B-A3B-Strata/resolve/main/Qwen4-35B-A3B-PLE-Q4.gguf"
 LOOP_ADAPTER_URL="https://huggingface.co/sliderforthewin/Looped-Qwen4-35B-A3B/resolve/main/mlx/default_t3/loop_adapter_mlx.safetensors"
 LOOP_ADAPTER_SHA256="524a79685d138a227196895d7d5aa833886bf2ea7042409305940ad2115f220a"
 
 DATA_DIR="$REPO_ROOT/models/qwen4-gsq-iq3xxs"
+QUANT="iq3_xxs"
 PORT="10101"
 ARENA_GB=""
 PROMPT_CHUNK=""
-MAX_CONTEXT="262144"
+MAX_CONTEXT="524288"
+KV_SSD=0
+NO_KV_SSD=0
+KV_HOT_K="64"
+PREFILL_TAIL="2048"
+NO_IDX_FP16=0
+NO_ADAPTIVE=0
+NO_CVEC=0
+NO_DFLASH2=0
+NO_VISION=0
 REAP_MASK="none"
 SKIP_BUILD=0
 SKIP_VISION_BUILD=0
@@ -39,29 +58,40 @@ usage() {
   cat <<EOF
 Usage: $0 [options]
 
-Builds Strata Metal (q4_lite) + strata-vision and configures Qwen4-35B-A3B GSQ-RCO-IQ3_XXS
-with FWHT-256 K4V4 256K KV cache, DFlash 2 zero-CJK 85k drafter, REAP-calibrated lossless
-routing profile, and Phase-Adaptive Depth (T=3/T=2 inside <think> -> T=1 after </think>).
+One-command Apple Silicon (Metal 4) installer for Qwen4-35B-A3B GSQ-RCO (IQ3_XXS / IQ3_S)
+with runtime uncensoring cvec (weights untouched; --no-cvec for stock), 512K–1M MFlashKV +
+FWHT-256 K4V4 + FP16 indexer, DFlash 2 zero-CJK 85k drafter, elastic CPU Vision, REAP-calibrated
+lossless routing profile, and Looped v4 Phase-Adaptive Depth + Tail-2K prefill.
 
 Options:
   --data-dir <DIR>         Model & artifact directory (default: <repo>/models/qwen4-gsq-iq3xxs)
+  --quant <iq3_xxs|iq3_s>  GSQ-RCO quantization to download (default: iq3_xxs, ~14.5 GiB; iq3_s ~15.5 GiB)
   --port <PORT>            HTTP API port (default: 10101)
-  --arena-gb <GB>          Override expert arena GB (default: auto by RAM & mode)
-  --prompt-chunk <N>       Prefill chunk size (default: 2048 on <=36 GB, 4096 on >=48 GB)
-  --max-context <N>        Max context length (default: 262144)
+  --arena-gb <GB>          Override expert arena GB (default: auto by RAM, mode, and context)
+  --prompt-chunk <N>       Prefill chunk size (default: auto by RAM, mode, and context)
+  --max-context <N>        Native context length up to 1048576 / 1M (default: 524288)
+  --kv-ssd                 Force-enable MFlashKV tiered NVMe SSD KV cache (auto-on >262144)
+  --no-kv-ssd              Force full-RAM KV cache even above 262144
+  --kv-hot-k <K>           MFlashKV hot RAM pool in thousands of cells (default: 64 = 360/648 MiB)
+  --prefill-tail <N>       Tail-Looped T=1 background prefill + full T on last N tokens (default: 2048; 0=off)
+  --no-idx-fp16            Keep QSA pooled indexer keys in FP32 instead of FP16
+  --no-adaptive            Disable Phase-Adaptive Depth (T=3/T=2 inside <think> -> T=1 after </think>)
+  --no-cvec                Disable runtime uncensoring control vector (stock refusal behavior)
+  --no-dflash2             Disable DFlash 2 speculative decoding (skips downloading dflash2 pack)
+  --no-vision              Disable elastic CPU Vision sidecar (skips strata-vision build & mmproj download)
   --reap-mask <MODE>       REAP router mask: none (default, lossless) | 10 | 165 | <path>
-  --existing-gguf <FILE>   Path to GSQ-RCO-IQ3_XXS shard 1 GGUF (symlinked into --data-dir)
-  --existing-ple <FILE>    Path to Qwen4-35B-A3B-PLE-Q4.gguf (symlinked; downloaded if omitted)
-  --existing-loop <FILE>   Path to loop_adapter_mlx.safetensors (symlinked; downloaded if omitted)
-  --existing-dflash2 <F>   Path to dflash2-q4_0-sel4.pack (optional, enables DFlash 2)
-  --existing-mmproj <FILE> Path to mmproj-F16.gguf (optional, enables elastic CPU Vision)
-  --existing-cvec <FILE>   Path to qwen4-35b-a3b-cvec-nht.gguf (optional, enables cvec steering)
+  --existing-gguf <FILE>   Reuse local GSQ-RCO shard 1 GGUF (symlinked; skips HF download)
+  --existing-ple <FILE>    Reuse local Qwen4-35B-A3B-PLE-Q4.gguf (symlinked; downloaded if omitted)
+  --existing-loop <FILE>   Reuse local loop_adapter_mlx.safetensors (symlinked; downloaded if omitted)
+  --existing-dflash2 <F>   Reuse local dflash2-q4_0-sel4.pack (symlinked; downloaded if omitted)
+  --existing-mmproj <FILE> Reuse local mmproj-F16.gguf (symlinked; downloaded if omitted)
+  --existing-cvec <FILE>   Reuse local qwen4-35b-a3b-cvec-nht.gguf (symlinked; downloaded if omitted)
   --skip-build             Reuse existing build-q4-metal/strata
   --skip-vision-build      Skip building build-vision/bin/strata-vision
-  --skip-download          Never download missing PLE / loop adapter
+  --skip-download          Never download missing weights/artifacts from HuggingFace
   --skip-strx              Skip building trunk40.gguf.experts (not recommended)
   --no-verify              Skip SHA-256 verification after building trunk40.gguf.experts
-  --dry-run                Print planned commands without modifying files
+  --dry-run                Print planned commands without modifying files or downloading
   -h, --help               Show this help
 EOF
 }
@@ -69,10 +99,20 @@ EOF
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --data-dir)         DATA_DIR="$2"; shift 2 ;;
+    --quant)            QUANT="$2"; shift 2 ;;
     --port)             PORT="$2"; shift 2 ;;
     --arena-gb)         ARENA_GB="$2"; shift 2 ;;
     --prompt-chunk)     PROMPT_CHUNK="$2"; shift 2 ;;
     --max-context)      MAX_CONTEXT="$2"; shift 2 ;;
+    --kv-ssd)           KV_SSD=1; shift ;;
+    --no-kv-ssd)        NO_KV_SSD=1; shift ;;
+    --kv-hot-k)         KV_HOT_K="$2"; shift 2 ;;
+    --prefill-tail)     PREFILL_TAIL="$2"; shift 2 ;;
+    --no-idx-fp16)      NO_IDX_FP16=1; shift ;;
+    --no-adaptive)      NO_ADAPTIVE=1; shift ;;
+    --no-cvec)          NO_CVEC=1; shift ;;
+    --no-dflash2)       NO_DFLASH2=1; shift ;;
+    --no-vision)        NO_VISION=1; shift ;;
     --reap-mask)        REAP_MASK="$2"; shift 2 ;;
     --existing-gguf)    EXISTING_GGUF="$2"; shift 2 ;;
     --existing-ple)     EXISTING_PLE="$2"; shift 2 ;;
@@ -90,6 +130,21 @@ while [[ $# -gt 0 ]]; do
     *)                  echo "Unknown option: $1" >&2; usage; exit 1 ;;
   esac
 done
+
+case "$QUANT" in
+  iq3_xxs)
+    SHARD1_NAME="Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf"
+    SHARD1_URL="$GGUF_IQ3_XXS_URL"
+    ;;
+  iq3_s)
+    SHARD1_NAME="Qwen4-35B-A3B-GSQ-RCO-IQ3_S-00001-of-00002.gguf"
+    SHARD1_URL="$GGUF_IQ3_S_URL"
+    ;;
+  *)
+    echo "Unknown --quant: $QUANT (expected iq3_xxs or iq3_s)" >&2
+    exit 1
+    ;;
+esac
 
 log()  { printf '\033[1;36m[strata-gsq-setup]\033[0m %s\n' "$*"; }
 warn() { printf '\033[1;33m[strata-gsq-setup]\033[0m %s\n' "$*" >&2; }
@@ -182,7 +237,7 @@ else
 fi
 
 VISION_BUILD_DIR="$REPO_ROOT/build-vision"
-if [[ "$SKIP_VISION_BUILD" -eq 0 && -f "$REPO_ROOT/terminal/tools/vision/CMakeLists.txt" ]]; then
+if [[ "$NO_VISION" -eq 0 && "$SKIP_VISION_BUILD" -eq 0 && -f "$REPO_ROOT/terminal/tools/vision/CMakeLists.txt" ]]; then
   log "Building elastic CPU Vision sidecar -> $VISION_BUILD_DIR/bin/strata-vision"
   run_cmd "$CMAKE_BIN" -S "$REPO_ROOT/terminal/tools/vision" -B "$VISION_BUILD_DIR" -DCMAKE_BUILD_TYPE=Release
   run_cmd "$CMAKE_BIN" --build "$VISION_BUILD_DIR" -j"$NCPUS"
@@ -191,7 +246,7 @@ fi
 # 4. Prepare data directory & link/download model weights
 run_cmd mkdir -p "$DATA_DIR/logs" "$DATA_DIR/spill" "$DATA_DIR/configs" "$DATA_DIR/vocabs" "$DATA_DIR/reap"
 
-SHARD1="$DATA_DIR/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf"
+SHARD1="$DATA_DIR/$SHARD1_NAME"
 PLE_FILE="$DATA_DIR/Qwen4-35B-A3B-PLE-Q4.gguf"
 LOOP_FILE="$DATA_DIR/loop_adapter_mlx.safetensors"
 DFLASH2_FILE="$DATA_DIR/dflash2-q4_0-sel4.pack"
@@ -229,16 +284,22 @@ link_or_download() {
   fi
 }
 
-link_optional "$EXISTING_GGUF"    "$SHARD1"       "GSQ-RCO-IQ3_XXS shard 1 GGUF"
-link_optional "$EXISTING_DFLASH2" "$DFLASH2_FILE" "DFlash 2 pack"
-link_optional "$EXISTING_MMPROJ"  "$MMPROJ_FILE"  "Vision mmproj-F16.gguf"
-link_optional "$EXISTING_CVEC"    "$CVEC_FILE"    "Control vector cvec-nht.gguf"
+link_or_download "$EXISTING_GGUF" "$SHARD1" "$SHARD1_URL" "GSQ-RCO ($QUANT) shard 1 GGUF (~15 GB)"
 link_or_download "$EXISTING_PLE"  "$PLE_FILE"  "$PLE_Q4_URL"      "Qwen4-35B-A3B PLE-Q4 table (~11.5 GB)"
 link_or_download "$EXISTING_LOOP" "$LOOP_FILE" "$LOOP_ADAPTER_URL" "Looped v4 adapter (47 MB)" "$LOOP_ADAPTER_SHA256"
+if [[ "$NO_DFLASH2" -eq 0 ]]; then
+  link_or_download "$EXISTING_DFLASH2" "$DFLASH2_FILE" "$DFLASH2_URL" "DFlash 2 drafter pack (212 MB)" "$DFLASH2_SHA256"
+fi
+if [[ "$NO_VISION" -eq 0 ]]; then
+  link_or_download "$EXISTING_MMPROJ" "$MMPROJ_FILE" "$MMPROJ_URL" "Vision projector mmproj-F16.gguf (858 MB)"
+fi
+if [[ "$NO_CVEC" -eq 0 ]]; then
+  link_or_download "$EXISTING_CVEC" "$CVEC_FILE" "$CVEC_URL" "Runtime uncensoring cvec-nht.gguf (316 KB)" "$CVEC_SHA256"
+fi
 
 # 5. Build trunk40.gguf, pack/, STRX experts, and zero-CJK draft vocab
 if [[ ! -f "$TRUNK_FILE" ]]; then
-  [[ "$DRY_RUN" -eq 1 || -f "$SHARD1" ]] || die "Place GSQ-RCO-IQ3_XXS shard 1 at $SHARD1 (or pass --existing-gguf <FILE>)."
+  [[ "$DRY_RUN" -eq 1 || -f "$SHARD1" ]] || die "Missing GSQ-RCO shard 1 at $SHARD1 (or pass --existing-gguf <FILE>)."
   log "Building 40-layer trunk view -> $TRUNK_FILE"
   run_cmd "$VENV_PY" "$REPO_ROOT/terminal/tools/qwen4_split_gguf.py" --gguf "$SHARD1" --out "$TRUNK_FILE"
 else
@@ -259,7 +320,7 @@ if [[ "$SKIP_STRX" -eq 0 && ! -f "$STRX_FILE" ]]; then
   run_cmd "$VENV_PY" "$REPO_ROOT/engine/metal/tools/stream_experts.py" "${STRX_ARGS[@]}"
 fi
 
-if [[ ! -f "$DRAFT_VOCAB" && ( "$DRY_RUN" -eq 1 || -f "$PACK_DIR/tokenizer/vocab.json" ) ]]; then
+if [[ "$NO_DFLASH2" -eq 0 && ! -f "$DRAFT_VOCAB" && ( "$DRY_RUN" -eq 1 || -f "$PACK_DIR/tokenizer/vocab.json" ) ]]; then
   log "Building zero-CJK EN+Code+RU DFlash 2 draft vocab -> $DRAFT_VOCAB"
   run_cmd "$VENV_PY" "$SCRIPT_DIR/build_draft_vocab.py" \
     --tokenizer-dir "$PACK_DIR/tokenizer" --out "$DRAFT_VOCAB"
@@ -280,12 +341,22 @@ for mode in t1 t2 t3; do
     --data-dir "$DATA_DIR"
     --out "$OUT_CFG"
     --mode "$mode"
+    --quant "$QUANT"
     --port "$PORT"
     --max-context "$MAX_CONTEXT"
+    --kv-hot-k "$KV_HOT_K"
+    --prefill-tail "$PREFILL_TAIL"
     --reap-mask "$REAP_MASK"
   )
-  [[ -n "$ARENA_GB" ]]     && R_ARGS+=(--arena-gb "$ARENA_GB")
-  [[ -n "$PROMPT_CHUNK" ]] && R_ARGS+=(--prompt-chunk "$PROMPT_CHUNK")
+  [[ "$KV_SSD" -eq 1 ]]       && R_ARGS+=(--kv-ssd)
+  [[ "$NO_KV_SSD" -eq 1 ]]    && R_ARGS+=(--no-kv-ssd)
+  [[ "$NO_IDX_FP16" -eq 1 ]]  && R_ARGS+=(--no-idx-fp16)
+  [[ "$NO_ADAPTIVE" -eq 1 ]]  && R_ARGS+=(--no-adaptive)
+  [[ "$NO_CVEC" -eq 1 ]]      && R_ARGS+=(--no-cvec)
+  [[ "$NO_DFLASH2" -eq 1 ]]   && R_ARGS+=(--no-dflash2)
+  [[ "$NO_VISION" -eq 1 ]]    && R_ARGS+=(--no-vision)
+  [[ -n "$ARENA_GB" ]]        && R_ARGS+=(--arena-gb "$ARENA_GB")
+  [[ -n "$PROMPT_CHUNK" ]]    && R_ARGS+=(--prompt-chunk "$PROMPT_CHUNK")
   if [[ "$DRY_RUN" -eq 1 ]]; then
     run_cmd "$PYTHON_BIN" "${R_ARGS[@]}"
   else
@@ -293,14 +364,14 @@ for mode in t1 t2 t3; do
   fi
 done
 
-log "Setup complete!"
+log "Setup complete! (quant=$QUANT, ctx=$MAX_CONTEXT, uncensored_cvec=$([[ "$NO_CVEC" -eq 0 ]] && echo ON || echo OFF))"
 cat <<EOF
 
 Next steps:
-  Start T=1 lossless (~93-104 tok/s):
+  Start T=1 lossless (~93-104 tok/s, 40L):
     $SCRIPT_DIR/run.sh start --mode t1 --data-dir "$DATA_DIR"
 
-  Start Looped v4 T=3 Phase-Adaptive (72L <think> -> T=1 answer, ~83 tok/s):
+  Start Looped v4 T=3 Phase-Adaptive (72L <think> -> T=1 answer, Tail-2K prefill, 512K-1M MFlashKV):
     $SCRIPT_DIR/run.sh start --mode t3 --data-dir "$DATA_DIR"
 
   Status / logs / stop:
