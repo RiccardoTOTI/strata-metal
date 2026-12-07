@@ -11,6 +11,10 @@
 namespace {
 std::string g_loop_path;   // --loop-adapter
 int g_loop_passes = 0;     // --loop-passes (0: kLoopDefaultPasses)
+float g_loop_cd_omega = 0.0f;          // --loop-cd-omega F
+bool g_loop_cd_thinking = false;       // --loop-cd-thinking
+int32_t g_loop_cd_think_start = 248068; // --loop-cd-think-ids START END
+int32_t g_loop_cd_think_end = 248069;
 
 constexpr int kLoopDefaultPasses = 2;       // T when --loop-passes is not given (the checkpoint's evaluated setting)
 constexpr int kLoopMaxPasses = 8;           // the checkpoint's pass_delta / rem_delta rows (7 extra passes)
@@ -57,6 +61,12 @@ void loop_adapter_set(const char* path, int passes) {
     g_loop_path = path ? path : "";
     g_loop_passes = passes;
 }
+void loop_cd_set(float omega, bool thinking, int32_t think_start, int32_t think_end) {
+    g_loop_cd_omega = omega;
+    g_loop_cd_thinking = thinking;
+    if (think_start >= 0) g_loop_cd_think_start = think_start;
+    if (think_end >= 0) g_loop_cd_think_end = think_end;
+}
 bool loop_adapter_wanted() { return !g_loop_path.empty(); }
 void loop_coda_set(const char* sel) { g_loop_coda = sel ? sel : "universal"; }
 
@@ -84,9 +94,10 @@ struct Window::LoopA {
     std::vector<size_t> we_gs, we_gm;      // per extra pass [hc_dim] (gs tanh-folded)
     struct Mix { bool active = true; size_t norm = 0, a = 0, b = 0; std::vector<size_t> g, dk; };
     std::vector<Mix> mix;                  // per core step
-    // scratch: the anchor (core input on pass 0), m_prev (core output of the last pass), the entry's normed rows
+    // scratch: the anchor (core input on pass 0), m_prev (core output of the last pass), m0 (pass 0 core exit for LoopCD-Hidden),
+    // cd_omega (per-token LoopCD weight), and the entry's normed rows
     int rows_cap = 0;
-    mtl::Buffer anchor, mprev, ns, na, rms, rms_ns, rms_d, tmp;
+    mtl::Buffer anchor, mprev, m0, cd_omega, ns, na, rms, rms_ns, rms_d, tmp;
     const Lora* find(int pass, int l, int t) const {
         auto it = lora.find(key(pass, l, t));
         return it == lora.end() ? nullptr : &it->second;
@@ -415,45 +426,107 @@ bool Window::loop_open(std::string& err) {
     std::memset(L.flag.ptr, 0, (size_t) 4 * MAXT);
     L.lib = cx_->compile(strata_metal::lib_loop(engine_msl_dir()).files, strata_metal::lib_loop(engine_msl_dir()).prelude);
     if (L.lib < 0) { err = "loop adapter: loop.metal did not compile"; return false; }
-    std::fprintf(stderr, "strata metal: loop adapter %s: %s T=%d core=[%d,%d) coda=%d hooks=%d mixers=%d rms_mode=%u entry rank %d mixer rank %d (%.1f MB)\n",
+    std::fprintf(stderr, "strata metal: loop adapter %s: %s T=%d core=[%d,%d) coda=%d hooks=%d mixers=%d rms_mode=%u entry rank %d mixer rank %d (%.1f MB)%s\n",
                  g_loop_path.c_str(), L.v4 ? "v4-open-channel" : (L.dual ? "dual-coda" : "gated-ws"),
                  L.T, L.core_start, L.core_end, L.coda, L.hooks, L.active_mixers, L.rms_mode, L.entry_rank, L.mixer_rank,
-                 (double) blob.size() * 4 / 1e6);
+                 (double) blob.size() * 4 / 1e6,
+                 (!L.dual && g_loop_cd_omega != 0.0f)
+                     ? (std::string(" LoopCD(omega=") + std::to_string(g_loop_cd_omega) +
+                        (g_loop_cd_thinking ? ", think-only)" : ")")).c_str()
+                     : "");
     lp_ = lp.release();
+    think_start_id_ = g_loop_cd_think_start;
+    think_end_id_ = g_loop_cd_think_end;
+    req_loop_passes_ = lp_->T;
+    req_cd_omega_ = lp_->dual ? 0.0f : g_loop_cd_omega;
+    req_cd_thinking_ = g_loop_cd_thinking;
     loop_ensure_rows(MAXT);
+    if (loop_cd_active(lp_->T)) loop_ensure_m0(MAXT);
     return true;
 }
 
 bool Window::loop_prompt_ok() const { return lp_ && lp_->v4 && lp_->hooks == 0; }
+int Window::loop_default_passes() const { return lp_ ? lp_->T : 1; }
+float Window::loop_default_cd_omega() const { return (lp_ && !lp_->dual) ? g_loop_cd_omega : 0.0f; }
+bool Window::loop_default_cd_thinking() const { return lp_ && !lp_->dual && g_loop_cd_thinking; }
+int Window::loop_gdn_slots_for(int passes) const {
+    return (!lp_ || passes <= 1) ? G_NGDN : G_NGDN + (std::min(passes, lp_->T) - 1) * lp_->ngc;
+}
+int Window::loop_qsa_slots_for(int passes) const {
+    return (!lp_ || passes <= 1) ? (G_NL / G_QI) : (G_NL / G_QI) + (std::min(passes, lp_->T) - 1) * lp_->nqc;
+}
+int Window::active_loop_passes() const {
+    if (!lp_) return 1;
+    const int p = req_loop_passes_ > 0 ? req_loop_passes_ : lp_->T;
+    return std::max(1, std::min(p, lp_->T));
+}
+bool Window::loop_cd_active(int eff_passes) const {
+    return lp_ != nullptr && !lp_->dual && eff_passes >= 2 && req_cd_omega_ != 0.0f;
+}
+void Window::loop_set_request(int passes, float cd_omega, bool cd_thinking) {
+    if (!lp_) {
+        req_loop_passes_ = 1;
+        req_cd_omega_ = 0.0f;
+        req_cd_thinking_ = false;
+        return;
+    }
+    req_loop_passes_ = passes > 0 ? std::max(1, std::min(passes, lp_->T)) : lp_->T;
+    req_cd_omega_ = (lp_->dual || req_loop_passes_ <= 1) ? 0.0f : cd_omega;
+    req_cd_thinking_ = cd_thinking;
+}
+
+void Window::loop_ensure_m0(int rows) {
+    if (!lp_) return;
+    LoopA& L = *lp_;
+    const int need_rows = std::max(rows, L.rows_cap);
+    const size_t need_bytes = (size_t) need_rows * (size_t) HC * N * 4;
+    if (L.m0.handle && L.m0.bytes >= need_bytes) return;
+    if (L.m0.handle) {
+        cx_->free(L.m0);
+        wcache_.clear();
+    }
+    L.m0 = cx_->alloc(need_bytes);
+}
 
 void Window::loop_ensure_rows(int rows) {
     if (!lp_ || rows <= lp_->rows_cap) return;
     LoopA& L = *lp_;
+    const bool had_m0 = L.m0.handle != nullptr;
     if (L.rows_cap > 0) {
-        cx_->free(L.anchor); cx_->free(L.mprev); cx_->free(L.ns); cx_->free(L.na);
+        cx_->free(L.anchor); cx_->free(L.mprev); cx_->free(L.cd_omega); cx_->free(L.ns); cx_->free(L.na);
         cx_->free(L.rms); cx_->free(L.rms_ns); cx_->free(L.rms_d); cx_->free(L.tmp);
+        if (had_m0) { cx_->free(L.m0); L.m0 = {}; }
+        wcache_.clear();
     }
     const size_t hd = (size_t) HC * N;
     const size_t rbytes = (size_t) rows * hd * 4;
     L.anchor = cx_->alloc(rbytes); L.mprev = cx_->alloc(rbytes); L.ns = cx_->alloc(rbytes); L.na = cx_->alloc(rbytes);
+    L.cd_omega = cx_->alloc((size_t) 4 * rows);
+    std::memset(L.cd_omega.ptr, 0, (size_t) 4 * rows);
     L.rms = cx_->alloc((size_t) 4 * rows * HC);
     L.rms_ns = cx_->alloc((size_t) 4 * rows * HC);
     L.rms_d = cx_->alloc((size_t) 4 * rows * HC);
     L.tmp = cx_->alloc((size_t) 4 * rows * kLoopMaxRank);
     L.rows_cap = rows;
+    if (had_m0 || req_cd_omega_ != 0.0f) L.m0 = cx_->alloc(rbytes);
 }
 
 void Window::loop_shrink_rows() {
     if (!lp_ || lp_->rows_cap <= MAXT) return;
     LoopA& L = *lp_;
-    cx_->free(L.anchor); cx_->free(L.mprev); cx_->free(L.ns); cx_->free(L.na);
+    const bool had_m0 = L.m0.handle != nullptr;
+    cx_->free(L.anchor); cx_->free(L.mprev); cx_->free(L.cd_omega); cx_->free(L.ns); cx_->free(L.na);
     cx_->free(L.rms); cx_->free(L.rms_ns); cx_->free(L.rms_d); cx_->free(L.tmp);
+    if (had_m0) { cx_->free(L.m0); L.m0 = {}; }
     L.rows_cap = 0;
+    wcache_.clear();
     loop_ensure_rows(MAXT);
+    if (had_m0) loop_ensure_m0(MAXT);
 }
 
 int Window::loop_next_layer(int l) const {
-    if (lp_ && l == lp_->core_end - 1 && pass_ + 1 < lp_->T) return lp_->core_start;
+    const int eff_T = (adaptive_t1_ || prefill_t1_now_) ? 1 : active_loop_passes();
+    if (lp_ && l == lp_->core_end - 1 && pass_ + 1 < eff_T) return lp_->core_start;
     return l + 1;
 }
 
@@ -465,16 +538,44 @@ bool Window::loop_core_info(int& lo, int& hi, int& passes) const {
     return true;
 }
 
+void Window::loop_cd_fill(int Tn) {
+    if (!lp_ || lp_->dual || req_cd_omega_ == 0.0f) return;
+    loop_ensure_rows(Tn);
+    loop_ensure_m0(Tn);
+    float* out = lp_->cd_omega.as<float>();
+    if (!req_cd_thinking_ || g_loop_cd_think_start < 0 || g_loop_cd_think_end < 0 ||
+        g_loop_cd_think_start == g_loop_cd_think_end) {
+        for (int t = 0; t < Tn; ++t) out[t] = req_cd_omega_;
+        return;
+    }
+    const float* tf = think_flag_.as<float>();
+    for (int t = 0; t < Tn; ++t) out[t] = tf[t] > 0.5f ? req_cd_omega_ : 0.0f;
+}
+
+void Window::loop_cd_apply(std::vector<mtl::Dispatch>& ds, const mtl::Buffer& Rbuf, int ntok) {
+    LoopA& L = *lp_;
+    struct { uint32_t n_embd, hc, hc_dim, rank; float eps; } a{N, HC, (uint32_t) (HC * N), 0, eps_};
+    mtl::Dispatch d;
+    d.p = P(L.lib, "loop_cd_hidden_per_tok", {}, "loop_cd_hidden_per_tok");
+    d.args = {mtl::Arg::B(Rbuf), mtl::Arg::B(L.m0), mtl::Arg::B(Rbuf), mtl::Arg::B(L.cd_omega), mtl::Arg::V(a)};
+    d.grid[0] = HC; d.grid[1] = (uint32_t) ntok; d.tg[0] = 256;
+    nb_ = false;
+    push(ds, d);
+}
+
 void Window::loop_prompt_run(std::vector<mtl::Dispatch>& ds, const mtl::Buffer& Rbuf, int nT,
                              const std::function<void(int)>& run_layer,
                              const std::function<void(int)>& materialize, bool& pending) {
-    if (!lp_ || prefill_t1_now_) {
+    const int eff_T = prefill_t1_now_ ? 1 : active_loop_passes();
+    if (!lp_ || eff_T <= 1) {
         pass_ = 0;
         for (int l = 0; l < G_NL; ++l) run_layer(l);
         return;
     }
     LoopA& L = *lp_;
+    const bool cd = loop_cd_active(eff_T);
     loop_ensure_rows(nT);
+    if (cd) loop_ensure_m0(nT);
     ds.reserve(5000);
     pass_ = 0;
     for (int l = 0; l < L.core_end; ++l) {
@@ -482,7 +583,8 @@ void Window::loop_prompt_run(std::vector<mtl::Dispatch>& ds, const mtl::Buffer& 
         if (l == L.core_start - 1) { materialize(l); nb_ = false; loop_copy(ds, Rbuf, L.anchor, nT); }
     }
     materialize(L.core_end - 1);
-    for (int pass = 1; pass < L.T; ++pass) {
+    if (cd) { nb_ = false; loop_copy(ds, Rbuf, L.m0, nT); }
+    for (int pass = 1; pass < eff_T; ++pass) {
         nb_ = false;
         loop_copy(ds, Rbuf, L.mprev, nT);
         pass_ = pass;
@@ -496,6 +598,7 @@ void Window::loop_prompt_run(std::vector<mtl::Dispatch>& ds, const mtl::Buffer& 
             materialize(l);
         }
     }
+    if (cd) loop_cd_apply(ds, Rbuf, nT);
     pass_ = 0;
     for (int l = L.core_end; l < G_NL; ++l) run_layer(l);
 }
@@ -515,10 +618,14 @@ int Window::loop_qi(int l) const {
     for (int k = lp_->core_start; k < l; ++k) r += k % G_QI == G_QI - 1;
     return G_NL / G_QI + (pass_ - 1) * lp_->nqc + r;
 }
-bool Window::loop_tap_here(int l) const { return !lp_ || adaptive_t1_ || prefill_t1_now_ || (lp_->core(l) ? pass_ == lp_->T - 1 : pass_ == 0); }
+bool Window::loop_tap_here(int l) const {
+    const int eff_T = (adaptive_t1_ || prefill_t1_now_) ? 1 : active_loop_passes();
+    return !lp_ || eff_T <= 1 || (lp_->core(l) ? pass_ == eff_T - 1 : pass_ == 0);
+}
 
 void Window::loop_clone_pass0_state(int64_t pos0, int Tn) {
-    if (!lp_ || Tn <= 0) return;
+    const int eff_T = active_loop_passes();
+    if (!lp_ || eff_T <= 1 || Tn <= 0) return;
     LoopA& L = *lp_;
     const size_t k_rb = kv_k_row_b(), v_rb = kv_v_row_b(), sc_rb = kv_sc_row_b();
     const size_t idx_row_b = idx_elem_b() * (size_t) G_ID;
@@ -527,7 +634,7 @@ void Window::loop_clone_pass0_state(int64_t pos0, int Tn) {
     const size_t p_bytes = (size_t) (pb1 - pb0 + 1) * idx_row_b;
     const size_t p_off = (size_t) pb0 * idx_row_b;
     const int saved_pass = pass_;
-    for (int p = 1; p < L.T; ++p) {
+    for (int p = 1; p < eff_T; ++p) {
         for (int l = L.core_start; l < L.core_end; ++l) {
             if (l % G_QI != G_QI - 1) {
                 pass_ = 0; const int g0 = loop_gi(l);
@@ -806,21 +913,25 @@ void Window::loop_mixer_on(std::vector<mtl::Dispatch>& ds, const mtl::Buffer& Rb
 }
 void Window::loop_mixer(std::vector<mtl::Dispatch>& ds, int p, int step, int ntok) { loop_mixer_on(ds, R_, p, step, ntok); }
 
-// layers 1..NL-1 of a window, looped: prelude and core pass 0, the extra core passes, the coda
+// layers 1..NL-1 of a window, looped: prelude and core pass 0, the extra core passes, optional LoopCD-Hidden, the coda
 void Window::loop_layers(std::vector<mtl::Dispatch>& ds, int Tn, int64_t pos0) {
-    if (!lp_ || adaptive_t1_) {
+    const int eff_T = adaptive_t1_ ? 1 : active_loop_passes();
+    if (!lp_ || eff_T <= 1) {
         pass_ = 0;
         for (int l = 1; l < G_NL; ++l) layer(ds, l, Tn, pos0);
         return;
     }
     LoopA& L = *lp_;
+    const bool cd = loop_cd_active(eff_T);
+    if (cd) loop_ensure_m0(Tn);
     pass_ = 0;
     for (int l = 1; l < L.core_end; ++l) {
         layer(ds, l, Tn, pos0);
         if (l == L.core_start - 1) { loop_materialize(ds, l, Tn); loop_copy(ds, R_, L.anchor, Tn); }
     }
     loop_materialize(ds, L.core_end - 1, Tn);
-    for (int p = 1; p < L.T; ++p) {
+    if (cd) loop_copy(ds, R_, L.m0, Tn);
+    for (int p = 1; p < eff_T; ++p) {
         loop_copy(ds, R_, L.mprev, Tn);
         pass_ = p;
         for (int l = L.core_start; l < L.core_end; ++l) {
@@ -831,6 +942,7 @@ void Window::loop_layers(std::vector<mtl::Dispatch>& ds, int Tn, int64_t pos0) {
             loop_materialize(ds, l, Tn);
         }
     }
+    if (cd) loop_cd_apply(ds, R_, Tn);
     pass_ = 0;
     for (int l = L.core_end; l < G_NL; ++l) layer(ds, l, Tn, pos0);
 }

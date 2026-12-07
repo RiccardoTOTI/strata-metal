@@ -221,3 +221,41 @@ kernel void loop_mix_blend_v4(device const float* x [[buffer(0)]], device const 
     const float xv = x[idx];
     R[idx] = xv + dk[j] * xv + g[j] * (delta[idx] * d_scale);
 }
+
+// Per-token ratio-preserving LoopCD-Hidden with per-stream RMS match (matches CUDA loop_cd_hidden_per_tok_kernel).
+// Tokens with omega == 0.0f leave R_out bit-identical to m_cur.    grid (hc, n_tok), TG 256
+kernel void loop_cd_hidden_per_tok(device const float* m_cur [[buffer(0)]], device const float* m_ref [[buffer(1)]],
+                                   device float* R_out [[buffer(2)]], device const float* omega_per_tok [[buffer(3)]],
+                                   constant HcArgs& p [[buffer(4)]],
+                                   uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
+    threadgroup float sm1[8], sm2[8];
+    const uint c = tg.x, t = tg.y;
+    const float omega = omega_per_tok[t];
+    const size_t base = ((size_t) t * p.hc + c) * p.n_embd;
+    device const float* cr = m_cur + base;
+    device float* yr = R_out + base;
+    if (omega == 0.0f) {
+        if (yr != cr) {
+            for (uint i = tid; i < p.n_embd; i += LTG) yr[i] = cr[i];
+        }
+        return;
+    }
+    device const float* rr = m_ref + base;
+    float sc = 0.0f, sb = 0.0f;
+    for (uint i = tid; i < p.n_embd; i += LTG) {
+        const float cv = cr[i];
+        const float bv = cv + omega * (cv - rr[i]);
+        sc += cv * cv;
+        sb += bv * bv;
+    }
+    sc = tg_sum(sc, sm1, tid);
+    sb = tg_sum(sb, sm2, tid);
+    const float rms_c = sqrt(sc / (float) p.n_embd + 1e-6f);
+    const float rms_b = sqrt(sb / (float) p.n_embd + 1e-6f);
+    const float scale = rms_c / rms_b;
+    for (uint i = tid; i < p.n_embd; i += LTG) {
+        const float cv = cr[i];
+        const float bv = cv + omega * (cv - rr[i]);
+        yr[i] = bv * scale;
+    }
+}

@@ -302,9 +302,9 @@ bool Window::pc_chunk(const int64_t* tokens, int nT, int64_t pos0, std::string& 
     ds.reserve(2400);
     nb_ = false;
     if (pend_fold_ > 0) {   // the last window's commit, first
-        fold(ds, pend_fold_, 1 - hp_, pend_fold_t1_);
+        fold(ds, pend_fold_, 1 - hp_, pend_fold_passes_);
         pend_fold_ = 0;
-        pend_fold_t1_ = false;
+        pend_fold_passes_ = 0;
     }
     auto P_ = [&](int l, const std::string& fn, const mtl::Constants& c = {}, const std::string& key = "") {
         return P(l, fn, c, "pc:" + (key.empty() ? fn : key));
@@ -689,35 +689,8 @@ bool Window::pc_chunk(const int64_t* tokens, int nT, int64_t pos0, std::string& 
             pending = false;
         }
     };
-    if (!lp_) {
-        pass_ = 0;
-        for (int l = 0; l < G_NL; ++l) run_layer(l);
-    } else {
-        LoopA& L = *lp_;
-        ds.reserve(5000);
-        pass_ = 0;
-        for (int l = 0; l < L.core_end; ++l) {
-            run_layer(l);
-            if (l == L.core_start - 1) { pc_materialize(l); nb_ = false; loop_copy(ds, b.R, L.anchor, nT); }
-        }
-        pc_materialize(L.core_end - 1);
-        for (int p = 1; p < L.T; ++p) {
-            nb_ = false;
-            loop_copy(ds, b.R, L.mprev, nT);
-            pass_ = p;
-            for (int l = L.core_start; l < L.core_end; ++l) {
-                if (l == L.core_start) { nb_ = false; loop_entry_on(ds, b.R, p, nT); }
-                nb_ = false;
-                loop_mixer_on(ds, b.R, p, l - L.core_start, nT);
-                nb_ = false;
-                pending = false;
-                run_layer(l);
-                pc_materialize(l);
-            }
-        }
-        pass_ = 0;
-        for (int l = L.core_end; l < G_NL; ++l) run_layer(l);
-    }
+    if (lp_ && !prefill_t1_now_ && loop_cd_active(active_loop_passes())) loop_cd_fill(nT);
+    loop_prompt_run(ds, b.R, nT, run_layer, pc_materialize, pending);
     // every row's final residual (the last write applied): the drafter's prompt rows
     {
         GrArgs a{N, HC, LR, (uint32_t) nT, pending ? 1u : 0u, eps_};

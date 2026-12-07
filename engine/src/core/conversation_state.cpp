@@ -113,6 +113,35 @@ bool metadata_bytes(const ConversationCheckpoint& c, size_t& total) {
         if (!add(total, n)) return false;
     return true;
 }
+
+#ifdef STRATA_GPU_METAL
+// STRATA_METAL_GDN_CKPT_F16=1 (opt-in): pack the GDN recurrent matrix S (2 MiB/slot FP32) as IEEE FP16
+// (1 MiB/slot, 10-bit mantissa) inside checkpoints and parked snapshots while keeping the 96 KiB conv1d
+// boundary history in exact FP32 (-47.8% GDN size, ~2x faster SSD spill; transparently falls back to FP32
+// if any finite value exceeds ±65504). Restore auto-detects FP32 vs FP16 by exact byte length so existing
+// FP32 spill/session files remain readable in both directions.
+bool metal_gdn_ckpt_f16_on() {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_METAL_GDN_CKPT_F16");
+        return v != nullptr && v[0] == '1';
+    }();
+    return on;
+}
+
+bool metal_session_gdn_f16_bytes(const ModelGeometry& g, const SessionState& ss, size_t& out) {
+    out = 0;
+    if (ss.gdn_alloc <= 0 || g.ssm_state_size <= 0 || g.ssm_v_heads <= 0 ||
+        g.ssm_conv_channels <= 0 || g.ssm_d_conv <= 1) return false;
+    size_t rec = 0, conv = 0, slot = 0;
+    if (!product(rec, {(uint64_t) g.ssm_state_size, (uint64_t) g.ssm_v_heads,
+                       (uint64_t) g.ssm_state_size, sizeof(uint16_t)}) ||
+        !product(conv, {(uint64_t) g.ssm_conv_channels, (uint64_t) (g.ssm_d_conv - 1), sizeof(float)}) ||
+        !add(slot, rec) || !add(slot, conv) ||
+        !product(out, {(uint64_t) ss.gdn_alloc, slot}))
+        return false;
+    return true;
+}
+#endif
 } // namespace
 
 bool conversation_state_sizes(const ModelGeometry& g, ConversationStateSizes& z, std::string& error) {
@@ -167,7 +196,14 @@ bool conversation_checkpoint_validate(const ConversationCheckpoint& c, const Ses
     ConversationStateSizes z;
     if (!checkpoint_targets(ss, g, c.ids.size(), z, error)) return false;
     const size_t layers = owned_qsa(ss);
-    if (c.gdn.size() != z.gdn || c.ple.size() != (ss.ple_hist ? z.ple : 0) ||
+    bool gdn_ok = (c.gdn.size() == z.gdn);
+#ifdef STRATA_GPU_METAL
+    if (!gdn_ok) {
+        size_t gdn_f16 = 0;
+        if (metal_session_gdn_f16_bytes(g, ss, gdn_f16) && c.gdn.size() == gdn_f16) gdn_ok = true;
+    }
+#endif
+    if (!gdn_ok || c.ple.size() != (ss.ple_hist ? z.ple : 0) ||
         c.tails.size() != layers * z.tail || c.dead.size() != layers * z.dead ||
         c.block_pos.size() != layers * z.block_pos || !image_keys(c.imgs, c.ids.size()))
         return fail(error, "invalid checkpoint running-state payload");
@@ -523,7 +559,12 @@ bool conversation_snapshot_bytes(const ConversationView& view, const SessionStat
         !product(layers, {qsa + (draft ? 1 : 0), sizeof(ConversationKv)}) ||
         !product(tails, {qsa, z.tail}) || !product(dead, {qsa, z.dead}) ||
         !product(positions, {qsa, z.block_pos})) return fail(error, "snapshot metadata byte count overflow");
-    for (size_t n : {ids, images, checkpoints, layers, tails, dead, positions, z.gdn, ss.ple_hist ? z.ple : 0})
+    size_t live_gdn = z.gdn;
+#ifdef STRATA_GPU_METAL
+    size_t gdn_f16 = 0;
+    if (metal_gdn_ckpt_f16_on() && metal_session_gdn_f16_bytes(g, ss, gdn_f16)) live_gdn = gdn_f16;
+#endif
+    for (size_t n : {ids, images, checkpoints, layers, tails, dead, positions, live_gdn, ss.ple_hist ? z.ple : 0})
         if (!add(bytes, n)) return fail(error, "snapshot byte count overflow");
     for (const auto& c : view.checkpoints)
         if (!metadata_bytes(c, bytes)) return fail(error, "checkpoint byte count overflow");
@@ -602,7 +643,7 @@ bool conversation_snapshot_save(SavedConversation& image, const ConversationView
     captured.live.ids = view.ids; captured.live.imgs = view.images;
     const auto p1 = now();
     const long cf0 = ptr ? conversation_trace::thread_minflt() : 0;
-#ifdef STRATA_WITH_LOOP
+#if defined(STRATA_WITH_LOOP) || defined(STRATA_GPU_METAL)
     captured.cvec = view.cvec; captured.loop_key = view.loop_key;
     captured.checkpoints = conversation_detail::copy_checkpoints_beating(view.checkpoints, storage);
 #else
@@ -727,7 +768,7 @@ bool conversation_snapshot_sources(SavedConversation& meta, std::vector<SessionK
     captured.geometry = geometry_key(g);
     captured.layer_lo = ss.layer_lo; captured.layer_hi = ss.layer_hi;
     captured.live.ids = view.ids; captured.live.imgs = view.images;
-#ifdef STRATA_WITH_LOOP
+#if defined(STRATA_WITH_LOOP) || defined(STRATA_GPU_METAL)
     captured.cvec = view.cvec; captured.loop_key = view.loop_key;
     captured.checkpoints = conversation_detail::copy_checkpoints_beating(view.checkpoints);
 #else
@@ -788,7 +829,7 @@ bool conversation_snapshot_validate(const SavedConversation& image, const Sessio
     // an image holds exactly one carve's running state and K/V: same layer range or nothing
     if (image.layer_lo != ss.layer_lo || image.layer_hi != ss.layer_hi)
         return fail(error, "snapshot from another session layer range");
-#ifdef STRATA_WITH_LOOP
+#if defined(STRATA_WITH_LOOP) || defined(STRATA_GPU_METAL)
     const ConversationView view{image.live.ids, image.live.imgs, image.checkpoints, image.cvec, image.loop_key};
 #else
     const ConversationView view{image.live.ids, image.live.imgs, image.checkpoints, image.cvec};
@@ -867,7 +908,7 @@ ConversationSwap conversation_snapshot_swap(ConversationSwapPlan& plan, SavedCon
         captured.geometry = geometry_key(g);
         captured.layer_lo = ss.layer_lo; captured.layer_hi = ss.layer_hi;
         captured.cvec = active.cvec;
-#ifdef STRATA_WITH_LOOP
+#if defined(STRATA_WITH_LOOP) || defined(STRATA_GPU_METAL)
         captured.loop_key = active.loop_key;
 #endif
         captured.live.ids = conversation_detail::copy_beating(active.ids);
@@ -1033,7 +1074,7 @@ SessionKvSink conversation_snapshot_make_sink(
         if (meta.geometry != geometry_key(g)) return fail(error, "incompatible runtime geometry");
         if (meta.layer_lo != ss.layer_lo || meta.layer_hi != ss.layer_hi)
             return fail(error, "snapshot from another session layer range");
-#ifdef STRATA_WITH_LOOP
+#if defined(STRATA_WITH_LOOP) || defined(STRATA_GPU_METAL)
         const ConversationView view{meta.live.ids, meta.live.imgs, meta.checkpoints, meta.cvec, meta.loop_key};
 #else
         const ConversationView view{meta.live.ids, meta.live.imgs, meta.checkpoints, meta.cvec};

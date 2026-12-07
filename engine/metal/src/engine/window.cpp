@@ -285,8 +285,8 @@ public:
     bool ready() const { return cx_ != nullptr; }
     bool streaming() const { return stream_; }
     bool kv_ssd_on() const { return kv_ssd_ != nullptr; }
-    void set_prefill_t1(bool on) { prefill_t1_now_ = on && lp_ != nullptr; }
-    bool loop_prefill_t1_cfg(int64_t& tail) const { tail = loop_prefill_tail_; return loop_prefill_t1_ && lp_ != nullptr; }
+    void set_prefill_t1(bool on) { prefill_t1_now_ = on && lp_ != nullptr && active_loop_passes() > 1; }
+    bool loop_prefill_t1_cfg(int64_t& tail) const { tail = loop_prefill_tail_; return loop_prefill_t1_ && lp_ != nullptr && active_loop_passes() > 1; }
     // --serve's conversation checkpoints: the window's running state (the GDN recurrences and conv histories, the
     // PLE history, each QSA layer's indexer tail and tail-block key); the KV and pooled keys are positional
     bool checkpoint_save(strata::core::ConversationCheckpoint& c, std::string& err);
@@ -439,10 +439,13 @@ private:
     std::vector<int>* cut_l_ = nullptr;             // encoding: the physical layer of each streaming cut
     const std::vector<int>* run_cut_l_ = nullptr;   // running: the same, read by at_cut
     bool loop_open(std::string& err);
+    void loop_ensure_m0(int rows);
     void loop_ensure_rows(int rows);
     void loop_shrink_rows();
     int loop_next_layer(int l) const;
     bool loop_core_info(int& lo, int& hi, int& passes) const;
+    void loop_cd_fill(int Tn);
+    void loop_cd_apply(std::vector<mtl::Dispatch>& ds, const mtl::Buffer& Rbuf, int ntok);
     void loop_prompt_run(std::vector<mtl::Dispatch>& ds, const mtl::Buffer& Rbuf, int nT,
                          const std::function<void(int)>& run_layer,
                          const std::function<void(int)>& materialize, bool& pending);
@@ -451,6 +454,8 @@ private:
     int loop_qi(int l) const;
     std::vector<std::pair<int, int>> gdn_slots() const;
     int loop_extra_qsa() const;   // the looped core's extra QSA slots (0 when stock)
+    int loop_gdn_slots_for(int passes) const;
+    int loop_qsa_slots_for(int passes) const;
     bool loop_tap_here(int l) const;   // DFlash2 taps: a core layer's on its last pass, the others' on pass 0
     bool loop_has(int l, int t) const;
     void loop_flags(const int32_t* tokens, int Tn, int64_t pos0);   // the dual-coda file: the rows' after-</think> flags
@@ -467,6 +472,14 @@ private:
 public:
     bool looped() const { return lp_ != nullptr; }
     bool loop_prompt_ok() const;
+    int loop_default_passes() const;
+    float loop_default_cd_omega() const;
+    bool loop_default_cd_thinking() const;
+    int32_t loop_think_start() const { return think_start_id_; }
+    int32_t loop_think_end() const { return think_end_id_; }
+    int active_loop_passes() const;
+    bool loop_cd_active(int eff_passes) const;
+    void loop_set_request(int passes, float cd_omega, bool cd_thinking);
 private:
     // ---- DFlash2 (dflash2.inc)
     struct Df2;
@@ -570,7 +583,7 @@ private:
         std::vector<float> last_norm;
         std::vector<uint8_t> think_after;
         int hp = 0, pend_fold = 0, last_T = 0;
-        bool pend_fold_t1 = false;
+        int pend_fold_passes = 0;
         int64_t adaptive_skip_pos = INT64_MAX;
         bool last_head = true;
         int32_t last_tokens[MAXT] = {};
@@ -586,8 +599,11 @@ private:
     // the start of its command buffer (one submit and wait less a round).  Nothing else reads the GDN state between
     // the two (the drafter reads the window's rows and its own caches).  STRATA_METAL_LAZY_FOLD=0: at commit.
     int pend_fold_ = 0;
-    bool pend_fold_t1_ = false; // whether the pending fold came from an adaptive T=1 (post-</think>) window
-    bool loop_adaptive_ = false; // STRATA_METAL_LOOP_ADAPTIVE=1: T=3 inside <think>, T=1 after </think>
+    int pend_fold_passes_ = 0; // active loop pass count of the window that left pend_fold_ (0 = all loaded passes)
+    int req_loop_passes_ = 0;  // per-request loop_passes override (0 = loaded default, 1..L.T)
+    float req_cd_omega_ = 0.0f; // per-request LoopCD-Hidden weight (0.0 = disabled)
+    bool req_cd_thinking_ = false; // per-request <think>-only LoopCD-Hidden gating
+    bool loop_adaptive_ = false; // STRATA_METAL_LOOP_ADAPTIVE=1: T inside <think>, T=1 after </think>
     bool adaptive_t1_ = false;   // current decode window runs at T=1 (pass 0 only)
     int64_t adaptive_skip_pos_ = INT64_MAX; // earliest KV pos where adaptive T=1 skipped pass 1..T-1
     bool loop_prefill_t1_ = false; // STRATA_METAL_LOOP_PREFILL_T1=1: T=1 prefill with pass 0 -> pass 1..T-1 state clone
@@ -617,7 +633,7 @@ private:
 #ifdef STRATA_METAL_DEV_TOOLS
     void nanscan(const std::vector<mtl::Dispatch>& ds, int Tn, const int32_t* tokens);   // tools/nanscan.inc (dev builds only)
 #endif
-    void fold(std::vector<mtl::Dispatch>& ds, int n_keep, int hp, bool only_stock_gdn = false);
+    void fold(std::vector<mtl::Dispatch>& ds, int n_keep, int hp, int max_passes = 0);
     // the encoded window per (T, head, hp_): built once, then only the positions are patched (the host's encode cost)
     struct Cached {
         std::vector<mtl::Dispatch> ds;
@@ -627,7 +643,7 @@ private:
         std::vector<int8_t> cut_role;           // 0: whole at_layer, 1: begin_layer + split plan, 2: finish_layer
         std::vector<std::pair<int, int>> qsa;   // (dispatch, kind): 0 QsaArgs n_tok = T, 1 the merge (MAXT), 2 the scores
     };
-    std::map<int, Cached> wcache_;
+    std::map<int64_t, Cached> wcache_;
     bool f16_enc_ = false;   // STRATA_METAL_F16: a decode window is being encoded (the MTP layer stays fp32)
     std::vector<std::pair<int, int>>* rec_ = nullptr;
     // ---- SSD streaming (stream.h): the dense weights in W_, the routed experts in the arena
@@ -882,19 +898,20 @@ private:
     std::vector<uint8_t> think_after_;
     int think_flag_cap_ = 0;
     int think_cvec_lo_ = 10, think_cvec_hi_ = 34;
+    int32_t think_start_id_ = 248068, think_end_id_ = 248069;
     float think_cvec_scale_ = 0.0f;
     std::string cvec_tap_path_;
     template <typename TokT>
     void think_update_flags(const TokT* tokens, int Tn, int64_t pos0) {
-        if (!think_cvec_dir_.handle && !cvec_tap_sum_.handle && !loop_adaptive_) return;
+        if (!think_cvec_dir_.handle && !cvec_tap_sum_.handle && !loop_adaptive_ && !lp_) return;
         if (Tn > think_flag_cap_) {
             if (think_flag_.handle) cx_->free(think_flag_);
             think_flag_cap_ = std::max(4096, Tn);
             think_flag_ = cx_->alloc((size_t) think_flag_cap_ * sizeof(float));
         }
         if ((size_t) max_cells_ > think_after_.size()) think_after_.assign((size_t) max_cells_, 0);
-        constexpr int32_t kThinkStart = 248068;
-        constexpr int32_t kThinkEnd = 248069;
+        const int32_t kThinkStart = think_start_id_;
+        const int32_t kThinkEnd = think_end_id_;
         bool st = (pos0 > 0 && (size_t) (pos0 - 1) < think_after_.size()) ? (think_after_[(size_t) (pos0 - 1)] != 0) : false;
         float* tf = think_flag_.as<float>();
         for (int t = 0; t < Tn; ++t) {
@@ -2291,7 +2308,8 @@ bool Window::run(int Tn, const int32_t* tokens, int64_t pos0, bool head, int32_t
     loop_flags(tokens, Tn, pos0);   // (the dual-coda loop: the rows' after-</think> flags; nothing otherwise)
     think_update_flags(tokens, Tn, pos0);
     adaptive_t1_ = false;
-    if (loop_adaptive_ && lp_ && !rows_) {
+    const int req_passes = active_loop_passes();
+    if (loop_adaptive_ && lp_ && req_passes >= 2 && !rows_) {
         if (pos0 <= adaptive_skip_pos_) adaptive_skip_pos_ = INT64_MAX;
         bool all_outside = true;
         const float* tf = think_flag_.as<float>();
@@ -2299,6 +2317,9 @@ bool Window::run(int Tn, const int32_t* tokens, int64_t pos0, bool head, int32_t
         adaptive_t1_ = all_outside || (pos0 > adaptive_skip_pos_);
         if (adaptive_t1_) adaptive_skip_pos_ = std::min(adaptive_skip_pos_, pos0);
     }
+    const int eff_passes = (lp_ && !adaptive_t1_) ? req_passes : 1;
+    const bool cd_active = !rows_ && loop_cd_active(eff_passes);
+    if (cd_active) loop_cd_fill(Tn);
     const double t0 = now_ms();
     // ---- the embeddings (CPU dequant of the token rows straight into the shared buffer), broadcast to the streams
     const gguf::Tensor& te = T("token_embd.weight");
@@ -2332,19 +2353,20 @@ bool Window::run(int Tn, const int32_t* tokens, int64_t pos0, bool head, int32_t
     kv_pos0_ = pos0;
     kv_sel_ = sel;
     if (kv_ssd_ && !rows_) {
-        const int nq = (lp_ && !adaptive_t1_) ? (int) kq_.size() : (G_NL / G_QI);
+        const int nq = loop_qsa_slots_for(eff_passes);
         for (int qi = 0; qi < nq; ++qi)
             kv_ssd_->prepare_write(qi, pos0, Tn, kv_wmap_.as<int32_t>() + (size_t) qi * MAXT);
     }
-    const bool fold_t1 = pend_fold_ > 0 && pend_fold_t1_;
+    const int fold_passes = pend_fold_ > 0 ? pend_fold_passes_ : 0;
     const int base_key = rows_ ? 1000000 + Tn * 2 + (sel ? 1 : 0) + (int) (pend_fold_ * 100)
                                : (((((Tn * 2 + (head ? 1 : 0)) * 2 + hp_) * (MAXT + 1)) + pend_fold_) * 2 + (sel ? 1 : 0)) * 2 +
                                      (mrope_on() ? 1 : 0);
-    const int key = rows_ ? base_key : ((base_key * 2 + (adaptive_t1_ ? 1 : 0)) * 2 + (fold_t1 ? 1 : 0));
+    const int64_t key = rows_ ? (int64_t) base_key
+                              : ((((int64_t) base_key * 16 + eff_passes) * 16 + fold_passes) * 2 + (cd_active ? 1 : 0));
     mrope_sync(pos0, Tn);
     const int fold_n = pend_fold_;
     pend_fold_ = 0;
-    pend_fold_t1_ = false;
+    pend_fold_passes_ = 0;
     win_head_ = head;
     auto hit = wcache_.find(key);
     if (hit != wcache_.end()) {
@@ -2391,7 +2413,7 @@ bool Window::run(int Tn, const int32_t* tokens, int64_t pos0, bool head, int32_t
     cut_l_ = (stream_ && (lp_ || split_moe_)) || kv_ssd_ ? &cw.cut_l : nullptr;
     std::vector<mtl::Dispatch>& ds = cw.ds;
     nb_ = false;
-    if (fold_n > 0) fold(ds, fold_n, 1 - hp_, fold_t1);   // the last window's commit (hp_ already turned)
+    if (fold_n > 0) fold(ds, fold_n, 1 - hp_, fold_passes);   // the last window's commit (hp_ already turned)
     if (ple_on_) {
         xprep(ds, emb_, XE_, N);
         gemv(ds, T("blk.1.ple_key.weight"), XE_, pkey_, G_HCD, Tn);
@@ -3057,10 +3079,11 @@ bool Window::finish(int Tn, const int32_t* tokens, int64_t pos0, bool head, int3
     return true;
 }
 
-void Window::fold(std::vector<mtl::Dispatch>& ds, int n_keep, int hp, bool only_stock_gdn) {
+void Window::fold(std::vector<mtl::Dispatch>& ds, int n_keep, int hp, int max_passes) {
     const size_t off = 0;
+    const int gdn_limit = (max_passes > 0) ? loop_gdn_slots_for(max_passes) : (int) gst_.size();
     for (const auto& [gi, l] : gdn_slots()) {   // (the looped core's extra-pass slots run their layer's weights)
-        if (only_stock_gdn && gi >= G_NGDN) continue;
+        if (gi >= gdn_limit) continue;
         const std::string b = "blk." + std::to_string(l) + ".";
         const size_t o_qkv = ((size_t) gi * MAXT + off) * G_CONV * 4, o_ab = ((size_t) gi * MAXT + off) * G_HV * 4,
                      o_z = ((size_t) gi * MAXT + off) * G_ZV * 4;
@@ -3094,7 +3117,7 @@ void Window::swap_state(SeqSet& o) {
     ple_hist_.swap(o.ple_hist);
     last_norm_.swap(o.last_norm);
     think_after_.swap(o.think_after);
-    std::swap(hp_, o.hp); std::swap(pend_fold_, o.pend_fold); std::swap(pend_fold_t1_, o.pend_fold_t1);
+    std::swap(hp_, o.hp); std::swap(pend_fold_, o.pend_fold); std::swap(pend_fold_passes_, o.pend_fold_passes);
     std::swap(adaptive_skip_pos_, o.adaptive_skip_pos);
     std::swap(last_T_, o.last_T); std::swap(last_head_, o.last_head);
     for (int t = 0; t < MAXT; ++t) std::swap(last_tokens_[t], o.last_tokens[t]);
@@ -3332,28 +3355,78 @@ bool Window::checkpoint_save(strata::core::ConversationCheckpoint& c, std::strin
     if (pend_fold_ > 0) {   // the last commit's fold first: the checkpoint is the state after it
         std::vector<mtl::Dispatch> ds;
         nb_ = false;
-        fold(ds, pend_fold_, 1 - hp_, pend_fold_t1_);
+        fold(ds, pend_fold_, 1 - hp_, pend_fold_passes_);
         cx_->run_graph(ds);
         pend_fold_ = 0;
-        pend_fold_t1_ = false;
+        pend_fold_passes_ = 0;
     }
     // The checkpoint is the shared contract (core/conversation_state.cpp's conversation_state_sizes), the one the CUDA indexer
     // keeps: the raw tail is idx_block - 1 = 3 rows a layer and block_pos is a scratch int32 a layer.  This window's ring has
     // 4 rows (slot = cell % 4), but row 3 is written by the cell that completes the block before it is read, so it never
     // has to survive a checkpoint: rows 0..2 are the whole state (the means are identical, qsa.metal qsa_prep).
-    const size_t gs = GST_B, hs = HIST_B, ts = 3 * 4 * G_ID, dsz = DEAD_B;
-    c.gdn.resize(gst_.size() * (gs + hs));
+    const size_t gs = GST_B, gs_f16 = GST_B / 2, hs = HIST_B, ts = 3 * 4 * G_ID, dsz = DEAD_B;
+    static const bool f16_ckpt = [] {
+        const char* v = std::getenv("STRATA_METAL_GDN_CKPT_F16");
+        return v != nullptr && v[0] == '1';
+    }();
+    static bool f16_logged = false;
+    if (f16_ckpt && !f16_logged) {
+        f16_logged = true;
+        std::fprintf(stderr, "strata metal: STRATA_METAL_GDN_CKPT_F16=1 (GDN checkpoint %.1f MiB -> %.1f MiB, %zu slots)\n",
+                     (double) (gst_.size() * (gs + hs)) / (1024.0 * 1024.0),
+                     (double) (gst_.size() * (gs_f16 + hs)) / (1024.0 * 1024.0), gst_.size());
+    }
     size_t sbad = 0;
-    for (size_t i = 0; i < gst_.size(); ++i) {
-        uint8_t* d8 = c.gdn.data() + i * (gs + hs);
-        std::memcpy(d8, gst_[i].ptr, gs);
-        std::memcpy(d8 + gs, ghist_[hp_][i].ptr, hs);
-        // Never persist a non-finite word.  The record is restored wholesale - by this session's recovery path and
-        // by the next session's cold start - so one saved NaN re-poisons every later run from a state that looks
-        // clean.  Zero is the neutral value for both the scan state and the conv history.
-        uint32_t* w = (uint32_t*) d8;
-        for (size_t k = 0; k < (gs + hs) / 4; ++k)
-            if ((w[k] & 0x7F800000u) == 0x7F800000u) { w[k] = 0u; ++sbad; }
+    bool use_f16 = f16_ckpt;
+    if (use_f16) {
+        const size_t slot_b = gs_f16 + hs;
+        c.gdn.resize(gst_.size() * slot_b);
+        const size_t sw = gs / 4, hwc = hs / 4;
+        bool overflow = false;
+        for (size_t i = 0; i < gst_.size() && !overflow; ++i) {
+            uint8_t* d8 = c.gdn.data() + i * slot_b;
+            const float* src = (const float*) gst_[i].ptr;
+            const uint32_t* usrc = (const uint32_t*) gst_[i].ptr;
+            __fp16* dst = (__fp16*) d8;
+            uint32_t any_bad = 0;
+            for (size_t k = 0; k < sw; ++k) {
+                const uint32_t u = usrc[k];
+                const uint32_t is_bad = ((u & 0x7F800000u) == 0x7F800000u) ? 1u : 0u;
+                any_bad |= is_bad;
+                const float v = is_bad ? 0.0f : src[k];
+                if (__builtin_expect(std::fabs(v) > 65504.0f, 0)) { overflow = true; break; }
+                dst[k] = (__fp16) v;
+            }
+            if (overflow) break;
+            if (__builtin_expect(any_bad != 0, 0)) {
+                for (size_t k = 0; k < sw; ++k)
+                    if ((usrc[k] & 0x7F800000u) == 0x7F800000u) ++sbad;
+            }
+            std::memcpy(d8 + gs_f16, ghist_[hp_][i].ptr, hs);
+            uint32_t* hw = (uint32_t*) (d8 + gs_f16);
+            for (size_t k = 0; k < hwc; ++k)
+                if ((hw[k] & 0x7F800000u) == 0x7F800000u) { hw[k] = 0u; ++sbad; }
+        }
+        if (overflow) {
+            std::fprintf(stderr, "strata metal: STRATA_METAL_GDN_CKPT_F16: |S| > 65504, falling back to exact FP32 for %zu tokens\n",
+                         c.ids.size());
+            sbad = 0;
+            use_f16 = false;
+        }
+    }
+    if (!use_f16) {
+        c.gdn.resize(gst_.size() * (gs + hs));
+        for (size_t i = 0; i < gst_.size(); ++i) {
+            uint8_t* d8 = c.gdn.data() + i * (gs + hs);
+            std::memcpy(d8, gst_[i].ptr, gs);
+            std::memcpy(d8 + gs, ghist_[hp_][i].ptr, hs);
+            // Never persist a non-finite word.  The record is restored wholesale - by this session's recovery path and
+            // by the next session's cold start - so one saved NaN re-poisons every later run from a state that looks
+            // clean.  Zero is the neutral value for both the scan state and the conv history.
+            uint32_t* w = (uint32_t*) d8;
+            for (size_t k = 0; k < (gs + hs) / 4; ++k)
+                if ((w[k] & 0x7F800000u) == 0x7F800000u) { w[k] = 0u; ++sbad; }
+        }
     }
     if (sbad)
         std::fprintf(stderr, "strata metal: #879 save, %zu tokens: dropped %zu non-finite words instead of persisting them\n",
@@ -3371,7 +3444,7 @@ bool Window::checkpoint_save(strata::core::ConversationCheckpoint& c, std::strin
 
 void Window::reset() {
     pend_fold_ = 0;
-    pend_fold_t1_ = false;
+    pend_fold_passes_ = 0;
     adaptive_t1_ = false;
     adaptive_skip_pos_ = INT64_MAX;
     last_T_ = 0;
@@ -3394,24 +3467,26 @@ void Window::reset() {
 }
 
 bool Window::checkpoint_restore(const strata::core::ConversationCheckpoint& c, std::string& err) {
-    const size_t gs = GST_B, hs = HIST_B, ts = 3 * 4 * G_ID, tsw = TAIL_B, dsz = DEAD_B;
-    if (c.gdn.size() != gst_.size() * (gs + hs) || c.ple.size() != (size_t) PLEH_B ||
+    const size_t gs = GST_B, gs_f16 = GST_B / 2, hs = HIST_B, ts = 3 * 4 * G_ID, tsw = TAIL_B, dsz = DEAD_B;
+    const bool is_fp32 = c.gdn.size() == gst_.size() * (gs + hs);
+    const bool is_f16 = !is_fp32 && c.gdn.size() == gst_.size() * (gs_f16 + hs);
+    if ((!is_fp32 && !is_f16) || c.ple.size() != (size_t) PLEH_B ||
         (c.tails.size() != tail_.size() * ts && c.tails.size() != tail_.size() * tsw) || c.dead.size() != dead_.size() * dsz) {
         err = "metal window: the checkpoint is not this engine's (sizes differ)";
         return false;
     }
     pend_fold_ = 0;   // the restored state replaces whatever was pending
-    pend_fold_t1_ = false;
+    pend_fold_passes_ = 0;
     adaptive_t1_ = false;
     adaptive_skip_pos_ = INT64_MAX;
     last_T_ = 0;
-    if (think_cvec_dir_.handle || cvec_tap_sum_.handle || loop_adaptive_) {
+    if (think_cvec_dir_.handle || cvec_tap_sum_.handle || loop_adaptive_ || lp_) {
         if ((size_t) max_cells_ > think_after_.size()) think_after_.assign((size_t) max_cells_, 0);
         bool st = false;
         const size_t n_ids = std::min<size_t>(c.ids.size(), think_after_.size());
         for (size_t i = 0; i < n_ids; ++i) {
-            if (c.ids[i] == 248068) st = true;
-            else if (c.ids[i] == 248069) st = false;
+            if (c.ids[i] == think_start_id_) st = true;
+            else if (c.ids[i] == think_end_id_) st = false;
             think_after_[i] = st ? 1u : 0u;
         }
     }
@@ -3424,18 +3499,46 @@ bool Window::checkpoint_restore(const strata::core::ConversationCheckpoint& c, s
     // recurrence and neither is reachable from a healthy state.  Restore only, so it is off the hot path.
     const size_t sw = gs / 4, hwc = hs / 4;
     size_t bad = 0, badl = 0;
-    for (size_t i = 0; i < gst_.size(); ++i) {
-        const uint8_t* s8 = c.gdn.data() + i * (gs + hs);
-        std::memcpy(gst_[i].ptr, s8, gs);
-        std::memcpy(ghist_[hp_][i].ptr, s8 + gs, hs);
-        uint32_t* st = (uint32_t*) gst_[i].ptr;
-        uint32_t* hw = (uint32_t*) ghist_[hp_][i].ptr;
-        size_t here = 0;
-        for (size_t k = 0; k < sw; ++k)
-            if ((((const uint32_t*) s8)[k] & 0x7F800000u) == 0x7F800000u) { st[k] = 0u; ++here; }
-        for (size_t k = 0; k < hwc; ++k)
-            if ((((const uint32_t*) (s8 + gs))[k] & 0x7F800000u) == 0x7F800000u) { hw[k] = 0u; ++here; }
-        if (here) { bad += here; ++badl; }
+    if (is_f16) {
+        const size_t slot_b = gs_f16 + hs;
+        for (size_t i = 0; i < gst_.size(); ++i) {
+            const uint8_t* s8 = c.gdn.data() + i * slot_b;
+            const uint16_t* s16 = (const uint16_t*) s8;
+            const __fp16* h16 = (const __fp16*) s8;
+            float* st = (float*) gst_[i].ptr;
+            uint32_t any_bad = 0;
+            for (size_t k = 0; k < sw; ++k) {
+                const uint16_t b = s16[k];
+                const uint32_t is_bad = ((b & 0x7C00u) == 0x7C00u) ? 1u : 0u;
+                any_bad |= is_bad;
+                st[k] = is_bad ? 0.0f : (float) h16[k];
+            }
+            size_t here = 0;
+            if (__builtin_expect(any_bad != 0, 0)) {
+                for (size_t k = 0; k < sw; ++k)
+                    if ((s16[k] & 0x7C00u) == 0x7C00u) ++here;
+            }
+            std::memcpy(ghist_[hp_][i].ptr, s8 + gs_f16, hs);
+            uint32_t* hw = (uint32_t*) ghist_[hp_][i].ptr;
+            const uint32_t* hsrc = (const uint32_t*) (s8 + gs_f16);
+            for (size_t k = 0; k < hwc; ++k)
+                if ((hsrc[k] & 0x7F800000u) == 0x7F800000u) { hw[k] = 0u; ++here; }
+            if (here) { bad += here; ++badl; }
+        }
+    } else {
+        for (size_t i = 0; i < gst_.size(); ++i) {
+            const uint8_t* s8 = c.gdn.data() + i * (gs + hs);
+            std::memcpy(gst_[i].ptr, s8, gs);
+            std::memcpy(ghist_[hp_][i].ptr, s8 + gs, hs);
+            uint32_t* st = (uint32_t*) gst_[i].ptr;
+            uint32_t* hw = (uint32_t*) ghist_[hp_][i].ptr;
+            size_t here = 0;
+            for (size_t k = 0; k < sw; ++k)
+                if ((((const uint32_t*) s8)[k] & 0x7F800000u) == 0x7F800000u) { st[k] = 0u; ++here; }
+            for (size_t k = 0; k < hwc; ++k)
+                if ((((const uint32_t*) (s8 + gs))[k] & 0x7F800000u) == 0x7F800000u) { hw[k] = 0u; ++here; }
+            if (here) { bad += here; ++badl; }
+        }
     }
     if (bad)
         std::fprintf(stderr, "strata metal: #879 restore, %zu tokens: cleared %zu non-finite words from the state and "
@@ -3460,13 +3563,14 @@ bool Window::commit(int n_keep, std::string& err) {
         static const bool lazy = !(std::getenv("STRATA_METAL_LAZY_FOLD") && std::string(std::getenv("STRATA_METAL_LAZY_FOLD")) == "0");
         int nf = n_keep;
         if (nf > 0) {
+            const int cur_passes = adaptive_t1_ ? 1 : active_loop_passes();
             if (lazy) {
                 pend_fold_ = nf;   // folded at the start of the next window (from the history parity before the turn)
-                pend_fold_t1_ = adaptive_t1_;
+                pend_fold_passes_ = cur_passes;
             } else {
                 std::vector<mtl::Dispatch> ds;
                 nb_ = false;
-                fold(ds, nf, hp_, adaptive_t1_);
+                fold(ds, nf, hp_, cur_passes);
                 cx_->run_graph(ds);
             }
             hp_ = 1 - hp_;
@@ -4214,13 +4318,14 @@ bool Window::prompt_chunk(const int32_t* tokens, int Tn, int64_t pos0, std::stri
     think_update_flags(tokens, Tn, pos0);
     adaptive_t1_ = false;
     if (pos0 <= adaptive_skip_pos_) adaptive_skip_pos_ = INT64_MAX;
+    if (lp_ && !prefill_t1_now_ && loop_cd_active(active_loop_passes())) loop_cd_fill(Tn);
     if (pend_fold_ > 0) {   // the last decode window's commit, still pending
         std::vector<mtl::Dispatch> fd;
         nb_ = false;
-        fold(fd, pend_fold_, 1 - hp_, pend_fold_t1_);
+        fold(fd, pend_fold_, 1 - hp_, pend_fold_passes_);
         cx_->run_graph(fd);
         pend_fold_ = 0;
-        pend_fold_t1_ = false;
+        pend_fold_passes_ = 0;
     }
     const int T = Tn;
     const double t_host0 = now_ms();
@@ -4954,6 +5059,15 @@ void window_stream_on_request_end() {
 }
 int64_t window_adaptive_skip_pos() {
     return g_the_window ? g_the_window->adaptive_skip_pos() : INT64_MAX;
+}
+bool window_loop_loaded() { return g_the_window && g_the_window->looped(); }
+int window_loop_default_passes() { return g_the_window ? g_the_window->loop_default_passes() : 1; }
+float window_loop_default_cd_omega() { return g_the_window ? g_the_window->loop_default_cd_omega() : 0.0f; }
+bool window_loop_default_cd_thinking() { return g_the_window && g_the_window->loop_default_cd_thinking(); }
+int32_t window_loop_think_start() { return g_the_window ? g_the_window->loop_think_start() : 248068; }
+int32_t window_loop_think_end() { return g_the_window ? g_the_window->loop_think_end() : 248069; }
+void window_loop_set_request(int passes, float cd_omega, bool cd_thinking) {
+    if (g_the_window) g_the_window->loop_set_request(passes, cd_omega, cd_thinking);
 }
 bool window_init(void* w, const strata::core::ModelGeometry& g, strata::core::SessionState& ss, int max_t, int64_t max_cells,
                  int64_t* n_vocab, std::string& err) {

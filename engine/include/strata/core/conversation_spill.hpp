@@ -276,7 +276,7 @@ public:
         std::filesystem::path file;
         uint64_t bytes = 0;
         bool cvec = false;
-#ifdef STRATA_WITH_LOOP
+#if defined(STRATA_WITH_LOOP) || defined(STRATA_GPU_METAL)
         uint64_t loop_key = 0;
 #endif
         uint64_t used = 0;                               // last use (written, matched-and-read): the least recently used goes first
@@ -348,7 +348,7 @@ public:
         }
         Entry e;
         if (ok) {
-#ifdef STRATA_WITH_LOOP
+#if defined(STRATA_WITH_LOOP) || defined(STRATA_GPU_METAL)
             e.serial = serial; e.file = f; e.bytes = written; e.cvec = image.cvec; e.loop_key = image.loop_key;
 #else
             e.serial = serial; e.file = f; e.bytes = written; e.cvec = image.cvec;
@@ -412,7 +412,7 @@ public:
         }
         Entry e;
         if (ok) {
-#ifdef STRATA_WITH_LOOP
+#if defined(STRATA_WITH_LOOP) || defined(STRATA_GPU_METAL)
             e.serial = serial; e.file = f; e.bytes = written; e.cvec = meta.cvec; e.loop_key = meta.loop_key;
 #else
             e.serial = serial; e.file = f; e.bytes = written; e.cvec = meta.cvec;
@@ -446,7 +446,7 @@ public:
     /// The entry and the prefix it gives `prompt`, by the RAM cache's rule (ConversationCache::best): its live state or a
     /// checkpoint, same pictures, same steering; ties prefer the newest.  Reach it by `serial` (find / take_serial).
     template <class Token>
-#ifdef STRATA_WITH_LOOP
+#if defined(STRATA_WITH_LOOP) || defined(STRATA_GPU_METAL)
     ConversationCache::Match best(const std::vector<Token>& prompt, const std::vector<ConversationImageKey>& images,
                                   bool cvec, uint64_t loop_key = 0) const {
 #else
@@ -456,7 +456,7 @@ public:
         ConversationCache::Match m;
         for (size_t i = entries_.size(); i-- > 0;) {
             const Entry& e = entries_[i];
-#ifdef STRATA_WITH_LOOP
+#if defined(STRATA_WITH_LOOP) || defined(STRATA_GPU_METAL)
             if (e.cvec != cvec || e.loop_key != loop_key) continue;
 #else
             if (e.cvec != cvec) continue;
@@ -577,7 +577,7 @@ public:
     /// A snapshot of the same conversation is being parked, grown past these tokens: deletes the entries (file and index file)
     /// whose live tokens are a prefix of `image_live` (same steering and pictures) - they would never be read again.  Returns the
     /// token counts of the deleted entries.
-#ifdef STRATA_WITH_LOOP
+#if defined(STRATA_WITH_LOOP) || defined(STRATA_GPU_METAL)
     std::vector<size_t> drop_superseded(const std::vector<int32_t>& ids, const std::vector<ConversationImageKey>& imgs,
                                         bool cvec, uint64_t loop_key = 0) {
 #else
@@ -587,7 +587,7 @@ public:
         image_live.live.ids = ids;
         image_live.live.imgs = imgs;
         image_live.cvec = cvec;
-#ifdef STRATA_WITH_LOOP
+#if defined(STRATA_WITH_LOOP) || defined(STRATA_GPU_METAL)
         image_live.loop_key = loop_key;
 #endif
         std::lock_guard<std::mutex> lk(mu_);
@@ -630,7 +630,7 @@ private:
     /// `e` is a prefix (equal or shorter) of `image`'s live tokens, same steering and pictures: `image` serves every resume `e` could
     static bool superseded_by(const Entry& e, const SavedConversation& image) {
         const size_t n = e.live.ids.size();
-#ifdef STRATA_WITH_LOOP
+#if defined(STRATA_WITH_LOOP) || defined(STRATA_GPU_METAL)
         if (n == 0 || e.cvec != image.cvec || e.loop_key != image.loop_key || n > image.live.ids.size() ||
 #else
         if (n == 0 || e.cvec != image.cvec || n > image.live.ids.size() ||
@@ -655,13 +655,13 @@ private:
         for (const auto& k : c.imgs) { put_pod(b, k.start); put_pod(b, k.hash); }
     }
     static bool meta_write(const std::filesystem::path& f, const Entry& e, const SessionFileIdentity& id) {
-#ifdef STRATA_WITH_LOOP
+#if defined(STRATA_WITH_LOOP) || defined(STRATA_GPU_METAL)
         std::string b = e.loop_key != 0 ? "SPM2" : "SPM1";
 #else
         std::string b = "SPM1";
 #endif
         put_pod(b, id.model); put_pod(b, id.config);
-#ifdef STRATA_WITH_LOOP
+#if defined(STRATA_WITH_LOOP) || defined(STRATA_GPU_METAL)
         put_pod(b, (uint8_t) e.cvec);
         if (e.loop_key != 0) put_pod(b, e.loop_key);
         put_pod(b, e.bytes);
@@ -734,7 +734,7 @@ private:
                     std::fclose(fp);
                 } else good = false;
                 Rd r{b};
-#ifdef STRATA_WITH_LOOP
+#if defined(STRATA_WITH_LOOP) || defined(STRATA_GPU_METAL)
                 const bool is_v2 = b.size() >= 4 && b.compare(0, 4, "SPM2") == 0;
                 good = good && (is_v2 || (b.size() >= 4 && b.compare(0, 4, "SPM1") == 0));
 #else
@@ -744,7 +744,7 @@ private:
                     r.at = 4;
                     const uint64_t model = r.pod<uint64_t>(), config = r.pod<uint64_t>();
                     f.e.cvec = r.pod<uint8_t>() != 0;
-#ifdef STRATA_WITH_LOOP
+#if defined(STRATA_WITH_LOOP) || defined(STRATA_GPU_METAL)
                     f.e.loop_key = is_v2 ? r.pod<uint64_t>() : 0;
 #endif
                     f.e.bytes = r.pod<uint64_t>();
@@ -801,14 +801,14 @@ private:
 /// steering): for the images the background writer still holds in RAM.  {tokens, live}; tokens 0 = none.
 template <class Token>
 std::pair<int64_t, bool> conversation_image_prefix(const SavedConversation& s, const std::vector<Token>& prompt,
-#ifdef STRATA_WITH_LOOP
+#if defined(STRATA_WITH_LOOP) || defined(STRATA_GPU_METAL)
                                                    const std::vector<ConversationImageKey>& images, bool cvec,
                                                    uint64_t loop_key = 0) {
 #else
                                                    const std::vector<ConversationImageKey>& images, bool cvec) {
 #endif
     std::pair<int64_t, bool> m{0, false};
-#ifdef STRATA_WITH_LOOP
+#if defined(STRATA_WITH_LOOP) || defined(STRATA_GPU_METAL)
     if (s.cvec != cvec || s.loop_key != loop_key) return m;
 #else
     if (s.cvec != cvec) return m;

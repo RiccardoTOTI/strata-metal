@@ -6418,9 +6418,9 @@ class Service:
         info = getattr(self.engine, "info", None) or {}
         loaded = int(info.get("loop_passes") or 0)
         if loaded >= 2:
-            if lp not in (1, loaded):
+            if not (1 <= lp <= loaded):
                 raise ValueError(
-                    f"loop_passes: expected 1 (stock single-pass) or {loaded} (loaded --loop-passes), got {lp}")
+                    f"loop_passes: expected 1..{loaded} (loaded --loop-passes), got {lp}")
         elif not isinstance(self.engine, MockEngine) or "loop_passes" in info:
             if lp != 1:
                 raise ValueError(

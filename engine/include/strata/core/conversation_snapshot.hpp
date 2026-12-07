@@ -132,7 +132,7 @@ struct ConversationView {
     const std::vector<ConversationImageKey>& images;
     const std::vector<ConversationCheckpoint>& checkpoints;
     bool cvec;
-#ifdef STRATA_WITH_LOOP
+#if defined(STRATA_WITH_LOOP) || defined(STRATA_GPU_METAL)
     uint64_t loop_key = 0;
 #endif
 };

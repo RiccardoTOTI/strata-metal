@@ -12,7 +12,7 @@ METAL_CPP_SHA256="4df3c078b9aadcb516212e9cb03004cbc5ce9a3e9c068fa3144d021db585a3
 GGUF_SHARD1_URL="https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/main/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf"
 PLE_Q4_URL="https://huggingface.co/strata-engine/Qwen4-35B-A3B-Strata/resolve/main/Qwen4-35B-A3B-PLE-Q4.gguf"
 LOOP_ADAPTER_URL="https://huggingface.co/sliderforthewin/Looped-Qwen4-35B-A3B/resolve/main/mlx/default_t3/loop_adapter_mlx.safetensors"
-LOOP_ADAPTER_SHA256="524a79685d138a227196895d7d5aa833886bf2ea7042409305940ad2115f220a"
+LOOP_ADAPTER_SHA256="48a982575a45f3da3a5afb3845418cf8ba154d68e696b377ee6262486d498d66"
 CVEC_URL="https://huggingface.co/alesha-pro/Qwen4-35B-A3B-GSQ-RCO-Uncensored-GGUF/resolve/main/qwen4-35b-a3b-cvec-nht.gguf"
 CVEC_SHA256="71a74c303acf736f3b8c04938e124d55dc50465afdefa0a04d90c9c752121c55"
 
