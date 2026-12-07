@@ -5907,6 +5907,8 @@ int main(int argc, char** argv) {
                 if (const strata::MetaValue* v = model_gguf.get(p + "rope.scaling.factor")) gguf_rope_factor = v->num();
                 if (const strata::MetaValue* v = model_gguf.get(p + "rope.scaling.original_context_length"))
                     gguf_rope_orig_ctx = v->num();
+                else if (const strata::MetaValue* v = model_gguf.get(p + "context_length"))
+                    gguf_rope_orig_ctx = v->num();
                 // The PLE hash constants (multipliers, head sizes, head offsets) when the file carries them; the artifact's
                 // own values stay the default for a file that does not.
                 {
@@ -14524,8 +14526,11 @@ int main(int argc, char** argv) {
                     const bool kv_k4 = ek4 && (std::atoi(ek4) != 0);
                     const char* ev4 = std::getenv("STRATA_METAL_KV_V4");
                     const bool kv_v4 = !kv_k4 && (ev4 ? (std::atoi(ev4) != 0) : (o.max_context >= 200000));
+                    const char* ei16 = std::getenv("STRATA_METAL_IDX_FP16");
+                    const bool idx_f16 = ei16 && (std::atoi(ei16) != 0);
                     c.switches.push_back({"metal_kv_k4", kv_k4 ? 1 : 0});
                     c.switches.push_back({"metal_kv_v4", kv_v4 ? 1 : 0});
+                    c.switches.push_back({"metal_idx_f16", idx_f16 ? 1 : 0});
                     if (!o.loop_adapter.empty() && o.loop_passes > 1) {
                         c.switches.push_back({"metal_loop_passes", o.loop_passes});
                         c.switches.push_back({"metal_loop_coda_compact", o.loop_coda == "compact" ? 1 : 0});

@@ -28,9 +28,10 @@ inline MslLib lib_core(bool f16, const std::string& kq) {
             geo::prelude() + (f16 ? std::string("#define STRATA_METAL_F16 1\n") : std::string()) + kq};
 }
 inline MslLib lib_gdn() { return {{"gdn.metal"}, kNoQuantHeader}; }
-inline MslLib lib_qsa(bool kv_v4 = false, bool kv_k4 = false) {
+inline MslLib lib_qsa(bool kv_v4 = false, bool kv_k4 = false, bool idx_f16 = false) {
     const std::string kv = kv_k4 ? "#define STRATA_KV_K4 1\n" : (kv_v4 ? "#define STRATA_KV_V4 1\n" : "");
-    return {{"qsa.metal", "qsa2.metal"}, geo::prelude() + kNoQuantHeader + kv};
+    const std::string idx = idx_f16 ? "#define STRATA_IDX_F16 1\n" : "";
+    return {{"qsa.metal", "qsa2.metal"}, geo::prelude() + kNoQuantHeader + kv + idx};
 }
 inline MslLib lib_sample() { return {{"sample.metal"}, kNoQuantHeader}; }
 inline MslLib lib_ple(const std::string& engine_dir) { return {{engine_dir + "/ple.metal"}, kNoQuantHeader}; }
@@ -48,9 +49,10 @@ inline MslLib lib_prompt(const std::string& kq) {
     return {{"quant.metal", "units.metal", "mma.metal", "dense_mm.metal", "moe_mm.metal", "gr.metal", "gemv.metal", "prompt.metal"}, geo::prelude() + kq};
 }
 inline MslLib lib_prompt_gdn() { return {{"gdn.metal", "gdn_prompt.metal"}, kNoQuantHeader}; }
-inline MslLib lib_prompt_qsa(bool kv_v4 = false, bool kv_k4 = false) {
+inline MslLib lib_prompt_qsa(bool kv_v4 = false, bool kv_k4 = false, bool idx_f16 = false) {
     const std::string kv = kv_k4 ? "#define STRATA_KV_K4 1\n" : (kv_v4 ? "#define STRATA_KV_V4 1\n" : "");
-    return {{"qsa.metal", "qsa_prompt.metal"}, geo::prelude() + kNoQuantHeader + kv};
+    const std::string idx = idx_f16 ? "#define STRATA_IDX_F16 1\n" : "";
+    return {{"qsa.metal", "qsa_prompt.metal"}, geo::prelude() + kNoQuantHeader + kv + idx};
 }
 // the .strata experts of a prompt chunk on the matrix units: an MPP kernel (macOS 26); compiled only in pc_setup behind b.k4, like lib_prompt
 inline MslLib lib_q4m_mm() { return {{"sk_codes.metal", "q4m_moe.metal", "q4m_mm.metal"}, ""}; }

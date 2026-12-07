@@ -797,6 +797,14 @@ int64_t qsa_kv_resident_min() {
 uint64_t qsa_kv_host_bytes() { return g_kv_host_bytes; }
 
 uint64_t qsa_state_bytes(const ModelGeometry& g, int64_t max_cells, bool with_rope, int64_t ring_cells) {
+#if defined(STRATA_GPU_METAL)
+    // On Metal, Window owns all QSA K/V, pooled indexer keys, and RoPE tables (bound via Window::bind_session/bind_draft).
+    // Skipping the unused CUDA-side FP16 K/V pools avoids 6-44 GiB of dead MTLBuffer allocations at 256K-1M context.
+    (void) max_cells; (void) with_rope; (void) ring_cells;
+    const QsaShapes s = qsa_shapes(g);
+    uint64_t n = 16 + strata::kernels::qsa_step_bytes() + 16 + (uint64_t) s.n_head * 4;
+    return align_up16(n) + 256;
+#else
     const QsaShapes s = qsa_shapes(g);
     const KvPlan p = kv_plan(s, max_cells, ring_cells);
     uint64_t n = 0;
@@ -813,10 +821,35 @@ uint64_t qsa_state_bytes(const ModelGeometry& g, int64_t max_cells, bool with_ro
     n += strata::kernels::qsa_step_bytes() + 16;                               // counts and aligned attention status
     n += (uint64_t) s.n_head * 4;                                              // pos_dev
     return align_up16(n) + 256;
+#endif
 }
 
 uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, QsaState& st,
                         const QsaState* share_rope, int64_t ring_cells) {
+#if defined(STRATA_GPU_METAL)
+    (void) share_rope;
+    const QsaShapes s = qsa_shapes(g);
+    const KvPlan p = kv_plan(s, max_cells, ring_cells);
+    Cursor c{(uint8_t*) base};
+    st = QsaState{};
+    st.kv_mode = 0;
+    st.n_slots = p.slots;
+    st.n_pages = p.pages;
+    st.max_cells = max_cells;
+    st.idx_pooled_rows = p.pooled_rows;
+    st.idx_block_pos = c.take<int32_t>(1);
+    st.step = c.take<int32_t>((uint64_t) strata::kernels::kStepCount);
+    st.attention_status = c.take<int32_t>(1);
+    st.pos_dev = c.take<int32_t>((uint64_t) s.n_head);
+    if (strata::core::host_alloc_guarded((void**) &st.host_step, strata::kernels::qsa_step_bytes() + sizeof(int32_t),
+                      cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess ||
+        strata::core::host_alloc_guarded((void**) &st.host_pos, (size_t) s.n_head * 4, cudaHostAllocMapped | cudaHostAllocPortable) !=
+            cudaSuccess) {
+        return 0;
+    }
+    st.host_step[strata::kernels::kStepCount] = 0;
+    return c.used;
+#else
     const QsaShapes s = qsa_shapes(g);
     const KvPlan p = kv_plan(s, max_cells, ring_cells);
     const int64_t pages = p.pages;
@@ -996,9 +1029,14 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
     }
     cudaDeviceSynchronize();
     return c.used;
+#endif
 }
 
 void qsa_state_zero(const QsaState& st, const ModelGeometry& g, void* stream) {
+#if defined(STRATA_GPU_METAL)
+    (void) st; (void) g; (void) stream;
+    return;
+#endif
     const QsaShapes s = qsa_shapes(g);
     cudaStream_t cs = (cudaStream_t) stream;
     // an elastic state zeroes what is mapped (the rest is zeroed when it is mapped)

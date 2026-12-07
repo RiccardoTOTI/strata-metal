@@ -68,12 +68,13 @@ bool layout(const QsaState& st, const ModelGeometry& g, int64_t upto, bool index
 #else
     const int fp8 = 0;
 #endif
-    l = {(st.kv_hybrid ? 3 : st.kv_metal_k4 ? 5 : st.kv_metal_v4 ? 4 : qsa_kv_format(st)) + rotated + fp8, cells, pooled, s.page_size, 0, 0, 0, 0, 0};
+    const int idx16 = st.idx_pooled_f16 ? 64 : 0;
+    l = {(st.kv_hybrid ? 3 : st.kv_metal_k4 ? 5 : st.kv_metal_v4 ? 4 : qsa_kv_format(st)) + rotated + fp8 + idx16, cells, pooled, s.page_size, 0, 0, 0, 0, 0};
     using conversation_detail::product;
     if (!product(l.data, {(uint64_t) cells, (uint64_t) g.n_head_kv, per}) ||
         !product(l.scales, {(uint64_t) cells, (uint64_t) g.n_head_kv,
                            int8_keys && !st.kv_q4 ? (uint64_t) (g.head_dim / 64) * 2 : 0}) ||
-        !product(l.pooled, {(uint64_t) pooled, (uint64_t) g.idx_key_dim, sizeof(float)})) {
+        !product(l.pooled, {(uint64_t) pooled, (uint64_t) g.idx_key_dim, st.idx_pooled_f16 ? sizeof(uint16_t) : sizeof(float)})) {
         error = "conversation snapshot: K/V byte count overflow";
         return false;
     }
@@ -463,9 +464,21 @@ bool conversation_kv_save(ConversationKv& image, const QsaState& st, const Model
     for (size_t i = 0; i < dst.size(); ++i) {
         // Recopy the partial page and the indexer's moving spare row. Completed
         // pages/rows strictly before the first rewritten token remain identical.
-        const size_t keep = i == 4 ? (index ? size_t(unchanged_tokens / strata::kernels::qsa_real_shapes().idx_block) * g.idx_key_dim * 4 : 0)
+        const size_t keep = i == 4 ? (index ? size_t(unchanged_tokens / strata::kernels::qsa_real_shapes().idx_block) * g.idx_key_dim * (st.idx_pooled_f16 ? 2 : 4) : 0)
                                   : l.cells ? (sizes[i] / size_t(l.cells)) * size_t(whole_cells) : 0;
         if (keep > dst[i]->size()) { error = "conversation snapshot: missing reusable prefix"; return false; }
+        if (i < 4 && st.kv_ssd_read != nullptr) {
+            dst[i]->resize(sizes[i]);
+            if (sizes[i] > keep && !dst[i]->visit(keep, sizes[i] - keep, [&](uint8_t* p, size_t n, size_t at) {
+                    if (!st.kv_ssd_read(st.kv_ssd_ctx, st.kv_ssd_layer, (int) i, at, p, n)) {
+                        error = "conversation snapshot: SSD K/V read failed";
+                        return false;
+                    }
+                    return true;
+                })) return false;
+            if (reused_bytes) *reused_bytes += keep;
+            continue;
+        }
         if (fast_host && i < 4) {
             if (sizes[i] > keep && src[i] == nullptr) { error = "conversation snapshot: missing state buffer"; return false; }
             const bool trace = park_trace_on();
@@ -580,6 +593,7 @@ namespace {
 // After the authoritative pools were rewritten: the VRAM slots of a streamed state still hold the outgoing
 // conversation, so resolve must refill them before any attention reads (shared by restore and direct copy).
 bool refresh_residency(const QsaState& st, const ModelGeometry& g, int64_t upto, std::string& error) {
+    if (st.kv_ssd_reset) st.kv_ssd_reset(st.kv_ssd_ctx, st.kv_ssd_layer);
     if (st.kv_mode == 1) strata::kernels::kv_stream_reset(st.map, nullptr);
     if (st.kv_mode == 2 && upto > 0) {
         auto shapes = strata::kernels::qsa_real_shapes();
@@ -714,6 +728,13 @@ bool conversation_kv_restore(const ConversationKv& image, const QsaState& st, co
     }
     for (size_t i = 0; i < src.size(); ++i)
         if (!src[i]->visit(0, src[i]->size(), [&](const uint8_t* p, size_t n, size_t at) {
+                if (i < 4 && st.kv_ssd_write != nullptr) {
+                    if (!st.kv_ssd_write(st.kv_ssd_ctx, st.kv_ssd_layer, (int) i, at, p, n)) {
+                        error = "conversation snapshot: SSD K/V write failed";
+                        return false;
+                    }
+                    return true;
+                }
                 return transfer(static_cast<uint8_t*>(dst[i]) + at, p, n, error);
             })) return false;
     return refresh_residency(st, g, upto, error);
@@ -760,6 +781,13 @@ bool conversation_kv_restore_prefix(const ConversationKv& image, const QsaState&
     }
     for (size_t i = 0; i < src.size(); ++i)
         if (!src[i]->visit(0, sizes[i], [&](const uint8_t* p, size_t n, size_t at) {
+                if (i < 4 && st.kv_ssd_write != nullptr) {
+                    if (!st.kv_ssd_write(st.kv_ssd_ctx, st.kv_ssd_layer, (int) i, at, p, n)) {
+                        error = "conversation snapshot: SSD K/V prefix write failed";
+                        return false;
+                    }
+                    return true;
+                }
                 return transfer(static_cast<uint8_t*>(dst[i]) + at, p, n, error);
             })) return false;
     return refresh_residency(st, g, upto, error);
@@ -1025,8 +1053,15 @@ bool conversation_kv_source(SessionKvSource& out, const QsaState& st, const Mode
     const auto src = pools(st);
     const auto sizes = s.sizes;
     auto why = std::make_shared<std::string>();
-    s.read = [src, sizes, why](size_t part, size_t offset, void* dst, size_t n) {
+    auto ssd_ctx = st.kv_ssd_ctx;
+    auto ssd_layer = st.kv_ssd_layer;
+    auto ssd_read = st.kv_ssd_read;
+    s.read = [src, sizes, why, ssd_ctx, ssd_layer, ssd_read](size_t part, size_t offset, void* dst, size_t n) {
         if (part >= 5 || offset > sizes[part] || n > sizes[part] - offset) { *why = "K/V read out of range"; return false; }
+        if (part < 4 && ssd_read != nullptr) {
+            if (!ssd_read(ssd_ctx, ssd_layer, (int) part, offset, dst, n)) { *why = "SSD K/V read failed"; return false; }
+            return true;
+        }
         return transfer(dst, src[part] ? static_cast<const uint8_t*>(src[part]) + offset : nullptr, n, *why);
     };
     s.error = [why] { return *why; };
@@ -1075,6 +1110,14 @@ bool conversation_kv_write_chunk(const QsaState& st, size_t part, size_t offset,
                                  std::string& error) {
     if (n == 0) return true;
     if (part >= 5) { error = "conversation snapshot: K/V part out of range"; return false; }
+    if (part < 4 && st.kv_ssd_write != nullptr) {
+        if (!st.kv_ssd_write(st.kv_ssd_ctx, st.kv_ssd_layer, (int) part, offset, src, n)) {
+            error = "conversation snapshot: SSD K/V write failed";
+            return false;
+        }
+        core::progress_beat();
+        return true;
+    }
     const auto dst = pools(st);
     if (!dst[part]) { error = "conversation snapshot: missing target state buffer"; return false; }
     uint8_t* target = static_cast<uint8_t*>(dst[part]) + offset;

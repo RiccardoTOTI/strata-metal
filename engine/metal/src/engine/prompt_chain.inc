@@ -67,7 +67,7 @@ bool Window::pc_setup(int C) {
         auto cc = [&](const MslLib& L) { return cx_->compile(L.files, L.prelude); };
         b.lib = cc(lib_prompt(kq_down_prelude(f_)));
         b.lgdn = cc(lib_prompt_gdn());
-        b.lqsa = cc(lib_prompt_qsa(kv_v4_, kv_k4_));
+        b.lqsa = cc(lib_prompt_qsa(kv_v4_, kv_k4_, idx_f16_));
         b.k4 = coop_k4();
     }
     // pc_chunk's GPU submissions complete before it returns. Only scratch buffers are replaced;
@@ -444,11 +444,15 @@ bool Window::pc_chunk(const int64_t* tokens, int nT, int64_t pos0, std::string& 
                mtl::Arg::B(dead_[(size_t) qi]), mtl::Arg::B(pooled_[(size_t) qi]), mtl::Arg::V(a), mtl::Arg::B(mrope_)},
               G_QPREP, nT, 256);
             if (pos0 + nT > PC_QB) {   // some row's context is past the budget: the indexer selects
-                if (b.k4)
-                    D(P_(b.lqsa, "qsa_score_mm"), {mtl::Arg::B(b.qidx), mtl::Arg::B(pooled_[(size_t) qi]), mtl::Arg::B(dead_[(size_t) qi]),
+                if (b.k4) {
+                    if (idx_f16_) {
+                        const uint32_t niq = (uint32_t) nT * G_IQR;
+                        D(P_(b.lqsa, "qsa_q_f16"), {mtl::Arg::B(b.qidx), mtl::Arg::B(b.qcurh), mtl::Arg::V(niq)}, (niq + 255) / 256, 1, 256);
+                    }
+                    D(P_(b.lqsa, "qsa_score_mm"), {mtl::Arg::B(idx_f16_ ? b.qcurh : b.qidx), mtl::Arg::B(pooled_[(size_t) qi]), mtl::Arg::B(dead_[(size_t) qi]),
                                                  mtl::Arg::B(b.scores), mtl::Arg::V(a)},
                       (uint32_t) (((pos0 + nT) / 4 + 1 + 63) / 64), (nT + 15) / 16, 128);
-                else
+                } else
                     D(P_(b.lqsa, "qsa_score"), {mtl::Arg::B(b.qidx), mtl::Arg::B(pooled_[(size_t) qi]), mtl::Arg::B(dead_[(size_t) qi]),
                                               mtl::Arg::B(b.scores), mtl::Arg::V(a)},
                       (uint32_t) (((pos0 + nT) / 4 + 1 + 7) / 8), nT, 256);

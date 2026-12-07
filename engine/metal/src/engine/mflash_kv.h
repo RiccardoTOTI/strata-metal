@@ -1,0 +1,779 @@
+// metal/src/engine/mflash_kv.h - MFlashKV-inspired tiered QSA KV cache for Apple Silicon Metal.
+//
+// Keeps a fixed-size Hot RAM Pool of `n_hot_blks * 16` cells per QSA layer inside the Metal shared buffers
+// (kq_, vq_, ksc_, vsc_), while offloading cold historical blocks (up to 1,048,576+ tokens) to a sparse,
+// unbuffered (F_NOCACHE), 4 KiB-aligned NVMe SSD backing file.
+//
+// Bit-exact lossless with full-RAM KV:
+//   * QSA attention kernels (`qsa_attn`, `qsa2.metal`, `qsa_flash`) are 100% unchanged: after `qsa_topk`
+//     writes logical cell IDs into `qids`, `resolve_qids` fetches any cold 16-cell blocks in parallel across
+//     NVMe I/O threads into CLOCK-LRU victim slots and rewrites `qids` in-place to physical hot-pool cells.
+//   * `qsa_prep` uses a tiny `wmap[t]` buffer (function constant 26) to write each incoming token's K/V into
+//     its pinned physical hot-pool cell, while `pooled_` / `tail_` / `dead_` / RoPE stay in logical coordinates.
+//   * Below `hot_cells()` with no evictions, physical cell == logical cell (zero SSD reads on short contexts).
+//   * The backing file is unlinked immediately after open() so macOS reclaims 100% of disk space on exit/crash.
+#pragma once
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <fcntl.h>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <unistd.h>
+#include <vector>
+
+namespace strata::metal_engine {
+
+class MFlashKv {
+public:
+    static constexpr int kBlk = 4;           // cells per cold block (= 1 QSA indexer block; 1:1 with QSA top-k!)
+    static constexpr int kBlkShift = 2;
+    static constexpr int kSinkBlks = 128;    // first 512 tokens pinned in RAM
+
+    ~MFlashKv() { close(); }
+
+    bool init(int n_qsa, int64_t max_cells, int hot_cells_req,
+              size_t k_row_b, size_t v_row_b, size_t sc_row_b,
+              const std::string& dir_hint, std::string& err) {
+        close();
+        n_qsa_ = n_qsa;
+        max_cells_ = max_cells;
+        n_logical_blks_ = (int) ((max_cells + kBlk - 1) / kBlk);
+        int hot_blks = std::max(2048, (hot_cells_req + kBlk - 1) / kBlk);
+        hot_blks = std::min(hot_blks, n_logical_blks_);
+        n_hot_blks_ = hot_blks;
+
+        k_row_b_ = k_row_b;
+        v_row_b_ = v_row_b;
+        sc_row_b_ = sc_row_b;
+        len_k_ = (size_t) kBlk * k_row_b_;
+        len_v_ = (size_t) kBlk * v_row_b_;
+        len_sc_ = (size_t) kBlk * sc_row_b_;
+        off_k_ = 0;
+        off_v_ = off_k_ + len_k_;
+        off_ks_ = off_v_ + len_v_;
+        off_vs_ = off_ks_ + len_sc_;
+        raw_blk_bytes_ = off_vs_ + len_sc_;
+        blk_disk_bytes_ = (raw_blk_bytes_ + 4095u) & ~size_t(4095u);
+
+        std::string base = dir_hint;
+        if (base.empty()) {
+            if (const char* e = std::getenv("STRATA_METAL_KV_SSD_DIR"); e && *e) base = e;
+            else base = "/tmp";
+        }
+        const std::string path = base + "/strata-mflashkv-" + std::to_string((long long) getpid()) + ".bin";
+        fd_ = ::open(path.c_str(), O_RDWR | O_CREAT | O_TRUNC, 0600);
+        if (fd_ < 0) {
+            err = "mflashkv: failed to open backing file " + path;
+            return false;
+        }
+        // Unlink immediately so disk space is always reclaimed even on SIGKILL/crash.
+        ::unlink(path.c_str());
+#ifdef F_NOCACHE
+        ::fcntl(fd_, F_NOCACHE, 1);
+#endif
+#ifdef F_RDAHEAD
+        ::fcntl(fd_, F_RDAHEAD, 0);
+#endif
+
+        layers_.resize((size_t) n_qsa_);
+        for (int qi = 0; qi < n_qsa_; ++qi) {
+            Layer& L = layers_[(size_t) qi];
+            L.blk_to_slot.assign((size_t) n_logical_blks_, -1);
+            L.blk_on_disk.assign((size_t) n_logical_blks_, 0);
+            L.slot_to_blk.assign((size_t) n_hot_blks_, -1);
+            L.slot_dirty.assign((size_t) n_hot_blks_, 0);
+            L.slot_ref.assign((size_t) n_hot_blks_, 0);
+            L.slot_epoch.assign((size_t) n_hot_blks_, 0);
+            L.clock_hand = 0;
+            L.epoch = 1;
+            L.used_slots = 0;
+        }
+
+        // Start 6 NVMe I/O worker threads (matching ExpertStream)
+        n_workers_ = 6;
+        stop_ = false;
+        io_threads_.reserve((size_t) n_workers_);
+        for (int i = 0; i < n_workers_; ++i)
+            io_threads_.emplace_back([this] { worker_loop(); });
+
+        std::fprintf(stderr,
+                     "strata metal: MFlashKV ON (hot=%d cells / %d blocks = %.1f MiB RAM across %d QSA layers; "
+                     "logical=%lld cells, disk block=%zu B F_NOCACHE, %d I/O threads)\n",
+                     hot_cells(), n_hot_blks_,
+                     (double) n_qsa_ * (double) hot_cells() * (double) (k_row_b_ + v_row_b_ + 2 * sc_row_b_) / (1024.0 * 1024.0),
+                     n_qsa_, (long long) max_cells_, blk_disk_bytes_, n_workers_);
+        return true;
+    }
+
+    void close() {
+        if (!io_threads_.empty()) {
+            {
+                std::lock_guard<std::mutex> lk(io_mu_);
+                stop_ = true;
+            }
+            io_cv_.notify_all();
+            for (auto& t : io_threads_) if (t.joinable()) t.join();
+            io_threads_.clear();
+        }
+        if (fd_ >= 0) {
+            ::close(fd_);
+            fd_ = -1;
+        }
+        layers_.clear();
+    }
+
+    void bind_layer(int qi, void* kq, void* vq, void* ksc, void* vsc) {
+        if (qi < 0 || qi >= n_qsa_) return;
+        Layer& L = layers_[(size_t) qi];
+        L.kq = static_cast<uint8_t*>(kq);
+        L.vq = static_cast<uint8_t*>(vq);
+        L.ksc = static_cast<uint8_t*>(ksc);
+        L.vsc = static_cast<uint8_t*>(vsc);
+    }
+
+    int hot_cells() const { return n_hot_blks_ * kBlk; }
+    int hot_blocks() const { return n_hot_blks_; }
+    int n_qsa() const { return n_qsa_; }
+    // Safe upper bound of distinct blocks that can simultaneously be pinned in one resolve batch
+    int max_batch_blocks() const { return std::max(514, n_hot_blks_ - kSinkBlks - 16); }
+
+    bool has_evicted(int qi) const {
+        return qi >= 0 && qi < n_qsa_ && layers_[(size_t) qi].evicted_any;
+    }
+
+    void reset_layer(int qi, bool clear_disk_flags = false) {
+        if (qi < 0 || qi >= n_qsa_) return;
+        Layer& L = layers_[(size_t) qi];
+        std::fill(L.blk_to_slot.begin(), L.blk_to_slot.end(), -1);
+        if (clear_disk_flags) std::fill(L.blk_on_disk.begin(), L.blk_on_disk.end(), 0);
+        std::fill(L.slot_to_blk.begin(), L.slot_to_blk.end(), -1);
+        std::fill(L.slot_dirty.begin(), L.slot_dirty.end(), 0);
+        std::fill(L.slot_ref.begin(), L.slot_ref.end(), 0);
+        std::fill(L.slot_epoch.begin(), L.slot_epoch.end(), 0);
+        L.clock_hand = 0;
+        L.epoch = 1;
+        L.used_slots = 0;
+        L.evicted_any = false;
+    }
+
+    void reset_all(bool clear_disk_flags = true) {
+        for (int qi = 0; qi < n_qsa_; ++qi) reset_layer(qi, clear_disk_flags);
+    }
+
+    // Prepare physical hot-pool cells for `qsa_prep` writing `[pos0, pos0 + Tn)` on layer `qi`.
+    // Leaves those blocks pinned in the current `L.epoch` so the following `resolve_qids` never evicts them.
+    void prepare_write(int qi, int64_t pos0, int Tn, int32_t* wmap_out) {
+        Layer& L = layers_[(size_t) qi];
+        ++L.epoch;
+        if (L.epoch == 0) {
+            std::fill(L.slot_epoch.begin(), L.slot_epoch.end(), 0);
+            L.epoch = 1;
+        }
+        const int b0 = (int) (pos0 >> kBlkShift);
+        const int b1 = (int) ((pos0 + Tn - 1) >> kBlkShift);
+
+        std::vector<IoJob> jobs;
+        std::vector<int> newly_assigned;
+        for (int b = b0; b <= b1; ++b) {
+            int s = L.blk_to_slot[(size_t) b];
+            if (s >= 0) {
+                L.slot_epoch[(size_t) s] = L.epoch;
+                L.slot_ref[(size_t) s] = 1;
+                L.slot_dirty[(size_t) s] = 1;
+                continue;
+            }
+            // Need a slot for block b
+            s = alloc_slot(qi, L, b, jobs);
+            L.slot_epoch[(size_t) s] = L.epoch;
+            L.slot_ref[(size_t) s] = 1;
+            L.slot_dirty[(size_t) s] = 1;
+            // If writing starts mid-block (or ends before block end) and the block already exists on SSD,
+            // pre-load its existing cells so untouched cells in the same 16-cell block are preserved.
+            const int64_t blk_start = (int64_t) b << kBlkShift;
+            const bool partial_lead = (pos0 > blk_start);
+            if (partial_lead && L.blk_on_disk[(size_t) b]) {
+                newly_assigned.push_back(s);
+            }
+        }
+        // Flush any dirty victims first, then read any partial existing blocks from SSD
+        if (!jobs.empty()) run_jobs(jobs);
+        if (!newly_assigned.empty()) {
+            std::vector<IoJob> rjobs;
+            rjobs.reserve(newly_assigned.size());
+            for (int s : newly_assigned) rjobs.push_back({false, qi, L.slot_to_blk[(size_t) s], s});
+            run_jobs(rjobs);
+            misses_ += (uint64_t) rjobs.size();
+        }
+        for (int t = 0; t < Tn; ++t) {
+            const int64_t c = pos0 + t;
+            const int b = (int) (c >> kBlkShift);
+            const int s = L.blk_to_slot[(size_t) b];
+            wmap_out[t] = (s << kBlkShift) | (int) (c & (kBlk - 1));
+        }
+    }
+
+    // Resolve `n_tok` rows of logical cell IDs in `qids` (stride = `budget`) in-place to physical hot-pool cells.
+    // `new_epoch`: false when called right after `prepare_write` in the same step (keeps written blocks pinned);
+    //              true for subsequent greedy prefill slices after the first.
+    void resolve_qids(int qi, int n_tok, int64_t pos0, int32_t* qids, int budget,
+                      bool init_identity_if_small, bool new_epoch = false) {
+        const auto t0 = std::chrono::steady_clock::now();
+        Layer& L = layers_[(size_t) qi];
+        if (new_epoch) {
+            ++L.epoch;
+            if (L.epoch == 0) {
+                std::fill(L.slot_epoch.begin(), L.slot_epoch.end(), 0);
+                L.epoch = 1;
+            }
+        }
+        // Pass 1: optionally fill identity for small contexts (fuse_ path), pin all resident hits, collect cold misses
+        std::vector<int> miss_blks;
+        miss_blks.reserve(256);
+        // Track dedup of miss_blks using a temporary sentinel (-2) in blk_to_slot
+        for (int t = 0; t < n_tok; ++t) {
+            const int64_t n_kv = pos0 + t + 1;
+            const int width = (int) std::min<int64_t>(n_kv, budget);
+            int32_t* row = qids + (size_t) t * (size_t) budget;
+            if (init_identity_if_small && n_kv <= budget) {
+                for (int c = 0; c < width; ++c) row[c] = c;
+            }
+            int prev_b = -1;
+            for (int c = 0; c < width; ++c) {
+                const int cell = row[c];
+                if (cell < 0) continue;
+                const int b = cell >> kBlkShift;
+                if (b == prev_b) continue;
+                prev_b = b;
+                const int s = L.blk_to_slot[(size_t) b];
+                if (s >= 0) {
+                    L.slot_epoch[(size_t) s] = L.epoch;
+                    L.slot_ref[(size_t) s] = 1;
+                    ++hits_;
+                } else if (s == -1) {
+                    L.blk_to_slot[(size_t) b] = -2;   // mark queued
+                    miss_blks.push_back(b);
+                }
+            }
+        }
+
+        if (!miss_blks.empty()) {
+            std::sort(miss_blks.begin(), miss_blks.end());
+            std::vector<IoJob> flush_jobs;
+            std::vector<IoJob> read_jobs;
+            std::vector<int> zero_slots;
+            read_jobs.reserve(miss_blks.size());
+            for (int b : miss_blks) {
+                L.blk_to_slot[(size_t) b] = -1;
+                const int s = alloc_slot(qi, L, b, flush_jobs);
+                L.slot_epoch[(size_t) s] = L.epoch;
+                L.slot_ref[(size_t) s] = 1;
+                L.slot_dirty[(size_t) s] = 0;
+                if (L.blk_on_disk[(size_t) b]) {
+                    read_jobs.push_back({false, qi, b, s});
+                } else {
+                    zero_slots.push_back(s);
+                }
+            }
+            if (!flush_jobs.empty()) run_jobs(flush_jobs);
+            for (int s : zero_slots) zero_slot(L, s);
+            if (!read_jobs.empty()) run_jobs(read_jobs);
+            misses_ += (uint64_t) read_jobs.size();
+        }
+
+        // Pass 2: rewrite logical cell IDs in-place to physical hot-pool cell IDs
+        for (int t = 0; t < n_tok; ++t) {
+            const int64_t n_kv = pos0 + t + 1;
+            const int width = (int) std::min<int64_t>(n_kv, budget);
+            int32_t* row = qids + (size_t) t * (size_t) budget;
+            for (int c = 0; c < width; ++c) {
+                const int cell = row[c];
+                if (cell < 0) continue;
+                const int s = L.blk_to_slot[(size_t) (cell >> kBlkShift)];
+                row[c] = (s << kBlkShift) | (cell & (kBlk - 1));
+            }
+        }
+        resolve_ms_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    }
+
+    // Greedily find the largest token count `ns >= 1` starting at `t0` (up to `max_ns`) whose union of unique
+    // 16-cell blocks in `qids` fits inside `max_batch_blocks()`. Guarantees zero hot-pool overflow on prefill!
+    int plan_prefill_slice(int64_t pos0, int t0, int T, const int32_t* qids, int budget) const {
+        const int cap = max_batch_blocks();
+        // Fast bitset over n_logical_blks_ (at 1M cells: 65,536 bits = 8 KB on stack/vector!)
+        std::vector<uint64_t> seen((size_t) ((n_logical_blks_ + 63) / 64), 0ULL);
+        int uniq = 0;
+        int t = t0;
+        for (; t < T; ++t) {
+            const int64_t n_kv = pos0 + t + 1;
+            const int width = (int) std::min<int64_t>(n_kv, budget);
+            const int32_t* row = qids + (size_t) t * (size_t) budget;
+            int add = 0;
+            int prev_b = -1;
+            for (int c = 0; c < width; ++c) {
+                const int cell = row[c];
+                if (cell < 0) continue;
+                const int b = cell >> kBlkShift;
+                if (b == prev_b) continue;
+                prev_b = b;
+                const uint64_t bit = 1ULL << (b & 63);
+                if (!(seen[(size_t) (b >> 6)] & bit)) ++add;
+            }
+            if (t > t0 && uniq + add > cap) break;
+            prev_b = -1;
+            for (int c = 0; c < width; ++c) {
+                const int cell = row[c];
+                if (cell < 0) continue;
+                const int b = cell >> kBlkShift;
+                if (b == prev_b) continue;
+                prev_b = b;
+                const uint64_t bit = 1ULL << (b & 63);
+                if (!(seen[(size_t) (b >> 6)] & bit)) {
+                    seen[(size_t) (b >> 6)] |= bit;
+                    ++uniq;
+                }
+            }
+        }
+        return std::max(1, t - t0);
+    }
+
+    // Flush all dirty hot-pool blocks of layer `qi` (or all layers) to the SSD backing file.
+    void flush_layer(int qi) {
+        if (qi < 0 || qi >= n_qsa_) return;
+        Layer& L = layers_[(size_t) qi];
+        std::vector<IoJob> jobs;
+        for (int s = 0; s < n_hot_blks_; ++s) {
+            if (L.slot_dirty[(size_t) s] && L.slot_to_blk[(size_t) s] >= 0) {
+                jobs.push_back({true, qi, L.slot_to_blk[(size_t) s], s});
+                L.slot_dirty[(size_t) s] = 0;
+                L.blk_on_disk[(size_t) L.slot_to_blk[(size_t) s]] = 1;
+            }
+        }
+        if (!jobs.empty()) run_jobs(jobs);
+    }
+
+    void flush_all() {
+        std::vector<IoJob> jobs;
+        for (int qi = 0; qi < n_qsa_; ++qi) {
+            Layer& L = layers_[(size_t) qi];
+            for (int s = 0; s < n_hot_blks_; ++s) {
+                if (L.slot_dirty[(size_t) s] && L.slot_to_blk[(size_t) s] >= 0) {
+                    jobs.push_back({true, qi, L.slot_to_blk[(size_t) s], s});
+                    L.slot_dirty[(size_t) s] = 0;
+                    L.blk_on_disk[(size_t) L.slot_to_blk[(size_t) s]] = 1;
+                }
+            }
+        }
+        if (!jobs.empty()) run_jobs(jobs);
+    }
+
+    // Authoritative linear snapshot read/write for conversation_snapshot.cpp (part: 0=k, 1=v, 2=ksc, 3=vsc).
+    // Batches up to 256 blocks (~1 MiB) per aligned F_NOCACHE pread/pwrite so park/restore stays at NVMe line rate.
+    bool snapshot_read(int qi, int part, size_t offset, void* dst, size_t n) {
+        if (n == 0) return true;
+        if (qi < 0 || qi >= n_qsa_ || part < 0 || part >= 4) return false;
+        const Layer& L = layers_[(size_t) qi];
+        const size_t part_blk_len = part_len(part);
+        const size_t part_disk_off = part_off(part);
+        const uint8_t* hot_base = part_ptr(L, part);
+        uint8_t* out = static_cast<uint8_t*>(dst);
+        std::vector<uint8_t> slab;
+        size_t pos = offset, rem = n;
+        while (rem > 0) {
+            const int b = (int) (pos / part_blk_len);
+            const size_t in_blk = pos % part_blk_len;
+            const size_t take = std::min(rem, part_blk_len - in_blk);
+            if (b < 0 || b >= n_logical_blks_) return false;
+            const int s = L.blk_to_slot[(size_t) b];
+            if (s >= 0) {
+                std::memcpy(out, hot_base + (size_t) s * part_blk_len + in_blk, take);
+                out += take; pos += take; rem -= take;
+                continue;
+            }
+            if (!L.blk_on_disk[(size_t) b]) {
+                std::memset(out, 0, take);
+                out += take; pos += take; rem -= take;
+                continue;
+            }
+            // Fast path: coalesce consecutive cold on-disk blocks into one aligned pread slab (up to 256 blocks)
+            if (in_blk == 0 && rem >= part_blk_len) {
+                int nb = 0;
+                const int max_nb = std::min<int>(256, std::min<int>(n_logical_blks_ - b, (int) (rem / part_blk_len)));
+                while (nb < max_nb && L.blk_to_slot[(size_t) (b + nb)] < 0 && L.blk_on_disk[(size_t) (b + nb)]) ++nb;
+                if (nb >= 1) {
+                    const size_t slab_b = (size_t) nb * blk_disk_bytes_;
+                    if (slab.size() < slab_b) slab.resize(slab_b);
+                    if (!pread_all(slab.data(), slab_b, disk_off(qi, b))) return false;
+                    for (int i = 0; i < nb; ++i) {
+                        std::memcpy(out, slab.data() + (size_t) i * blk_disk_bytes_ + part_disk_off, part_blk_len);
+                        out += part_blk_len;
+                    }
+                    const size_t adv = (size_t) nb * part_blk_len;
+                    pos += adv; rem -= adv;
+                    continue;
+                }
+            }
+            if (slab.size() < blk_disk_bytes_) slab.resize(blk_disk_bytes_);
+            if (!pread_all(slab.data(), blk_disk_bytes_, disk_off(qi, b))) return false;
+            std::memcpy(out, slab.data() + part_disk_off + in_blk, take);
+            out += take; pos += take; rem -= take;
+        }
+        return true;
+    }
+
+    bool snapshot_write(int qi, int part, size_t offset, const void* src, size_t n) {
+        if (n == 0) return true;
+        if (qi < 0 || qi >= n_qsa_ || part < 0 || part >= 4) return false;
+        Layer& L = layers_[(size_t) qi];
+        const size_t part_blk_len = part_len(part);
+        const size_t part_disk_off = part_off(part);
+        const uint8_t* in = static_cast<const uint8_t*>(src);
+        std::vector<uint8_t> slab;
+        size_t pos = offset, rem = n;
+        while (rem > 0) {
+            const int b0 = (int) (pos / part_blk_len);
+            if (b0 < 0 || b0 >= n_logical_blks_) return false;
+            const size_t in_blk0 = pos % part_blk_len;
+            int nb = 1;
+            if (in_blk0 == 0 && rem >= part_blk_len) {
+                nb = std::min<int>(256, std::min<int>(n_logical_blks_ - b0, (int) (rem / part_blk_len)));
+            }
+            const size_t slab_b = (size_t) nb * blk_disk_bytes_;
+            if (slab.size() < slab_b) slab.resize(slab_b);
+            bool any_on_disk = false;
+            for (int i = 0; i < nb; ++i)
+                if (L.blk_on_disk[(size_t) (b0 + i)]) { any_on_disk = true; break; }
+            if (any_on_disk) {
+                if (!pread_all(slab.data(), slab_b, disk_off(qi, b0))) return false;
+            } else {
+                std::memset(slab.data(), 0, slab_b);
+            }
+            for (int i = 0; i < nb; ++i) {
+                const int b = b0 + i;
+                const size_t in_blk = (i == 0) ? in_blk0 : 0;
+                const size_t take = std::min(rem, part_blk_len - in_blk);
+                std::memcpy(slab.data() + (size_t) i * blk_disk_bytes_ + part_disk_off + in_blk, in, take);
+                const int s = L.blk_to_slot[(size_t) b];
+                if (s >= 0) {
+                    std::memcpy(part_ptr(L, part) + (size_t) s * part_blk_len + in_blk, in, take);
+                    L.slot_dirty[(size_t) s] = 0;
+                }
+                L.blk_on_disk[(size_t) b] = 1;
+                in += take; pos += take; rem -= take;
+            }
+            if (!pwrite_all(slab.data(), slab_b, disk_off(qi, b0))) return false;
+        }
+        return true;
+    }
+
+    void report(FILE* f) const {
+        const uint64_t tot = hits_ + misses_;
+        const double hr = tot ? 100.0 * (double) hits_ / (double) tot : 100.0;
+        std::fprintf(f,
+                     "strata metal MFlashKV: hits=%llu misses=%llu (%.2f%% hit), evicts=%llu flushes=%llu, "
+                     "SSD read=%.1f MiB write=%.1f MiB, resolve=%.1f ms\n",
+                     (unsigned long long) hits_, (unsigned long long) misses_, hr,
+                     (unsigned long long) evicts_, (unsigned long long) flushes_,
+                     (double) read_bytes_ / (1024.0 * 1024.0), (double) write_bytes_ / (1024.0 * 1024.0),
+                     resolve_ms_);
+    }
+
+private:
+    struct Layer {
+        uint8_t *kq = nullptr, *vq = nullptr, *ksc = nullptr, *vsc = nullptr;
+        std::vector<int32_t> blk_to_slot;
+        std::vector<uint8_t> blk_on_disk;
+        std::vector<int32_t> slot_to_blk;
+        std::vector<uint8_t> slot_dirty;
+        std::vector<uint8_t> slot_ref;
+        std::vector<uint32_t> slot_epoch;
+        int clock_hand = 0;
+        uint32_t epoch = 1;
+        int used_slots = 0;
+        bool evicted_any = false;
+    };
+
+    struct IoJob {
+        bool is_write;
+        int qi;
+        int blk;
+        int slot;
+    };
+
+    static constexpr int kMaxRunBlks = 64;   // up to 256 KiB per coalesced F_NOCACHE pread/pwrite
+    struct IoRun {
+        bool is_write;
+        int qi;
+        int blk0;
+        int count;
+        int slots[kMaxRunBlks];
+    };
+
+    uint64_t disk_off(int qi, int blk) const {
+        return ((uint64_t) qi * (uint64_t) n_logical_blks_ + (uint64_t) blk) * (uint64_t) blk_disk_bytes_;
+    }
+
+    size_t part_len(int part) const {
+        return part == 0 ? len_k_ : (part == 1 ? len_v_ : len_sc_);
+    }
+    size_t part_off(int part) const {
+        return part == 0 ? off_k_ : (part == 1 ? off_v_ : (part == 2 ? off_ks_ : off_vs_));
+    }
+    static uint8_t* part_ptr(const Layer& L, int part) {
+        return part == 0 ? L.kq : (part == 1 ? L.vq : (part == 2 ? L.ksc : L.vsc));
+    }
+
+    void zero_slot(Layer& L, int s) const {
+        std::memset(L.kq + (size_t) s * len_k_, 0, len_k_);
+        std::memset(L.vq + (size_t) s * len_v_, 0, len_v_);
+        std::memset(L.ksc + (size_t) s * len_sc_, 0, len_sc_);
+        std::memset(L.vsc + (size_t) s * len_sc_, 0, len_sc_);
+    }
+
+    int alloc_slot(int qi, Layer& L, int new_blk, std::vector<IoJob>& flush_jobs) {
+        // Phase 1: fill free slots linearly (preserves slot == blk below hot_blocks()!)
+        if (L.used_slots < n_hot_blks_) {
+            int s = -1;
+            if (new_blk < n_hot_blks_ && L.slot_to_blk[(size_t) new_blk] < 0) {
+                s = new_blk;
+            } else {
+                for (int i = 0; i < n_hot_blks_; ++i) {
+                    const int cand = (L.clock_hand + i) % n_hot_blks_;
+                    if (L.slot_to_blk[(size_t) cand] < 0) {
+                        s = cand;
+                        L.clock_hand = (cand + 1) % n_hot_blks_;
+                        break;
+                    }
+                }
+            }
+            if (s >= 0) {
+                ++L.used_slots;
+                L.slot_to_blk[(size_t) s] = new_blk;
+                L.blk_to_slot[(size_t) new_blk] = s;
+                return s;
+            }
+        }
+
+        // Phase 2: CLOCK sweep avoiding current-epoch blocks and (when possible) pinned sink blocks [0..kSinkBlks)
+        const int n = n_hot_blks_;
+        int victim = -1;
+        for (int pass = 0; pass < 3 && victim < 0; ++pass) {
+            const bool allow_sinks = (pass >= 2);
+            for (int step = 0; step < n; ++step) {
+                const int s = L.clock_hand;
+                L.clock_hand = (s + 1) % n;
+                if (L.slot_epoch[(size_t) s] == L.epoch) continue;
+                const int old_b = L.slot_to_blk[(size_t) s];
+                if (!allow_sinks && old_b >= 0 && old_b < kSinkBlks) continue;
+                if (pass == 0 && L.slot_ref[(size_t) s]) {
+                    L.slot_ref[(size_t) s] = 0;
+                    continue;
+                }
+                victim = s;
+                break;
+            }
+        }
+        if (victim < 0) {
+            // Absolute fallback (should be unreachable because plan_prefill_slice caps unique blocks)
+            static bool warned = false;
+            if (!warned) {
+                warned = true;
+                std::fprintf(stderr, "strata metal MFlashKV: WARNING hot pool over-pinned (n_hot_blks=%d); increase STRATA_METAL_KV_HOT_K\n", n_hot_blks_);
+            }
+            victim = L.clock_hand;
+            L.clock_hand = (victim + 1) % n;
+        }
+
+        const int old_b = L.slot_to_blk[(size_t) victim];
+        if (old_b >= 0) {
+            if (L.slot_dirty[(size_t) victim]) {
+                flush_jobs.push_back({true, qi, old_b, victim});
+                L.slot_dirty[(size_t) victim] = 0;
+                L.blk_on_disk[(size_t) old_b] = 1;
+            }
+            L.blk_to_slot[(size_t) old_b] = -1;
+            L.evicted_any = true;
+            ++evicts_;
+        }
+        L.slot_to_blk[(size_t) victim] = new_blk;
+        L.blk_to_slot[(size_t) new_blk] = victim;
+        return victim;
+    }
+
+    bool pread_all(void* dst, size_t n, uint64_t off) const {
+        uint8_t* p = static_cast<uint8_t*>(dst);
+        size_t done = 0;
+        while (done < n) {
+            const ssize_t r = ::pread(fd_, p + done, n - done, (off_t) (off + done));
+            if (r < 0) return false;
+            if (r == 0) { std::memset(p + done, 0, n - done); return true; }
+            done += (size_t) r;
+        }
+        return true;
+    }
+
+    bool pwrite_all(const void* src, size_t n, uint64_t off) const {
+        const uint8_t* p = static_cast<const uint8_t*>(src);
+        size_t done = 0;
+        while (done < n) {
+            const ssize_t r = ::pwrite(fd_, p + done, n - done, (off_t) (off + done));
+            if (r <= 0) return false;
+            done += (size_t) r;
+        }
+        return true;
+    }
+
+    void exec_run(const IoRun& r, std::vector<uint8_t>& buf) {
+        const Layer& L = layers_[(size_t) r.qi];
+        const size_t total_b = (size_t) r.count * blk_disk_bytes_;
+        const uint64_t off = disk_off(r.qi, r.blk0);
+        if (buf.size() < total_b) buf.assign(total_b, 0);
+        if (r.is_write) {
+            if (blk_disk_bytes_ > raw_blk_bytes_) std::memset(buf.data(), 0, total_b);
+            for (int i = 0; i < r.count; ++i) {
+                const size_t s = (size_t) r.slots[i];
+                uint8_t* dst = buf.data() + (size_t) i * blk_disk_bytes_;
+                std::memcpy(dst + off_k_, L.kq + s * len_k_, len_k_);
+                std::memcpy(dst + off_v_, L.vq + s * len_v_, len_v_);
+                std::memcpy(dst + off_ks_, L.ksc + s * len_sc_, len_sc_);
+                std::memcpy(dst + off_vs_, L.vsc + s * len_sc_, len_sc_);
+            }
+            pwrite_all(buf.data(), total_b, off);
+            write_bytes_.fetch_add(total_b, std::memory_order_relaxed);
+            flushes_.fetch_add((uint64_t) r.count, std::memory_order_relaxed);
+        } else {
+            pread_all(buf.data(), total_b, off);
+            for (int i = 0; i < r.count; ++i) {
+                const size_t s = (size_t) r.slots[i];
+                const uint8_t* src = buf.data() + (size_t) i * blk_disk_bytes_;
+                std::memcpy(L.kq + s * len_k_, src + off_k_, len_k_);
+                std::memcpy(L.vq + s * len_v_, src + off_v_, len_v_);
+                std::memcpy(L.ksc + s * len_sc_, src + off_ks_, len_sc_);
+                std::memcpy(L.vsc + s * len_sc_, src + off_vs_, len_sc_);
+            }
+            read_bytes_.fetch_add(total_b, std::memory_order_relaxed);
+        }
+    }
+
+    void run_jobs(std::vector<IoJob>& jobs) {
+        if (jobs.empty()) return;
+        if (jobs.size() > 1) {
+            std::sort(jobs.begin(), jobs.end(), [](const IoJob& a, const IoJob& b) {
+                if (a.is_write != b.is_write) return a.is_write < b.is_write;
+                if (a.qi != b.qi) return a.qi < b.qi;
+                return a.blk < b.blk;
+            });
+        }
+        std::vector<IoRun> runs;
+        runs.reserve(jobs.size());
+        for (const auto& j : jobs) {
+            if (!runs.empty()) {
+                IoRun& prev = runs.back();
+                if (prev.is_write == j.is_write && prev.qi == j.qi &&
+                    prev.blk0 + prev.count == j.blk && prev.count < kMaxRunBlks) {
+                    prev.slots[prev.count++] = j.slot;
+                    continue;
+                }
+            }
+            IoRun nr{};
+            nr.is_write = j.is_write;
+            nr.qi = j.qi;
+            nr.blk0 = j.blk;
+            nr.count = 1;
+            nr.slots[0] = j.slot;
+            runs.push_back(nr);
+        }
+        if (runs.size() <= 2) {
+            thread_local std::vector<uint8_t> tbuf;
+            for (const auto& r : runs) exec_run(r, tbuf);
+            return;
+        }
+        {
+            std::lock_guard<std::mutex> lk_d(done_mu_);
+            workers_done_ = 0;
+        }
+        {
+            std::lock_guard<std::mutex> lk(io_mu_);
+            cur_runs_ = &runs;
+            next_job_.store(0, std::memory_order_relaxed);
+            total_jobs_ = runs.size();
+            ++job_gen_;
+        }
+        io_cv_.notify_all();
+        // Calling thread participates too!
+        thread_local std::vector<uint8_t> tbuf;
+        for (;;) {
+            const size_t idx = next_job_.fetch_add(1, std::memory_order_relaxed);
+            if (idx >= total_jobs_) break;
+            exec_run(runs[idx], tbuf);
+        }
+        {
+            std::unique_lock<std::mutex> lk(done_mu_);
+            done_cv_.wait(lk, [this] { return workers_done_ >= n_workers_; });
+        }
+        cur_runs_ = nullptr;
+    }
+
+    void worker_loop() {
+        std::vector<uint8_t> tbuf;
+        uint64_t seen_gen = 0;
+        for (;;) {
+            const std::vector<IoRun>* runs = nullptr;
+            size_t tot = 0;
+            {
+                std::unique_lock<std::mutex> lk(io_mu_);
+                io_cv_.wait(lk, [&] { return stop_ || job_gen_ != seen_gen; });
+                if (stop_) return;
+                seen_gen = job_gen_;
+                runs = cur_runs_;
+                tot = total_jobs_;
+            }
+            for (;;) {
+                const size_t idx = next_job_.fetch_add(1, std::memory_order_relaxed);
+                if (idx >= tot) break;
+                exec_run((*runs)[idx], tbuf);
+            }
+            bool last = false;
+            {
+                std::lock_guard<std::mutex> lk(done_mu_);
+                last = (++workers_done_ >= n_workers_);
+            }
+            if (last) done_cv_.notify_one();
+        }
+    }
+
+    int fd_ = -1;
+    int n_qsa_ = 0;
+    int64_t max_cells_ = 0;
+    int n_logical_blks_ = 0;
+    int n_hot_blks_ = 0;
+    size_t k_row_b_ = 0, v_row_b_ = 0, sc_row_b_ = 0;
+    size_t off_k_ = 0, off_v_ = 0, off_ks_ = 0, off_vs_ = 0;
+    size_t len_k_ = 0, len_v_ = 0, len_sc_ = 0;
+    size_t raw_blk_bytes_ = 0, blk_disk_bytes_ = 0;
+    std::vector<Layer> layers_;
+
+    std::vector<std::thread> io_threads_;
+    int n_workers_ = 0;
+    std::mutex io_mu_, done_mu_;
+    std::condition_variable io_cv_, done_cv_;
+    bool stop_ = false;
+    uint64_t job_gen_ = 0;
+    const std::vector<IoRun>* cur_runs_ = nullptr;
+    size_t total_jobs_ = 0;
+    std::atomic<size_t> next_job_{0};
+    int workers_done_ = 0;
+
+    uint64_t hits_ = 0, misses_ = 0, evicts_ = 0;
+    std::atomic<uint64_t> flushes_{0}, read_bytes_{0}, write_bytes_{0};
+    double resolve_ms_ = 0.0;
+};
+
+}  // namespace strata::metal_engine

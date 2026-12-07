@@ -70,8 +70,17 @@ constant int QSA_NTOK [[function_constant(3)]];
 // the pooled indexer keys too (position pos_base + 4 b of a block).  Off: exactly the plain RoPE.
 constant bool QSA_MROPE [[function_constant(24)]];
 constant bool qsa_mrope = is_function_constant_defined(QSA_MROPE) && QSA_MROPE;
+// QSA_PAGED (function constant 26): MFlashKV SSD-tiered QSA KV (STRATA_METAL_KV_SSD=1).
+// buffer 22 of qsa_prep is wmap[t] = physical hot-pool cell index for token t's K/V write.
+constant bool QSA_PAGED_C [[function_constant(26)]];
+constant bool qsa_paged = is_function_constant_defined(QSA_PAGED_C) && QSA_PAGED_C;
 constant bool QSA_ROWS_C [[function_constant(30)]];
 constant bool qsa_rows = is_function_constant_defined(QSA_ROWS_C) && QSA_ROWS_C;
+#ifdef STRATA_IDX_F16
+typedef half qsa_idx_t;
+#else
+typedef float qsa_idx_t;
+#endif
 // QSA_ROWS (function constant 30): the rows of the window are DIFFERENT sequences (batch slots), one token each, each at its own
 // cell and in its own slot of the caches.  A buffer rinfo (uint) carries the strides between the slots' caches, in elements:
 // [0] kq / vq (chars), [1] ksc / vsc (halves), [2] tail, [3] dead, [4] pooled (floats), [5] GDN state (floats), [6] conv history
@@ -183,9 +192,10 @@ kernel void qsa_prep(device const float* qfull [[buffer(0)]], device const float
                      device float* qcur [[buffer(10)]], device float* qidx [[buffer(11)]],
                      device char* kq [[buffer(12)]], device char* vq [[buffer(13)]], device half* ksc [[buffer(14)]],
                      device half* vsc [[buffer(15)]], device float* tail [[buffer(16)]], device float* dead [[buffer(17)]],
-                     device float* pooled [[buffer(18)]], constant QsaArgs& a [[buffer(19)]],
+                     device qsa_idx_t* pooled [[buffer(18)]], constant QsaArgs& a [[buffer(19)]],
                      device const int* mtab [[buffer(20)]],
                      device const uint* rinfo [[buffer(21), function_constant(qsa_rows)]],
+                     device const int* wmap [[buffer(22), function_constant(qsa_paged)]],
                      uint3 tg [[threadgroup_position_in_grid]], ushort tid [[thread_index_in_threadgroup]],
                      ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]]) {
     threadgroup float part[8];
@@ -197,7 +207,7 @@ kernel void qsa_prep(device const float* qfull [[buffer(0)]], device const float
         if (tg.y != 0) return;
         for (int t = 0; t < int(a.n_tok); ++t) {
             uint cell = a.pos0 + uint(t);
-            device float* tail_t = tail; device float* dead_t = dead; device float* pooled_t = pooled;
+            device float* tail_t = tail; device float* dead_t = dead; device qsa_idx_t* pooled_t = pooled;
             device const int* mt = mtab;
             if (qsa_rows) {
                 const ulong sl = rinfo[8 + 4 * t];
@@ -217,7 +227,7 @@ kernel void qsa_prep(device const float* qfull [[buffer(0)]], device const float
                 if (tid < ID) m = (((tail_t[tid] + tail_t[ID + tid]) + tail_t[2 * ID + tid]) + tail_t[3 * ID + tid]) * 0.25f;
                 const uint b = cell >> 2;
                 const float o = norm_rope(m, 0.0f, ikn, row, part, tid, sg, lane, ID, a.eps, cs, a.pos_base + 4 * b, true, mt);
-                if (tid < ID) pooled_t[b * ID + tid] = o;
+                if (tid < ID) pooled_t[b * ID + tid] = qsa_idx_t(o);
             }
             threadgroup_barrier(mem_flags::mem_device);
         }
@@ -250,7 +260,8 @@ kernel void qsa_prep(device const float* qfull [[buffer(0)]], device const float
         const int h = r - QH - (isv ? QKV : 0);
         float x = (isv ? vcur : kcur)[(t * QKV + h) * QD + tid];
         if (!isv) x = norm_rope(x, 0.0f, kn, row, part, tid, sg, lane, QD, a.eps, cs, absp, true, mt);
-        const uint rowi = cell * QKV + uint(h);
+        const uint kv_cell = qsa_paged ? uint(wmap[t]) : cell;
+        const uint rowi = kv_cell * QKV + uint(h);
 #ifdef STRATA_KV_K4
         // FWHT-256 + per-32 q4_0-style signed int4 [-8..+7] (+8 bias, 2 nibbles/byte) for both K and V
         x = fwht256_tg(x, row, tid, lane);
@@ -312,7 +323,7 @@ kernel void qsa_prep(device const float* qfull [[buffer(0)]], device const float
 }
 
 // scores [n_tok][max_blocks]; grid (ceil(max_blocks / 8), n_tok), 256 threads: a simdgroup per block.
-kernel void qsa_score(device const float* qidx [[buffer(0)]], device const float* pooled [[buffer(1)]],
+kernel void qsa_score(device const float* qidx [[buffer(0)]], device const qsa_idx_t* pooled [[buffer(1)]],
                       device const float* dead [[buffer(2)]], device float* scores [[buffer(3)]],
                       constant QsaArgs& a [[buffer(4)]],
                       device const uint* rinfo [[buffer(5), function_constant(qsa_rows)]],
@@ -322,11 +333,15 @@ kernel void qsa_score(device const float* qidx [[buffer(0)]], device const float
     const uint n_kv = (qsa_rows ? rinfo[8 + 4 * t + 1] : a.pos0 + uint(t)) + 1, n_bid = n_kv >> 2;
     const uint b = tg.x * 8 + sg;
     if (b > n_bid) return;
-    device const float* pooled_s = pooled; device const float* dead_s = dead;
+    device const qsa_idx_t* pooled_s = pooled; device const float* dead_s = dead;
     if (qsa_rows) { const ulong sl = rinfo[8 + 4 * t]; pooled_s = pooled + sl * rinfo[4]; dead_s = dead + sl * rinfo[3]; }
-    device const float* key = b == n_bid ? dead_s : pooled_s + b * ID;
     float k[4];
-    for (int i = 0; i < 4; ++i) k[i] = key[lane + 32 * i];
+    if (b == n_bid) {
+        for (int i = 0; i < 4; ++i) k[i] = dead_s[lane + 32 * i];
+    } else {
+        device const qsa_idx_t* pk = pooled_s + b * ID;
+        for (int i = 0; i < 4; ++i) k[i] = float(pk[lane + 32 * i]);
+    }
     float s = 0.0f;
     for (int h = 0; h < IH; ++h) {
         float d = 0.0f;

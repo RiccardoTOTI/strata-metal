@@ -255,9 +255,16 @@ struct QsaState {
 
     float* idx_tail = nullptr;       ///< (idx_block - 1, idx_dim): the raw tail of the block being filled
     float* idx_dead = nullptr;       ///< (idx_dim,): the spare slot's key, CONSTANT for the sequence
-    float* idx_pooled = nullptr;     ///< (max_cells/idx_block + 2, idx_dim)
+    float* idx_pooled = nullptr;     ///< (max_cells/idx_block + 2, idx_dim) (or half* when idx_pooled_f16)
     float* idx_pooled_allocation = nullptr;
     size_t idx_pooled_allocation_bytes = 0;
+    bool idx_pooled_f16 = false;     ///< STRATA_METAL_IDX_FP16=1: idx_pooled stores fp16 (half) elements
+    // Optional Metal MFlashKV SSD-backed authoritative K/V hooks (STRATA_METAL_KV_SSD=1)
+    void* kv_ssd_ctx = nullptr;
+    int kv_ssd_layer = -1;
+    bool (*kv_ssd_read)(void* ctx, int layer, int part, size_t offset, void* dst, size_t n) = nullptr;
+    bool (*kv_ssd_write)(void* ctx, int layer, int part, size_t offset, const void* src, size_t n) = nullptr;
+    void (*kv_ssd_reset)(void* ctx, int layer) = nullptr;
     int32_t* idx_block_pos = nullptr;
 
     float* cos_tab = nullptr;        ///< (max_cells, n_rot/2), built on the HOST in float64
