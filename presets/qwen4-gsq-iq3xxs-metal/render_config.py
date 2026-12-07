@@ -27,10 +27,10 @@ def default_arena_gb(ram_gib: float, mode: str, max_context: int, kv_ssd: bool) 
     if ram_gib >= 22:
         if kv_ssd:
             if max_context >= 1048576:
-                return {"t1": "9.5", "t2": "8.5", "t3": "8.0"}[mode]
+                return {"t1": "9.0", "t2": "8.0", "t3": "7.5"}[mode]
             if max_context >= 524288:
-                return {"t1": "10.0", "t2": "9.5", "t3": "9.0"}[mode]
-            return {"t1": "10.5", "t2": "10.0", "t3": "9.5"}[mode]
+                return {"t1": "9.5", "t2": "8.5", "t3": "7.5"}[mode]
+            return {"t1": "10.0", "t2": "9.0", "t3": "8.0"}[mode]
         return {"t1": "10.4", "t2": "9.0", "t3": "7.5"}[mode]
     return {"t1": "5.5", "t2": "4.8", "t3": "4.2"}[mode]
 
@@ -38,9 +38,9 @@ def default_arena_gb(ram_gib: float, mode: str, max_context: int, kv_ssd: bool) 
 def default_prompt_chunk(ram_gib: float, mode: str, max_context: int) -> str:
     if ram_gib >= 44:
         return "2048" if max_context >= 1048576 else "4096"
-    if max_context >= 524288:
+    if max_context >= 1048576:
         return "512"
-    if ram_gib < 30 and mode == "t3":
+    if max_context >= 524288 or (ram_gib < 30 and mode == "t3"):
         return "1024"
     return "2048"
 
@@ -89,7 +89,8 @@ def main() -> int:
     ap.add_argument("--max-context", type=int, default=262144, help="Native context up to 1048576 (1M) with MFlashKV")
     ap.add_argument("--kv-ssd", action="store_true", help="Enable MFlashKV lossless tiered NVMe SSD QSA KV cache (auto-on >262K)")
     ap.add_argument("--no-kv-ssd", action="store_true", help="Force full-RAM KV cache even above 262K")
-    ap.add_argument("--kv-hot-k", type=int, default=32, help="MFlashKV hot RAM pool in thousands of cells (default: 32 = 180/324 MiB)")
+    ap.add_argument("--kv-hot-k", type=int, default=64, help="MFlashKV hot RAM pool in thousands of cells (default: 64 = 360/648 MiB)")
+    ap.add_argument("--prefill-tail", type=int, default=2048, help="Tail-Looped prefill: T=1 background + full T on last N tokens (0=full T on t2/t3)")
     ap.add_argument("--no-idx-fp16", action="store_true", help="Keep QSA pooled indexer keys in FP32 instead of FP16")
     ap.add_argument("--arena-gb", default="", help="Expert arena size in GB (default: auto by RAM, mode, and context)")
     ap.add_argument("--prompt-chunk", default="", help="Prefill chunk tokens (default: auto by RAM, mode, and context)")
@@ -220,10 +221,13 @@ def main() -> int:
     if use_kv_ssd:
         env["STRATA_METAL_KV_SSD"] = "1"
         env["STRATA_METAL_KV_HOT_K"] = str(max(8, args.kv_hot_k))
+        env["STRATA_METAL_KV_SSD_CACHE"] = "1"
     if profile.is_file() or args.profile:
         env["STRATA_METAL_EXPERT_PROFILE"] = str(profile)
     if loop_passes > 1 and not args.no_adaptive:
         env["STRATA_METAL_LOOP_ADAPTIVE"] = "1"
+    if loop_passes > 1 and args.prefill_tail > 0:
+        env["STRATA_METAL_LOOP_PREFILL_TAIL"] = str(args.prefill_tail)
     if mask_path is not None:
         env["STRATA_METAL_EXPERT_MASK"] = str(mask_path)
 

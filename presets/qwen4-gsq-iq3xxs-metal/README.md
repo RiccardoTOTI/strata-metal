@@ -23,7 +23,7 @@ All three modes share:
 | **`t1` 256K** (full RAM) | `10/10`, `KL=0.000`, NIAH `3/3` | `93.0` think / `75–104` code-edit | `1.51 GiB` KV | `10.4 GB` |
 | **`t1` 1M (`1,048,576`)** + MFlashKV `32K` | **40K 3-Needle NIAH `3/3`**, `99.88%` hit | **`455.8` prefill / `44.6` decode** @ 40K | `180 MiB` hot / `3.90 GiB` | **`9.5 GB`** |
 | **`t3` 256K** Phase-Adaptive (`ADAPTIVE=1`) | `9/10` (= full `T=3`), multi-turn PASS | `83.4` think / `66–84` code-json | `2.72 GiB` KV (or `324 MiB` w/ SSD) | `7.5 GB` (`9.5 GB` w/ SSD) |
-| **`t3` 512K (`524,288`)** + MFlashKV | **12.2K 3-Needle NIAH `3/3`**, `99.36%` hit | **`48.2` decode** @ 12.2K | `81–324 MiB` hot / `3.71 GiB` | **`9.0 GB`** |
+| **`t3` 512K (`524,288`)** + MFlashKV `64K` + `Tail-2K` | **12.3K NIAH+Math `3/3 + 2/2`, `KL=0.00129`, `97.9%` top-1** | **`464.1` prefill @ 65K (2.77×!) / `48.2` decode** | `648 MiB` hot / `4.3 GiB` | **`7.5 GB` (0 swap)** |
 | **`t3` 1M (`1,048,576`)** + MFlashKV `32K` | `planned 14.6 / 18.8 GB` cap | **`61.5` decode** | `324 MiB` hot / `4.64 GiB` | **`8.0 GB`** |
 
 ---

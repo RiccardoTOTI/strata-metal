@@ -468,7 +468,7 @@ bool Window::loop_core_info(int& lo, int& hi, int& passes) const {
 void Window::loop_prompt_run(std::vector<mtl::Dispatch>& ds, const mtl::Buffer& Rbuf, int nT,
                              const std::function<void(int)>& run_layer,
                              const std::function<void(int)>& materialize, bool& pending) {
-    if (!lp_) {
+    if (!lp_ || prefill_t1_now_) {
         pass_ = 0;
         for (int l = 0; l < G_NL; ++l) run_layer(l);
         return;
@@ -515,7 +515,48 @@ int Window::loop_qi(int l) const {
     for (int k = lp_->core_start; k < l; ++k) r += k % G_QI == G_QI - 1;
     return G_NL / G_QI + (pass_ - 1) * lp_->nqc + r;
 }
-bool Window::loop_tap_here(int l) const { return !lp_ || adaptive_t1_ || (lp_->core(l) ? pass_ == lp_->T - 1 : pass_ == 0); }
+bool Window::loop_tap_here(int l) const { return !lp_ || adaptive_t1_ || prefill_t1_now_ || (lp_->core(l) ? pass_ == lp_->T - 1 : pass_ == 0); }
+
+void Window::loop_clone_pass0_state(int64_t pos0, int Tn) {
+    if (!lp_ || Tn <= 0) return;
+    LoopA& L = *lp_;
+    const size_t k_rb = kv_k_row_b(), v_rb = kv_v_row_b(), sc_rb = kv_sc_row_b();
+    const size_t idx_row_b = idx_elem_b() * (size_t) G_ID;
+    const int64_t pb0 = pos0 >> 2;
+    const int64_t pb1 = (pos0 + Tn - 1) >> 2;
+    const size_t p_bytes = (size_t) (pb1 - pb0 + 1) * idx_row_b;
+    const size_t p_off = (size_t) pb0 * idx_row_b;
+    const int saved_pass = pass_;
+    for (int p = 1; p < L.T; ++p) {
+        for (int l = L.core_start; l < L.core_end; ++l) {
+            if (l % G_QI != G_QI - 1) {
+                pass_ = 0; const int g0 = loop_gi(l);
+                pass_ = p; const int gd = loop_gi(l);
+                std::memcpy(gst_[(size_t) gd].ptr, gst_[(size_t) g0].ptr, GST_B);
+                std::memcpy(ghist_[1 - hp_][(size_t) gd].ptr, ghist_[1 - hp_][(size_t) g0].ptr, HIST_B);
+            } else {
+                pass_ = 0; const int q0 = loop_qi(l);
+                pass_ = p; const int qd = loop_qi(l);
+                std::memcpy(tail_[(size_t) qd].ptr, tail_[(size_t) q0].ptr, TAIL_B);
+                std::memcpy(dead_[(size_t) qd].ptr, dead_[(size_t) q0].ptr, DEAD_B);
+                std::memcpy((uint8_t*) pooled_[(size_t) qd].ptr + p_off, (const uint8_t*) pooled_[(size_t) q0].ptr + p_off, p_bytes);
+                if (kv_ssd_) {
+                    kv_ssd_->clone_range(q0, qd, pos0, Tn);
+                } else {
+                    std::memcpy((uint8_t*) kq_[(size_t) qd].ptr + (size_t) pos0 * k_rb,
+                                (const uint8_t*) kq_[(size_t) q0].ptr + (size_t) pos0 * k_rb, (size_t) Tn * k_rb);
+                    std::memcpy((uint8_t*) vq_[(size_t) qd].ptr + (size_t) pos0 * v_rb,
+                                (const uint8_t*) vq_[(size_t) q0].ptr + (size_t) pos0 * v_rb, (size_t) Tn * v_rb);
+                    std::memcpy((uint8_t*) ksc_[(size_t) qd].ptr + (size_t) pos0 * sc_rb,
+                                (const uint8_t*) ksc_[(size_t) q0].ptr + (size_t) pos0 * sc_rb, (size_t) Tn * sc_rb);
+                    std::memcpy((uint8_t*) vsc_[(size_t) qd].ptr + (size_t) pos0 * sc_rb,
+                                (const uint8_t*) vsc_[(size_t) q0].ptr + (size_t) pos0 * sc_rb, (size_t) Tn * sc_rb);
+                }
+            }
+        }
+    }
+    pass_ = saved_pass;
+}
 int Window::loop_extra_qsa() const { return lp_ ? (lp_->T - 1) * lp_->nqc : 0; }
 // every GDN state slot with the physical layer whose weights it runs (fold, the slot lists)
 std::vector<std::pair<int, int>> Window::gdn_slots() const {

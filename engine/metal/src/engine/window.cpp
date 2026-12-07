@@ -285,6 +285,8 @@ public:
     bool ready() const { return cx_ != nullptr; }
     bool streaming() const { return stream_; }
     bool kv_ssd_on() const { return kv_ssd_ != nullptr; }
+    void set_prefill_t1(bool on) { prefill_t1_now_ = on && lp_ != nullptr; }
+    bool loop_prefill_t1_cfg(int64_t& tail) const { tail = loop_prefill_tail_; return loop_prefill_t1_ && lp_ != nullptr; }
     // --serve's conversation checkpoints: the window's running state (the GDN recurrences and conv histories, the
     // PLE history, each QSA layer's indexer tail and tail-block key); the KV and pooled keys are positional
     bool checkpoint_save(strata::core::ConversationCheckpoint& c, std::string& err);
@@ -444,6 +446,7 @@ private:
     void loop_prompt_run(std::vector<mtl::Dispatch>& ds, const mtl::Buffer& Rbuf, int nT,
                          const std::function<void(int)>& run_layer,
                          const std::function<void(int)>& materialize, bool& pending);
+    void loop_clone_pass0_state(int64_t pos0, int Tn);
     int loop_gi(int l) const;
     int loop_qi(int l) const;
     std::vector<std::pair<int, int>> gdn_slots() const;
@@ -587,6 +590,9 @@ private:
     bool loop_adaptive_ = false; // STRATA_METAL_LOOP_ADAPTIVE=1: T=3 inside <think>, T=1 after </think>
     bool adaptive_t1_ = false;   // current decode window runs at T=1 (pass 0 only)
     int64_t adaptive_skip_pos_ = INT64_MAX; // earliest KV pos where adaptive T=1 skipped pass 1..T-1
+    bool loop_prefill_t1_ = false; // STRATA_METAL_LOOP_PREFILL_T1=1: T=1 prefill with pass 0 -> pass 1..T-1 state clone
+    int64_t loop_prefill_tail_ = 0; // STRATA_METAL_LOOP_PREFILL_TAIL=N: keep final N prompt tokens at full T
+    bool prefill_t1_now_ = false;   // active prompt chunk runs at T=1 + state clone
     bool win_head_ = true;      // the window being encoded has the head
     bool last_head_ = true;     // the last window had it
     // token_chain's --fuse (mac-kern): the GDN step writes the prepared y planes itself (no xprep), and a window whose
@@ -1211,6 +1217,15 @@ bool Window::init(const strata::core::ModelGeometry& g, strata::core::SessionSta
         loop_adaptive_ = ela && std::atoi(ela) != 0;
         if (loop_adaptive_)
             std::fprintf(stderr, "strata metal: Phase-Adaptive Depth ON (T=%d inside <think>, T=1 after </think>)\n", loop_extra_qsa() > 0 ? (1 + loop_extra_qsa() / 4) : 1);
+        const char* ept1 = std::getenv("STRATA_METAL_LOOP_PREFILL_T1");
+        loop_prefill_t1_ = ept1 && std::atoi(ept1) != 0;
+        if (const char* etail = std::getenv("STRATA_METAL_LOOP_PREFILL_TAIL"); etail && std::atoll(etail) > 0) {
+            loop_prefill_tail_ = std::atoll(etail);
+            loop_prefill_t1_ = true;
+        }
+        if (loop_prefill_t1_)
+            std::fprintf(stderr, "strata metal: Looped T=1 Prefill ON (pass-0 KV/GDN clone -> pass 1..T-1; tail_T3=%lld tokens)\n",
+                         (long long) loop_prefill_tail_);
     }
 
     const int MAXC = (int) std::max<int64_t>(4096, (max_cells + 64) / 4 * 4 + 64), MB = MAXC / 4 + 2;
@@ -4760,6 +4775,7 @@ bool Window::prompt_chunk(const int32_t* tokens, int Tn, int64_t pos0, std::stri
     static const bool trace = std::getenv("STRATA_METAL_TRACE") != nullptr;
     if (trace) std::fprintf(stderr, "strata metal: prompt chunk pos %lld, %d rows: %.0f ms (emb=%.1f ple=%.1f)\n",
                             (long long) pos0, T, now_ms() - t0, t_emb1 - t_host0, t_ple1 - t_emb1);
+    if (prefill_t1_now_) loop_clone_pass0_state(pos0, T);
     // the window's state after the chunk: the conv history turned, the PLE history and token window advanced
     hp_ = 1 - hp_;
     if (ple_on_) {
@@ -5072,12 +5088,16 @@ bool prompt_run_rows(const int64_t* tokens, int64_t n, int64_t pos0,
             const int C = g_window->prompt_chunk_rows();
             std::vector<int32_t> tk32((size_t) C);
             g_window->prompt_region(true);
+            int64_t tail_n = 0;
+            const bool pt1_cfg = g_window->loop_prefill_t1_cfg(tail_n);
             bool ok = true;
             for (int64_t c = 0; c < n && ok; c += C) {
                 const int k = (int) std::min<int64_t>(C, n - c);
                 for (int i = 0; i < k; ++i) tk32[(size_t) i] = (int32_t) tokens[c + i];
+                g_window->set_prefill_t1(pt1_cfg && (tail_n <= 0 || (c + k) <= (n - tail_n)));
                 ok = g_window->prompt_chunk(tk32.data(), k, pos0 + c, err) && (!on_chunk || on_chunk(nullptr, k, pos0 + c, err));
             }
+            g_window->set_prefill_t1(false);
             g_window->prompt_region(false);
             return ok;
         }

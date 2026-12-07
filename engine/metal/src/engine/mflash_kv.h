@@ -76,8 +76,10 @@ public:
         }
         // Unlink immediately so disk space is always reclaimed even on SIGKILL/crash.
         ::unlink(path.c_str());
+        const char* ecache = std::getenv("STRATA_METAL_KV_SSD_CACHE");
+        const bool os_cache = ecache && std::atoi(ecache) != 0;
 #ifdef F_NOCACHE
-        ::fcntl(fd_, F_NOCACHE, 1);
+        if (!os_cache) ::fcntl(fd_, F_NOCACHE, 1);
 #endif
 #ifdef F_RDAHEAD
         ::fcntl(fd_, F_RDAHEAD, 0);
@@ -106,10 +108,10 @@ public:
 
         std::fprintf(stderr,
                      "strata metal: MFlashKV ON (hot=%d cells / %d blocks = %.1f MiB RAM across %d QSA layers; "
-                     "logical=%lld cells, disk block=%zu B F_NOCACHE, %d I/O threads)\n",
+                     "logical=%lld cells, disk block=%zu B %s, %d I/O threads)\n",
                      hot_cells(), n_hot_blks_,
                      (double) n_qsa_ * (double) hot_cells() * (double) (k_row_b_ + v_row_b_ + 2 * sc_row_b_) / (1024.0 * 1024.0),
-                     n_qsa_, (long long) max_cells_, blk_disk_bytes_, n_workers_);
+                     n_qsa_, (long long) max_cells_, blk_disk_bytes_, os_cache ? "OS-cache" : "F_NOCACHE", n_workers_);
         return true;
     }
 
@@ -374,6 +376,49 @@ public:
         if (!jobs.empty()) run_jobs(jobs);
     }
 
+    // Copy logical cells [pos0, pos0 + Tn) from QSA layer `qi_src` to `qi_dst` (opt-in T=1 prefill -> T=3 decode).
+    void clone_range(int qi_src, int qi_dst, int64_t pos0, int Tn) {
+        if (Tn <= 0 || qi_src == qi_dst || qi_src < 0 || qi_dst < 0 || qi_src >= n_qsa_ || qi_dst >= n_qsa_) return;
+        const int b0 = (int) (pos0 >> kBlkShift);
+        const int b1 = (int) ((pos0 + Tn - 1) >> kBlkShift);
+        const int nb_tot = b1 - b0 + 1;
+        Layer& Ls = layers_[(size_t) qi_src];
+        Layer& Ld = layers_[(size_t) qi_dst];
+        std::vector<uint8_t> slab;
+        for (int off_b = 0; off_b < nb_tot; off_b += 256) {
+            const int cnt = std::min(256, nb_tot - off_b);
+            const int bb = b0 + off_b;
+            const size_t slab_b = (size_t) cnt * blk_disk_bytes_;
+            if (slab.size() < slab_b) slab.resize(slab_b);
+            bool any_src_disk = false;
+            for (int i = 0; i < cnt; ++i)
+                if (Ls.blk_to_slot[(size_t) (bb + i)] < 0 && Ls.blk_on_disk[(size_t) (bb + i)]) { any_src_disk = true; break; }
+            if (any_src_disk) pread_all(slab.data(), slab_b, disk_off(qi_src, bb));
+            else std::memset(slab.data(), 0, slab_b);
+            for (int i = 0; i < cnt; ++i) {
+                const int b = bb + i;
+                uint8_t* d = slab.data() + (size_t) i * blk_disk_bytes_;
+                const int ss = Ls.blk_to_slot[(size_t) b];
+                if (ss >= 0) {
+                    std::memcpy(d + off_k_, Ls.kq + (size_t) ss * len_k_, len_k_);
+                    std::memcpy(d + off_v_, Ls.vq + (size_t) ss * len_v_, len_v_);
+                    std::memcpy(d + off_ks_, Ls.ksc + (size_t) ss * len_sc_, len_sc_);
+                    std::memcpy(d + off_vs_, Ls.vsc + (size_t) ss * len_sc_, len_sc_);
+                }
+                const int sd = Ld.blk_to_slot[(size_t) b];
+                if (sd >= 0) {
+                    std::memcpy(Ld.kq + (size_t) sd * len_k_, d + off_k_, len_k_);
+                    std::memcpy(Ld.vq + (size_t) sd * len_v_, d + off_v_, len_v_);
+                    std::memcpy(Ld.ksc + (size_t) sd * len_sc_, d + off_ks_, len_sc_);
+                    std::memcpy(Ld.vsc + (size_t) sd * len_sc_, d + off_vs_, len_sc_);
+                    Ld.slot_dirty[(size_t) sd] = 0;
+                }
+                Ld.blk_on_disk[(size_t) b] = 1;
+            }
+            pwrite_all(slab.data(), slab_b, disk_off(qi_dst, bb));
+        }
+    }
+
     // Authoritative linear snapshot read/write for conversation_snapshot.cpp (part: 0=k, 1=v, 2=ksc, 3=vsc).
     // Batches up to 256 blocks (~1 MiB) per aligned F_NOCACHE pread/pwrite so park/restore stays at NVMe line rate.
     bool snapshot_read(int qi, int part, size_t offset, void* dst, size_t n) {
@@ -507,12 +552,15 @@ private:
         int slot;
     };
 
-    static constexpr int kMaxRunBlks = 64;   // up to 256 KiB per coalesced F_NOCACHE pread/pwrite
+    static constexpr int kMaxRunBlks = 64;   // up to 256 KiB per coalesced pread/pwrite
+    static constexpr int kMaxReadGap = 4;    // coalesce reads separated by <=4 blocks (16 KiB) into 1 NVMe pread
     struct IoRun {
         bool is_write;
         int qi;
         int blk0;
-        int count;
+        int span;                 // total disk blocks covered [blk0 .. blk0 + span)
+        int count;                // number of actual entries in blks_off/slots
+        uint8_t blk_off[kMaxRunBlks];
         int slots[kMaxRunBlks];
     };
 
@@ -632,14 +680,14 @@ private:
 
     void exec_run(const IoRun& r, std::vector<uint8_t>& buf) {
         const Layer& L = layers_[(size_t) r.qi];
-        const size_t total_b = (size_t) r.count * blk_disk_bytes_;
+        const size_t total_b = (size_t) r.span * blk_disk_bytes_;
         const uint64_t off = disk_off(r.qi, r.blk0);
         if (buf.size() < total_b) buf.assign(total_b, 0);
         if (r.is_write) {
             if (blk_disk_bytes_ > raw_blk_bytes_) std::memset(buf.data(), 0, total_b);
             for (int i = 0; i < r.count; ++i) {
                 const size_t s = (size_t) r.slots[i];
-                uint8_t* dst = buf.data() + (size_t) i * blk_disk_bytes_;
+                uint8_t* dst = buf.data() + (size_t) r.blk_off[i] * blk_disk_bytes_;
                 std::memcpy(dst + off_k_, L.kq + s * len_k_, len_k_);
                 std::memcpy(dst + off_v_, L.vq + s * len_v_, len_v_);
                 std::memcpy(dst + off_ks_, L.ksc + s * len_sc_, len_sc_);
@@ -652,7 +700,7 @@ private:
             pread_all(buf.data(), total_b, off);
             for (int i = 0; i < r.count; ++i) {
                 const size_t s = (size_t) r.slots[i];
-                const uint8_t* src = buf.data() + (size_t) i * blk_disk_bytes_;
+                const uint8_t* src = buf.data() + (size_t) r.blk_off[i] * blk_disk_bytes_;
                 std::memcpy(L.kq + s * len_k_, src + off_k_, len_k_);
                 std::memcpy(L.vq + s * len_v_, src + off_v_, len_v_);
                 std::memcpy(L.ksc + s * len_sc_, src + off_ks_, len_sc_);
@@ -676,9 +724,16 @@ private:
         for (const auto& j : jobs) {
             if (!runs.empty()) {
                 IoRun& prev = runs.back();
-                if (prev.is_write == j.is_write && prev.qi == j.qi &&
-                    prev.blk0 + prev.count == j.blk && prev.count < kMaxRunBlks) {
-                    prev.slots[prev.count++] = j.slot;
+                const int new_span = j.blk - prev.blk0 + 1;
+                const int gap = j.blk - (prev.blk0 + prev.span);
+                const bool can_merge = prev.is_write == j.is_write && prev.qi == j.qi &&
+                                       prev.count < kMaxRunBlks && new_span <= kMaxRunBlks &&
+                                       (j.is_write ? (gap == 0) : (gap >= 0 && gap <= kMaxReadGap));
+                if (can_merge) {
+                    prev.blk_off[prev.count] = (uint8_t) (j.blk - prev.blk0);
+                    prev.slots[prev.count] = j.slot;
+                    ++prev.count;
+                    prev.span = new_span;
                     continue;
                 }
             }
@@ -686,7 +741,9 @@ private:
             nr.is_write = j.is_write;
             nr.qi = j.qi;
             nr.blk0 = j.blk;
+            nr.span = 1;
             nr.count = 1;
+            nr.blk_off[0] = 0;
             nr.slots[0] = j.slot;
             runs.push_back(nr);
         }
