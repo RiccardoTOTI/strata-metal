@@ -16,26 +16,40 @@ def detect_ram_gib() -> float:
         return 24.0
 
 
-def default_arena_gb(ram_gib: float, mode: str) -> str:
-    # GSQ-RCO-IQ3_XXS total experts file is ~11.0 GB; FWHT K4V4 saves ~0.6-1.06 GB KV.
+def default_arena_gb(ram_gib: float, mode: str, max_context: int, kv_ssd: bool) -> str:
+    # GSQ-RCO-IQ3_XXS total experts file is ~11.0 GB; FWHT K4V4 + FP16 indexer + MFlashKV keeps KV constant in RAM.
     if ram_gib >= 44:
         return "11.5"  # 100% resident on 48+ GB Macs
     if ram_gib >= 30:
+        if max_context >= 1048576:
+            return {"t1": "11.5", "t2": "11.0", "t3": "10.5"}[mode]
         return "11.5" if mode == "t1" else "11.0"
     if ram_gib >= 22:
+        if kv_ssd:
+            if max_context >= 1048576:
+                return {"t1": "9.5", "t2": "8.5", "t3": "8.0"}[mode]
+            if max_context >= 524288:
+                return {"t1": "10.0", "t2": "9.5", "t3": "9.0"}[mode]
+            return {"t1": "10.5", "t2": "10.0", "t3": "9.5"}[mode]
         return {"t1": "10.4", "t2": "9.0", "t3": "7.5"}[mode]
     return {"t1": "5.5", "t2": "4.8", "t3": "4.2"}[mode]
 
 
-def default_prompt_chunk(ram_gib: float, mode: str) -> str:
+def default_prompt_chunk(ram_gib: float, mode: str, max_context: int) -> str:
     if ram_gib >= 44:
-        return "4096"
+        return "2048" if max_context >= 1048576 else "4096"
+    if max_context >= 524288:
+        return "512"
     if ram_gib < 30 and mode == "t3":
         return "1024"
     return "2048"
 
 
-def default_spill_mib(ram_gib: float) -> int:
+def default_spill_mib(ram_gib: float, max_context: int) -> int:
+    if max_context >= 1048576:
+        return 16384
+    if max_context >= 524288:
+        return 12288
     return 12288 if ram_gib >= 44 else 6144
 
 
@@ -72,9 +86,13 @@ def main() -> int:
     ap.add_argument("--no-vision", action="store_true", help="Disable elastic CPU Vision sidecar")
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=10101)
-    ap.add_argument("--max-context", type=int, default=262144)
-    ap.add_argument("--arena-gb", default="", help="Expert arena size in GB (default: auto by RAM & mode)")
-    ap.add_argument("--prompt-chunk", default="", help="Prefill chunk tokens (default: 2048 on <=36GB, 4096 on >=48GB)")
+    ap.add_argument("--max-context", type=int, default=262144, help="Native context up to 1048576 (1M) with MFlashKV")
+    ap.add_argument("--kv-ssd", action="store_true", help="Enable MFlashKV lossless tiered NVMe SSD QSA KV cache (auto-on >262K)")
+    ap.add_argument("--no-kv-ssd", action="store_true", help="Force full-RAM KV cache even above 262K")
+    ap.add_argument("--kv-hot-k", type=int, default=32, help="MFlashKV hot RAM pool in thousands of cells (default: 32 = 180/324 MiB)")
+    ap.add_argument("--no-idx-fp16", action="store_true", help="Keep QSA pooled indexer keys in FP32 instead of FP16")
+    ap.add_argument("--arena-gb", default="", help="Expert arena size in GB (default: auto by RAM, mode, and context)")
+    ap.add_argument("--prompt-chunk", default="", help="Prefill chunk tokens (default: auto by RAM, mode, and context)")
     args = ap.parse_args()
 
     repo = Path(args.repo_root).resolve()
@@ -111,10 +129,12 @@ def main() -> int:
             mask_path = Path(args.reap_mask).resolve()
 
     ram_gib = detect_ram_gib()
-    arena_gb = args.arena_gb or default_arena_gb(ram_gib, args.mode)
-    prompt_chunk = args.prompt_chunk or default_prompt_chunk(ram_gib, args.mode)
+    use_kv_ssd = (args.kv_ssd or args.max_context > 262144) and (not args.no_kv_ssd)
+    use_idx_fp16 = not args.no_idx_fp16
+    arena_gb = args.arena_gb or default_arena_gb(ram_gib, args.mode, args.max_context, use_kv_ssd)
+    prompt_chunk = args.prompt_chunk or default_prompt_chunk(ram_gib, args.mode, args.max_context)
     conv_mib = default_conv_cache_mib(ram_gib)
-    spill_mib = default_spill_mib(ram_gib)
+    spill_mib = default_spill_mib(ram_gib, args.max_context)
 
     use_dflash2 = (not args.no_dflash2) and (dflash2.is_file() or bool(args.dflash2))
     use_draft_vocab = use_dflash2 and (draft_vocab.is_file() or bool(args.draft_vocab))
@@ -185,6 +205,7 @@ def main() -> int:
         "STRATA_PREFILL_CPU_SHARE": "0",
         "STRATA_METAL_KV_V4": "0",
         "STRATA_METAL_KV_K4": "1",
+        "STRATA_METAL_IDX_FP16": "1" if use_idx_fp16 else "0",
         "STRATA_METAL_ARENA_GB": str(arena_gb),
         "STRATA_METAL_WIRE_ARENA": "1",
         "STRATA_METAL_PREFETCH": "0",
@@ -196,6 +217,9 @@ def main() -> int:
         "STRATA_METAL_GDN_SCANF": "1",
         "STRATA_CACHE_MESSAGE_BOUNDARY": "1",
     }
+    if use_kv_ssd:
+        env["STRATA_METAL_KV_SSD"] = "1"
+        env["STRATA_METAL_KV_HOT_K"] = str(max(8, args.kv_hot_k))
     if profile.is_file() or args.profile:
         env["STRATA_METAL_EXPERT_PROFILE"] = str(profile)
     if loop_passes > 1 and not args.no_adaptive:
@@ -246,8 +270,9 @@ def main() -> int:
         f.write("\n")
 
     print(
-        f"Wrote {out_path} (mode={args.mode}, RAM={ram_gib:.0f} GiB -> arena={arena_gb} GB, "
-        f"kv=FWHT-K4V4, dflash2={'on' if use_dflash2 else 'off'}, "
+        f"Wrote {out_path} (mode={args.mode}, ctx={args.max_context}, RAM={ram_gib:.0f} GiB -> arena={arena_gb} GB, "
+        f"kv=FWHT-K4V4{'+idx16' if use_idx_fp16 else ''}{f'+mflashkv({args.kv_hot_k}K)' if use_kv_ssd else ''}, "
+        f"dflash2={'on' if use_dflash2 else 'off'}, "
         f"adaptive={'on' if (loop_passes > 1 and not args.no_adaptive) else 'off'}, "
         f"mask={mask_path.name if mask_path else 'none'}, vision={'on' if use_vision else 'off'})"
     )

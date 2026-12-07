@@ -1,28 +1,30 @@
-# Qwen4-35B-A3B (`GSQ-RCO-IQ3_XXS`) on Strata Metal — 256K `FWHT K4V4` + DFlash 2 + REAP + Looped v4 Phase-Adaptive
+# Qwen4-35B-A3B (`GSQ-RCO-IQ3_XXS`) on Strata Metal — 256K–1M `FWHT K4V4` + MFlashKV + DFlash 2 + REAP + Looped v4 Phase-Adaptive
 
-Reproducible preset for running **Qwen4-35B-A3B `GSQ-RCO-IQ3_XXS`** on **Apple Silicon (24 GB+ Unified Memory, macOS 26+ Metal 4)** in three modes:
+Reproducible preset for running **Qwen4-35B-A3B `GSQ-RCO-IQ3_XXS`** on **Apple Silicon (24 GB+ Unified Memory, macOS 26+ Metal 4)** up to its full **native `1,048,576` (`1M`) context** (zero YaRN needed) in three modes:
 
-- **`t1` (Lossless 40-layer, default):** `10.4 GB` wired expert arena (`99.0%` hit rate), **`93.0 tok/s`** on `<think>` math+code (`10/10` pass), **`54–104 tok/s`** across prose/code/JSON/edits.
-- **`t2` (Looped v4 `T=2` Phase-Adaptive):** `56` logical layers inside `<think>`, switches to `T=1 + DFlash 2` after `</think>` (`9.4 GB` arena).
-- **`t3` (Looped v4 `T=3` Phase-Adaptive):** `72` logical layers inside `<think>`, switches to `T=1 + DFlash 2` after `</think>` (`8.6 GB` arena) — **`-43%` wall time** and **`+72%` speed (`48.4 -> 83.4 tok/s`)** with exact accuracy parity (`9/10` vs `9/10`) and multi-turn conversation-cache rewind safety.
+- **`t1` (Lossless 40-layer, default):** `10.4 GB` wired expert arena at 256K (`9.5 GB` at **1M**!), `99.0%` hit rate, **`93.0 tok/s`** on `<think>` math+code (`10/10` pass), **`44.6 tok/s`** decode at 40K inside a 1M context window.
+- **`t2` (Looped v4 `T=2` Phase-Adaptive):** `56` logical layers inside `<think>`, switches to `T=1 + DFlash 2` after `</think>`.
+- **`t3` (Looped v4 `T=3` Phase-Adaptive):** `72` logical layers inside `<think>`, switches to `T=1 + DFlash 2` after `</think>` (`9.5 GB` arena at 256K / `9.0 GB` at **512K** / `8.0 GB` at **1M** with MFlashKV) — **`-43%` wall time** and **`+72%` speed (`48.4 -> 83.4 tok/s`)** with exact accuracy parity (`9/10` vs `9/10`).
 
 All three modes share:
-- **Metal `FWHT-256 + per-32 K4V4` KV cache** (`STRATA_METAL_KV_K4=1`, 262,144 max context, `-604 MiB` on `T=1` / `-1.06 GB` on `T=3`, `12.2K 3-Needle NIAH 3/3`, `KL = 0.0001`).
+- **Metal `FWHT-256 + per-32 K4V4` KV cache** (`STRATA_METAL_KV_K4=1`) + **FP16 QSA indexer** (`STRATA_METAL_IDX_FP16=1`, halves indexer RAM to `0.67 GB` at 1M `T=1`, `mean_KL = 0.000006`, `100%` top-1, `3/3` NIAH).
+- **MFlashKV 100%-lossless tiered NVMe SSD QSA KV cache** (`STRATA_METAL_KV_SSD=1`, `--kv-ssd` or auto-on above `262144`): keeps a fixed `32K`-cell hot RAM pool (`180 MiB` across 10 QSA layers on `T=1`, `324 MiB` across 18 QSA layers on `T=3`) backed by an unlinked, 4 KiB-aligned `F_NOCACHE` sparse NVMe file with 6 parallel I/O threads and contiguous 256 KiB run coalescing (`mean_KL = 0.000000`, `46/46` bit-exact parity under 372K forced evictions, `99.88%` hit rate at 40K, full park/restore SSD spill support).
 - **DFlash 2 speculative decoding** (`--spec 8`) with a **zero-CJK EN+Code+RU 85k draft vocab** (`build_draft_vocab.py`, `-44 MiB`, `2.97 ms`, 100% lossless).
 - **REAP-calibrated lossless routing profile** (`expert-profile-en-code-ru.bin`, calibrated on 25,328 EN/Code/Math/RU tokens) + opt-in CJK-tail router masks (`mask_reap_10.strm`, `mask_reap_165.strm`).
-- **Isolated persistent SSD conversation spill cache** (Metal `session_identity` automatically isolates `T=1`, `T=2`, `T=3`, and `K4V4` snapshots).
+- **Isolated persistent SSD conversation spill cache** (Metal `session_identity` automatically isolates `T=1`, `T=2`, `T=3`, `K4V4`, and `IDX_FP16` snapshots).
 - **Optional elastic CPU Vision sidecar** (`strata-vision`, 0 idle RAM when unused) and runtime `cvec` steering.
 
 ---
 
 ## Measured Performance (Apple M4 Pro 24 GB)
 
-| Mode | Quality Gate | `<think>` Bench (`tok/s` / wall) | Code / JSON / Edit (`tok/s`) | Hit Rate / SSD Wait | Arena (`mlock`) |
-|:---|:---|:---|:---|:---|---:|
-| **`t1` Lossless** | `10/10`, `KL=0.000`, NIAH `3/3` | **`93.0 tok/s` / `5.85 s`** | `74.9 / 86.5 / 104.0` | `99.00%` / `4.50 ms` | `10.4 GB` |
-| `t1` + `mask_reap_10` (opt-in) | `9/10`, `top1 4/4`, NIAH `KL 0.015` | `~96 tok/s` | `~80 / 93 / 108` | `99.53%` / `2.37 ms` | `10.4 GB` |
-| `t1` + `mask_reap_165` (opt-in) | `9/10` (`7/7` code), NIAH `KL 0.099` | `~100 tok/s` | `86.2 / 100.4 / 112.2` | `99.89%` / `0.67 ms` | `10.4 GB` |
-| **`t3` Phase-Adaptive** (`ADAPTIVE=1`) | **`9/10`** (= full `T=3`), multi-turn PASS | **`83.4 tok/s` / `7.00 s`** | `66.5 / 83.6 / 58.0 (think+long)` | `98.8%` w/ `mask_reap_165` | `8.6 GB` |
+| Mode & Context | Quality / Parity Gate | Speed (`tok/s`) | Hot KV / `cx_alloc` | Arena (`mlock 100%`) |
+|:---|:---|:---|:---|---:|
+| **`t1` 256K** (full RAM) | `10/10`, `KL=0.000`, NIAH `3/3` | `93.0` think / `75–104` code-edit | `1.51 GiB` KV | `10.4 GB` |
+| **`t1` 1M (`1,048,576`)** + MFlashKV `32K` | **40K 3-Needle NIAH `3/3`**, `99.88%` hit | **`455.8` prefill / `44.6` decode** @ 40K | `180 MiB` hot / `3.90 GiB` | **`9.5 GB`** |
+| **`t3` 256K** Phase-Adaptive (`ADAPTIVE=1`) | `9/10` (= full `T=3`), multi-turn PASS | `83.4` think / `66–84` code-json | `2.72 GiB` KV (or `324 MiB` w/ SSD) | `7.5 GB` (`9.5 GB` w/ SSD) |
+| **`t3` 512K (`524,288`)** + MFlashKV | **12.2K 3-Needle NIAH `3/3`**, `99.36%` hit | **`48.2` decode** @ 12.2K | `81–324 MiB` hot / `3.71 GiB` | **`9.0 GB`** |
+| **`t3` 1M (`1,048,576`)** + MFlashKV `32K` | `planned 14.6 / 18.8 GB` cap | **`61.5` decode** | `324 MiB` hot / `4.64 GiB` | **`8.0 GB`** |
 
 ---
 
