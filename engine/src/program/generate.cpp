@@ -14830,6 +14830,22 @@ int main(int argc, char** argv) {
             // saved with that stage's image, under its device; stage 0's image holds none
             const strata::core::QsaState* draft0 = src.draft0;   // no --mtp: no draft K/V (snapshots accept null)
             auto draft_of = [&](size_t k) -> const strata::core::QsaState* { return k + 1 == n_st ? src.draft_last : nullptr; };
+            // Prune any stale checkpoint that is not a valid prefix of src.ids so a single rewound/diverged
+            // checkpoint can never cause view_validate() to abort parking a live conversation.
+            {
+                auto bad_ckpt = [&](const ConvCheckpoint& c) {
+                    if (c.ids.empty() || c.ids.size() > src.ids.size() ||
+                        !std::equal(c.ids.begin(), c.ids.end(), src.ids.begin())) return true;
+                    size_t img = 0;
+                    for (const auto& k : src.imgs) {
+                        if ((uint64_t) k.start >= c.ids.size()) break;
+                        if (img >= c.imgs.size() || !(c.imgs[img++] == k)) return true;
+                    }
+                    return img != c.imgs.size();
+                };
+                if (ckpt_pool.on()) ckpt_pool.erase_if(src.checks, bad_ckpt);
+                else src.checks.erase(std::remove_if(src.checks.begin(), src.checks.end(), bad_ckpt), src.checks.end());
+            }
             std::vector<ConvCheckpoint>& checks = src.checks;
             strata::core::ConversationCheckpointSplit cs;
             if (n_st > 0) cs = strata::core::conversation_checkpoints_split(std::move(checks), n_st);   // #752: two-phase; a bad_alloc leaves `checks` whole
@@ -24346,6 +24362,12 @@ int main(int argc, char** argv) {
                     if (clean != nullptr && checkpoint_restore(*clean, ss, g)) {
                         live = clean->ids;
                         live_imgs = clean->imgs;
+                        auto stale_ckpt = [&](const ConvCheckpoint& c) {
+                            return c.ids.empty() || c.ids.size() > live.size() ||
+                                   !std::equal(c.ids.begin(), c.ids.end(), live.begin());
+                        };
+                        if (ckpt_pool.on()) ckpt_pool.erase_if(checks, stale_ckpt);
+                        else checks.erase(std::remove_if(checks.begin(), checks.end(), stale_ckpt), checks.end());
                     } else {
                         live_ok = false;
                     }
