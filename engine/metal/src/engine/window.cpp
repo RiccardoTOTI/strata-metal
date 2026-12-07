@@ -5110,9 +5110,10 @@ bool mtp_draft(int T, const int32_t* tokens, int64_t p, int a, int max_steps, in
 #include "dflash2.inc"
 
 }  // namespace strata::metal_engine
-namespace strata::gpu { void* host_view(const void* device_pointer); }
+namespace strata::gpu { void* host_view(const void* device_pointer); void keep_device_allocation(const void* p); }
 namespace strata::kernels {
 void mrope_table_set(const int32_t* device_table) {
+    if (device_table) strata::gpu::keep_device_allocation(device_table);
     strata::metal_engine::g_mrope_dev = device_table;
     strata::metal_engine::g_mrope_host =
         device_table ? (const int32_t*) strata::gpu::host_view(device_table) : nullptr;

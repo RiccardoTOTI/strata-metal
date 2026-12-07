@@ -44,6 +44,7 @@ struct Alloc {
     size_t bytes = 0;
     bool host = false;   // from host_alloc (the host code holds the CPU address)
     bool purged = false; // purge_device_allocations: its memory given back (any later copy is an error)
+    bool keep = false;   // explicitly pinned against purge_device_allocations (e.g. live M-RoPE table at >=512K)
 };
 
 struct Op {
@@ -326,6 +327,27 @@ void* host_view(const void* p) {
 // the CUDA-shaped kernels (the pack's dense pool, the native head, ...) are never read on Metal.  On a small Mac their
 // memory is worth more as expert arena: every device (not host) allocation of min_bytes or more is made purgeable-empty
 // and dropped from the residency set.  Returns the bytes given back.
+void keep_device_allocation(const void* p) {
+    if (!p) return;
+    Runtime& r = rt();
+    std::lock_guard<std::mutex> lk(r.mu);
+    const uintptr_t addr = (uintptr_t) p;
+    auto it = r.by_gpu.upper_bound((uint64_t) addr);
+    if (it != r.by_gpu.begin()) {
+        --it;
+        if ((uint64_t) addr < it->first + it->second.bytes) {
+            it->second.keep = true;
+            return;
+        }
+    }
+    auto itc = r.by_cpu.upper_bound(addr);
+    if (itc != r.by_cpu.begin()) {
+        --itc;
+        auto itg = r.by_gpu.find(itc->second);
+        if (itg != r.by_gpu.end() && addr < itc->first + itg->second.bytes) itg->second.keep = true;
+    }
+}
+
 uint64_t purge_device_allocations(size_t min_bytes) {
     Runtime& r = rt();
     device_synchronize();
@@ -334,6 +356,7 @@ uint64_t purge_device_allocations(size_t min_bytes) {
     uint64_t n = 0, kept_dev = 0, kept_host = 0;
     for (auto& [gpu, a] : r.by_gpu) {
         if (a.purged) continue;
+        if (a.keep) { (a.host ? kept_host : kept_dev) += a.bytes; continue; }
         // Host allocations >= 256 MiB on Metal are exclusively CUDA's NativeEmbed table (~1 GB),
         // which the Metal decode window never reads (it reads token_embd.weight directly from its wrapped GGUF).
         if (a.host && a.bytes < (256u << 20)) { kept_host += a.bytes; continue; }
