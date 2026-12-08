@@ -1,0 +1,356 @@
+{
+ "when": "2026-12-08T11:57:56",
+ "model": "Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS",
+ "engine_pid": 25625,
+ "fill_to_tokens": 119641,
+ "idle_sample": {
+  "t": 0.0,
+  "swap_mb": 9533.56,
+  "engine_rss_mb": 9949.0,
+  "wrapper_rss_mb": 58.5
+ },
+ "swap_mb": {
+  "start": 9533.56,
+  "end": 8710.31,
+  "max": 9533.56
+ },
+ "engine_rss_mb": {
+  "start": 9949.0,
+  "end": 9829.8,
+  "max": 10199.3
+ },
+ "decodes": [
+  {
+   "ttft_s": 3.84,
+   "decode_tok_s": 57.9,
+   "comp": 200,
+   "prompt_tokens": 42
+  },
+  {
+   "ttft_s": 0.074,
+   "decode_tok_s": 65.8,
+   "comp": 200,
+   "prompt_tokens": 42
+  },
+  {
+   "ttft_s": 0.072,
+   "decode_tok_s": 65.8,
+   "comp": 200,
+   "prompt_tokens": 42
+  },
+  {
+   "ttft_s": 0.06,
+   "decode_tok_s": 66.4,
+   "comp": 200,
+   "prompt_tokens": 42
+  },
+  {
+   "ttft_s": 0.061,
+   "decode_tok_s": 66.1,
+   "comp": 200,
+   "prompt_tokens": 42
+  },
+  {
+   "ttft_s": 0.06,
+   "decode_tok_s": 66.4,
+   "comp": 200,
+   "prompt_tokens": 42
+  },
+  {
+   "ttft_s": 0.062,
+   "decode_tok_s": 66.4,
+   "comp": 200,
+   "prompt_tokens": 42
+  },
+  {
+   "ttft_s": 0.06,
+   "decode_tok_s": 66.3,
+   "comp": 200,
+   "prompt_tokens": 42
+  }
+ ],
+ "samples": [
+  {
+   "t": 0.0,
+   "swap_mb": 9533.56,
+   "engine_rss_mb": 9949.0,
+   "wrapper_rss_mb": 58.5
+  },
+  {
+   "t": 5.0,
+   "swap_mb": 9049.31,
+   "engine_rss_mb": 9758.2,
+   "wrapper_rss_mb": 28.6
+  },
+  {
+   "t": 10.1,
+   "swap_mb": 9049.31,
+   "engine_rss_mb": 9614.3,
+   "wrapper_rss_mb": 20.3
+  },
+  {
+   "t": 15.1,
+   "swap_mb": 9049.31,
+   "engine_rss_mb": 9576.6,
+   "wrapper_rss_mb": 19.5
+  },
+  {
+   "t": 20.1,
+   "swap_mb": 9025.31,
+   "engine_rss_mb": 9574.8,
+   "wrapper_rss_mb": 30.6
+  },
+  {
+   "t": 25.2,
+   "swap_mb": 8962.19,
+   "engine_rss_mb": 9784.0,
+   "wrapper_rss_mb": 14.2
+  },
+  {
+   "t": 30.2,
+   "swap_mb": 9089.12,
+   "engine_rss_mb": 9614.5,
+   "wrapper_rss_mb": 17.0
+  },
+  {
+   "t": 35.3,
+   "swap_mb": 9343.0,
+   "engine_rss_mb": 9417.9,
+   "wrapper_rss_mb": 16.1
+  },
+  {
+   "t": 40.3,
+   "swap_mb": 9394.88,
+   "engine_rss_mb": 9421.1,
+   "wrapper_rss_mb": 20.2
+  },
+  {
+   "t": 45.3,
+   "swap_mb": 9370.88,
+   "engine_rss_mb": 9430.3,
+   "wrapper_rss_mb": 20.2
+  },
+  {
+   "t": 50.4,
+   "swap_mb": 9370.88,
+   "engine_rss_mb": 9507.1,
+   "wrapper_rss_mb": 20.3
+  },
+  {
+   "t": 55.4,
+   "swap_mb": 9338.88,
+   "engine_rss_mb": 9466.9,
+   "wrapper_rss_mb": 20.2
+  },
+  {
+   "t": 60.5,
+   "swap_mb": 9286.44,
+   "engine_rss_mb": 9610.8,
+   "wrapper_rss_mb": 34.0
+  },
+  {
+   "t": 65.5,
+   "swap_mb": 9278.44,
+   "engine_rss_mb": 9527.4,
+   "wrapper_rss_mb": 24.9
+  },
+  {
+   "t": 70.5,
+   "swap_mb": 9246.44,
+   "engine_rss_mb": 9535.3,
+   "wrapper_rss_mb": 23.8
+  },
+  {
+   "t": 75.6,
+   "swap_mb": 9230.44,
+   "engine_rss_mb": 9546.7,
+   "wrapper_rss_mb": 23.8
+  },
+  {
+   "t": 80.6,
+   "swap_mb": 9222.44,
+   "engine_rss_mb": 9561.3,
+   "wrapper_rss_mb": 23.9
+  },
+  {
+   "t": 85.7,
+   "swap_mb": 9214.44,
+   "engine_rss_mb": 9636.7,
+   "wrapper_rss_mb": 23.9
+  },
+  {
+   "t": 90.7,
+   "swap_mb": 9198.44,
+   "engine_rss_mb": 9639.4,
+   "wrapper_rss_mb": 23.9
+  },
+  {
+   "t": 95.7,
+   "swap_mb": 9190.38,
+   "engine_rss_mb": 9803.2,
+   "wrapper_rss_mb": 37.8
+  },
+  {
+   "t": 100.8,
+   "swap_mb": 9182.38,
+   "engine_rss_mb": 9758.4,
+   "wrapper_rss_mb": 37.9
+  },
+  {
+   "t": 105.8,
+   "swap_mb": 8990.38,
+   "engine_rss_mb": 9676.9,
+   "wrapper_rss_mb": 23.6
+  },
+  {
+   "t": 110.9,
+   "swap_mb": 8990.38,
+   "engine_rss_mb": 9668.2,
+   "wrapper_rss_mb": 23.6
+  },
+  {
+   "t": 115.9,
+   "swap_mb": 8990.38,
+   "engine_rss_mb": 9678.2,
+   "wrapper_rss_mb": 23.6
+  },
+  {
+   "t": 120.9,
+   "swap_mb": 8990.38,
+   "engine_rss_mb": 9715.9,
+   "wrapper_rss_mb": 20.7
+  },
+  {
+   "t": 126.0,
+   "swap_mb": 8982.38,
+   "engine_rss_mb": 9710.4,
+   "wrapper_rss_mb": 20.7
+  },
+  {
+   "t": 131.0,
+   "swap_mb": 8982.38,
+   "engine_rss_mb": 9729.6,
+   "wrapper_rss_mb": 20.7
+  },
+  {
+   "t": 136.1,
+   "swap_mb": 8982.38,
+   "engine_rss_mb": 9821.4,
+   "wrapper_rss_mb": 38.8
+  },
+  {
+   "t": 141.1,
+   "swap_mb": 8966.38,
+   "engine_rss_mb": 9801.3,
+   "wrapper_rss_mb": 22.9
+  },
+  {
+   "t": 146.1,
+   "swap_mb": 8958.38,
+   "engine_rss_mb": 9783.8,
+   "wrapper_rss_mb": 21.8
+  },
+  {
+   "t": 151.2,
+   "swap_mb": 8958.38,
+   "engine_rss_mb": 9717.6,
+   "wrapper_rss_mb": 21.6
+  },
+  {
+   "t": 156.2,
+   "swap_mb": 8958.38,
+   "engine_rss_mb": 9716.6,
+   "wrapper_rss_mb": 21.0
+  },
+  {
+   "t": 161.3,
+   "swap_mb": 8918.31,
+   "engine_rss_mb": 9776.8,
+   "wrapper_rss_mb": 21.0
+  },
+  {
+   "t": 166.3,
+   "swap_mb": 8918.31,
+   "engine_rss_mb": 9741.2,
+   "wrapper_rss_mb": 21.0
+  },
+  {
+   "t": 171.3,
+   "swap_mb": 8910.31,
+   "engine_rss_mb": 9845.2,
+   "wrapper_rss_mb": 41.2
+  },
+  {
+   "t": 176.4,
+   "swap_mb": 8894.31,
+   "engine_rss_mb": 9740.0,
+   "wrapper_rss_mb": 22.3
+  },
+  {
+   "t": 181.4,
+   "swap_mb": 8886.31,
+   "engine_rss_mb": 9739.9,
+   "wrapper_rss_mb": 22.4
+  },
+  {
+   "t": 186.5,
+   "swap_mb": 8870.31,
+   "engine_rss_mb": 9681.8,
+   "wrapper_rss_mb": 22.4
+  },
+  {
+   "t": 191.5,
+   "swap_mb": 8870.31,
+   "engine_rss_mb": 9654.4,
+   "wrapper_rss_mb": 22.3
+  },
+  {
+   "t": 196.5,
+   "swap_mb": 8846.31,
+   "engine_rss_mb": 9585.8,
+   "wrapper_rss_mb": 20.4
+  },
+  {
+   "t": 201.6,
+   "swap_mb": 8822.31,
+   "engine_rss_mb": 9571.3,
+   "wrapper_rss_mb": 20.5
+  },
+  {
+   "t": 206.6,
+   "swap_mb": 8806.31,
+   "engine_rss_mb": 9588.9,
+   "wrapper_rss_mb": 20.4
+  },
+  {
+   "t": 211.7,
+   "swap_mb": 8774.31,
+   "engine_rss_mb": 10133.7,
+   "wrapper_rss_mb": 19.9
+  },
+  {
+   "t": 216.7,
+   "swap_mb": 8766.31,
+   "engine_rss_mb": 10199.3,
+   "wrapper_rss_mb": 28.6
+  },
+  {
+   "t": 221.7,
+   "swap_mb": 8718.31,
+   "engine_rss_mb": 9829.3,
+   "wrapper_rss_mb": 28.2
+  },
+  {
+   "t": 226.8,
+   "swap_mb": 8710.31,
+   "engine_rss_mb": 9829.5,
+   "wrapper_rss_mb": 28.3
+  },
+  {
+   "t": 231.8,
+   "swap_mb": 8710.31,
+   "engine_rss_mb": 9829.8,
+   "wrapper_rss_mb": 28.4
+  }
+ ]
+}
