@@ -1,0 +1,223 @@
+{
+ "when": "2026-12-08T11:46:34",
+ "url": "http://127.0.0.1:8080",
+ "model": "Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS",
+ "host_note": "M4 Pro 24GB, macOS 27.2",
+ "cases": {
+  "short_question": {
+   "runs": [
+    {
+     "ttft_s": 3.024,
+     "decode_s": 0.257,
+     "wall_s": 3.281,
+     "toks": 17,
+     "decode_tok_s": 66.2,
+     "prompt_tokens": 38
+    },
+    {
+     "ttft_s": 0.078,
+     "decode_s": 0.17,
+     "wall_s": 0.248,
+     "toks": 17,
+     "decode_tok_s": 100.0,
+     "prompt_tokens": 38
+    }
+   ],
+   "best": {
+    "ttft_s": 0.078,
+    "decode_s": 0.17,
+    "wall_s": 0.248,
+    "toks": 17,
+    "decode_tok_s": 100.0,
+    "prompt_tokens": 38
+   }
+  },
+  "math_reasoning": {
+   "runs": [
+    {
+     "ttft_s": 0.835,
+     "decode_s": 4.86,
+     "wall_s": 5.695,
+     "toks": 400,
+     "decode_tok_s": 82.3,
+     "prompt_tokens": 71
+    },
+    {
+     "ttft_s": 0.079,
+     "decode_s": 4.137,
+     "wall_s": 4.216,
+     "toks": 400,
+     "decode_tok_s": 96.7,
+     "prompt_tokens": 71
+    }
+   ],
+   "best": {
+    "ttft_s": 0.079,
+    "decode_s": 4.137,
+    "wall_s": 4.216,
+    "toks": 400,
+    "decode_tok_s": 96.7,
+    "prompt_tokens": 71
+   }
+  },
+  "code_edit": {
+   "runs": [
+    {
+     "ttft_s": 0.628,
+     "decode_s": 2.908,
+     "wall_s": 3.536,
+     "toks": 250,
+     "decode_tok_s": 86.0,
+     "prompt_tokens": 46
+    },
+    {
+     "ttft_s": 0.071,
+     "decode_s": 2.578,
+     "wall_s": 2.648,
+     "toks": 250,
+     "decode_tok_s": 97.0,
+     "prompt_tokens": 46
+    }
+   ],
+   "best": {
+    "ttft_s": 0.071,
+    "decode_s": 2.578,
+    "wall_s": 2.648,
+    "toks": 250,
+    "decode_tok_s": 97.0,
+    "prompt_tokens": 46
+   }
+  },
+  "prefill_2k": {
+   "runs": [
+    {
+     "ttft_s": 2.789,
+     "decode_s": 0.169,
+     "wall_s": 2.958,
+     "toks": 8,
+     "decode_tok_s": 47.4,
+     "prompt_tokens": 1750
+    },
+    {
+     "ttft_s": 0.07,
+     "decode_s": 0.108,
+     "wall_s": 0.178,
+     "toks": 8,
+     "decode_tok_s": 73.8,
+     "prompt_tokens": 1750
+    }
+   ],
+   "best": {
+    "ttft_s": 0.07,
+    "decode_s": 0.108,
+    "wall_s": 0.178,
+    "toks": 8,
+    "decode_tok_s": 73.8,
+    "prompt_tokens": 1750
+   }
+  },
+  "prefill_8k": {
+   "runs": [
+    {
+     "ttft_s": 9.926,
+     "decode_s": 0.188,
+     "wall_s": 10.114,
+     "toks": 8,
+     "decode_tok_s": 42.5,
+     "prompt_tokens": 6883
+    },
+    {
+     "ttft_s": 0.105,
+     "decode_s": 0.122,
+     "wall_s": 0.228,
+     "toks": 8,
+     "decode_tok_s": 65.3,
+     "prompt_tokens": 6883
+    }
+   ],
+   "best": {
+    "ttft_s": 0.105,
+    "decode_s": 0.122,
+    "wall_s": 0.228,
+    "toks": 8,
+    "decode_tok_s": 65.3,
+    "prompt_tokens": 6883
+   }
+  },
+  "prefill_32k": {
+   "runs": [
+    {
+     "ttft_s": 39.115,
+     "decode_s": 0.18,
+     "wall_s": 39.295,
+     "toks": 8,
+     "decode_tok_s": 44.5,
+     "prompt_tokens": 27357
+    },
+    {
+     "ttft_s": 0.077,
+     "decode_s": 0.128,
+     "wall_s": 0.205,
+     "toks": 8,
+     "decode_tok_s": 62.6,
+     "prompt_tokens": 27357
+    }
+   ],
+   "best": {
+    "ttft_s": 0.077,
+    "decode_s": 0.128,
+    "wall_s": 0.205,
+    "toks": 8,
+    "decode_tok_s": 62.6,
+    "prompt_tokens": 27357
+   }
+  },
+  "conversation_cold": {
+   "ttft_s": 0.692,
+   "decode_s": 1.794,
+   "wall_s": 2.486,
+   "toks": 120,
+   "decode_tok_s": 66.9,
+   "prompt_tokens": 71
+  },
+  "conversation_warm": {
+   "ttft_s": 0.067,
+   "decode_s": 1.705,
+   "wall_s": 1.773,
+   "toks": 120,
+   "decode_tok_s": 70.4,
+   "prompt_tokens": 71
+  }
+ },
+ "prefill_unique": {
+  "3462tok": {
+   "ttft_s": 7.16,
+   "prefill_tok_s": 483.7
+  },
+  "13700tok": {
+   "ttft_s": 20.05,
+   "prefill_tok_s": 683.3
+  },
+  "54647tok": {
+   "ttft_s": 79.09,
+   "prefill_tok_s": 690.9
+  },
+  "111778tok": {
+   "ttft_s": 170.51,
+   "prefill_tok_s": 655.6
+  }
+ },
+ "summary": {
+  "decode_tok_s": {
+   "math": 96.7,
+   "code": 97.0,
+   "short": 100.0
+  },
+  "ttft_warm_s": 0.07,
+  "prefill_tok_s": {
+   "range": "484-691",
+   "at_54k": 690.9
+  },
+  "note": "server t1 512K; prefix-cache attivo (2a richiesta ~0.07s TTFT)"
+ }
+}
