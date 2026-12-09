@@ -1,0 +1,160 @@
+name: Metal Release
+
+# Builds and publishes a versioned, standalone Apple Silicon (arm64 macOS 26+ Metal 4)
+# release tarball + SHA-256 checksum on version tag push (`v*`) or manual dispatch.
+#
+# Usage:
+#   git tag v0.2.28-metal.1 && git push origin v0.2.28-metal.1
+# or trigger manually from GitHub Actions -> Metal Release -> Run workflow.
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Release version tag (e.g. v0.2.28-metal.1)'
+        required: true
+        type: string
+      prerelease:
+        description: 'Mark release as pre-release'
+        required: false
+        default: false
+        type: boolean
+      draft:
+        description: 'Create as draft release'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: macos-26
+    timeout-minutes: 45
+    env:
+      METAL_CPP_URL: https://developer.apple.com/metal/cpp/files/metal-cpp_26.zip
+      METAL_CPP_SHA256: 4df3c078b9aadcb516212e9cb03004cbc5ce9a3e9c068fa3144d021db585a3a4
+      CCACHE_DIR: ${{ runner.temp }}/ccache
+      CCACHE_MAXSIZE: 2G
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Resolve release version
+        id: ver
+        run: |
+          if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
+            VER="${{ inputs.version }}"
+          else
+            VER="${GITHUB_REF_NAME}"
+          fi
+          echo "version=$VER" >> "$GITHUB_OUTPUT"
+          echo "Building release $VER (sha=$(git rev-parse --short=12 HEAD))"
+
+      - name: Install build tools
+        run: brew install ninja ccache
+
+      - name: Cache metal-cpp
+        id: cache-mcpp
+        uses: actions/cache@v4
+        with:
+          path: _mcpp
+          key: metal-cpp-26-${{ env.METAL_CPP_SHA256 }}
+
+      - name: Download metal-cpp
+        if: steps.cache-mcpp.outputs.cache-hit != 'true'
+        run: |
+          curl -fsSL "$METAL_CPP_URL" -o metal-cpp.zip
+          echo "$METAL_CPP_SHA256  metal-cpp.zip" | shasum -a 256 -c -
+          unzip -q metal-cpp.zip -d _mcpp
+          rm -f metal-cpp.zip
+
+      - name: Cache ccache
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.CCACHE_DIR }}
+          key: ccache-q4lite-${{ runner.os }}-${{ hashFiles('engine/metal/CMakeLists.txt') }}-${{ github.sha }}
+          restore-keys: |
+            ccache-q4lite-${{ runner.os }}-${{ hashFiles('engine/metal/CMakeLists.txt') }}-
+            ccache-q4lite-${{ runner.os }}-
+
+      - name: Configure & build Strata Metal (q4_lite)
+        run: |
+          cmake -S engine/metal -B build-q4-metal -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DSTRATA_METAL_ENGINE=ON \
+            -DSTRATA_GEOMETRY=q4_lite \
+            -DSTRATA_OWN_CPU_QUANT=ON \
+            -DMETAL_CPP_DIR="$PWD/_mcpp/metal-cpp" \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_OBJCXX_COMPILER_LAUNCHER=ccache
+          cmake --build build-q4-metal --target strata moe_tile_grid_test -j "$(sysctl -n hw.ncpu)"
+
+      - name: Build elastic CPU Vision sidecar (if present)
+        if: hashFiles('terminal/tools/vision/CMakeLists.txt') != ''
+        run: |
+          cmake -S terminal/tools/vision -B build-vision -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
+          cmake --build build-vision -j "$(sysctl -n hw.ncpu)"
+
+      - name: Gate release on host unit & Python tests
+        run: |
+          ./build-q4-metal/moe_tile_grid_test
+          python3 -m venv .venv
+          .venv/bin/pip install --quiet jinja2 regex
+          PYTHONPATH="$PWD/terminal" .venv/bin/python -m unittest serve.test_loop_controls -v
+          bash -n presets/qwen4-gsq-iq3xxs-metal/setup.sh
+          bash -n presets/qwen4-gsq-iq3xxs-metal/run.sh
+          ./presets/qwen4-gsq-iq3xxs-metal/setup.sh --dry-run --skip-build --skip-vision-build >/dev/null
+
+      - name: Package standalone macOS arm64 Metal 4 archive
+        run: ./scripts/package_release.sh "${{ steps.ver.outputs.version }}"
+
+      - name: Upload workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: strata-metal-${{ steps.ver.outputs.version }}-macos-arm64-metal4
+          path: |
+            dist/strata-metal-${{ steps.ver.outputs.version }}-macos-arm64-metal4.tar.gz
+            dist/strata-metal-${{ steps.ver.outputs.version }}-macos-arm64-metal4.sha256
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VER: ${{ steps.ver.outputs.version }}
+          REPO: ${{ github.repository }}
+          IS_PRE: ${{ inputs.prerelease || false }}
+          IS_DRAFT: ${{ inputs.draft || false }}
+        run: |
+          TAR="dist/strata-metal-${VER}-macos-arm64-metal4.tar.gz"
+          SHA="dist/strata-metal-${VER}-macos-arm64-metal4.sha256"
+          CHECKSUM="$(awk '{print $1}' "$SHA")"
+          NOTES_FILE="$(mktemp)"
+          {
+            printf 'Standalone prebuilt **Strata-Metal (`q4_lite`)** binary for **Apple Silicon (`arm64`, macOS 26+ Metal 4)** — includes `bin/strata`, relocatable `bin/metal/` MSL kernels & quant header, presets, and benchmarks.\n\n'
+            printf '### Quick Install (Zero Build)\n'
+            printf '```bash\n'
+            printf 'curl -fL "https://github.com/%s/releases/download/%s/strata-metal-%s-macos-arm64-metal4.tar.gz" -o strata-metal.tar.gz\n' "$REPO" "$VER" "$VER"
+            printf 'tar -xzf strata-metal.tar.gz\n'
+            printf 'cd "strata-metal-%s-macos-arm64-metal4"\n' "$VER"
+            printf 'BUILD_DIR="$PWD/bin" ./presets/qwen4-gsq-iq3xxs-metal/setup.sh --skip-build --skip-vision-build\n'
+            printf '```\n\n'
+            printf '**SHA-256:** `%s`\n' "$CHECKSUM"
+          } > "$NOTES_FILE"
+
+          if gh release view "$VER" >/dev/null 2>&1; then
+            gh release upload "$VER" "$TAR" "$SHA" --clobber
+          else
+            FLAGS=(--title "Strata-Metal ${VER}" --notes-file "$NOTES_FILE" --generate-notes)
+            if [[ "$IS_PRE" == "true" ]]; then FLAGS+=(--prerelease); fi
+            if [[ "$IS_DRAFT" == "true" ]]; then FLAGS+=(--draft); fi
+            gh release create "$VER" "$TAR" "$SHA" "${FLAGS[@]}"
+          fi

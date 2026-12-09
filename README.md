@@ -99,7 +99,21 @@ All new Metal kernels are verified against **double-precision (`fp64`) CPU refer
 
 ## Quick Install & Run (macOS 26+ Apple Silicon)
 
-### 1. Clone & One-Command Setup
+### Option A — Prebuilt Standalone Release (Zero Build)
+
+Every version tag (`v*`) publishes a standalone `macos-arm64-metal4` archive on [GitHub Releases](https://github.com/RiccardoTOTI/strata-metal/releases) (includes `bin/strata`, relocatable `bin/metal/` MSL kernels & quant header, presets, and SHA-256):
+
+```bash
+VERSION=v0.2.28-metal.1
+curl -fL "https://github.com/RiccardoTOTI/strata-metal/releases/download/${VERSION}/strata-metal-${VERSION}-macos-arm64-metal4.tar.gz" -o strata-metal.tar.gz
+tar -xzf strata-metal.tar.gz
+cd "strata-metal-${VERSION}-macos-arm64-metal4"
+
+# Download model weights & render configs using the prebuilt binary (no Xcode/CMake needed)
+BUILD_DIR="$PWD/bin" ./presets/qwen4-gsq-iq3xxs-metal/setup.sh --skip-build --skip-vision-build
+```
+
+### Option B — Build from Source (One Command)
 
 ```bash
 git clone -b metal-fork https://github.com/RiccardoTOTI/strata-metal.git
@@ -111,7 +125,7 @@ cd strata-metal
 
 > Already have the model files locally? Pass `--existing-dir /path/to/qwen4-gsq-iq3xxs` (see `presets/qwen4-gsq-iq3xxs-metal/README.md`).
 
-### 2. Enable the Fork Optimization Stack
+### Enable the Fork Optimization Stack
 
 Pass the opt-in environment variables when starting the server or running `build-q4-metal/strata` directly:
 
@@ -141,7 +155,7 @@ export STRATA_METAL_MOE_F16=1
 export STRATA_METAL_KV_HOT_NOCUT=1
 ```
 
-### 3. Manual Engine Build Only (`q4_lite`)
+### Manual Engine Build & Versioned Releases
 
 ```bash
 cmake -S engine/metal -B build-q4-metal -G Ninja -DCMAKE_BUILD_TYPE=Release \
@@ -149,6 +163,10 @@ cmake -S engine/metal -B build-q4-metal -G Ninja -DCMAKE_BUILD_TYPE=Release \
   -DSTRATA_OWN_CPU_QUANT=ON -DMETAL_CPP_DIR=./metal-cpp-dl/metal-cpp
 cmake --build build-q4-metal --target strata -j
 ```
+
+**CI & Automated Releases (GitHub Actions on `macos-26`):**
+- [`.github/workflows/metal-ci.yml`](.github/workflows/metal-ci.yml) — path-filtered CI on `metal-fork` & PRs with `metal-cpp` + `ccache` caching, compiling `q4_lite` `strata` + parity targets and running host C++/Python/preset/packaging checks.
+- [`.github/workflows/metal-release.yml`](.github/workflows/metal-release.yml) — builds and publishes standalone `macos-arm64-metal4` tarballs + SHA-256 automatically when pushing a version tag (`git tag v0.2.28-metal.1 && git push origin v0.2.28-metal.1`) or via manual `workflow_dispatch`.
 
 ---
 

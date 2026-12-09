@@ -15,11 +15,28 @@ trap 'rm -rf "$STAGE_DIR"' EXIT
 
 [[ -x "$BUILD_DIR/strata" ]] || { echo "ERROR: missing $BUILD_DIR/strata (build it first)" >&2; exit 1; }
 
-mkdir -p "$STAGE_DIR/$PKG_NAME/bin" "$STAGE_DIR/$PKG_NAME/bench" "$STAGE_DIR/$PKG_NAME/scripts"
+mkdir -p "$STAGE_DIR/$PKG_NAME/bin/metal/kernels" \
+         "$STAGE_DIR/$PKG_NAME/bin/metal/engine-msl" \
+         "$STAGE_DIR/$PKG_NAME/bench" \
+         "$STAGE_DIR/$PKG_NAME/scripts"
 cp -p "$BUILD_DIR/strata" "$STAGE_DIR/$PKG_NAME/bin/strata"
 if [[ -x "$VISION_BIN" ]]; then
   cp -p "$VISION_BIN" "$STAGE_DIR/$PKG_NAME/bin/strata-vision"
 fi
+# Bundle runtime MSL sources + quant header beside bin/strata (resolved via engine/metal/src/resource_path.h)
+cp -p "$REPO_ROOT/engine/metal/kernels/"*.metal "$STAGE_DIR/$PKG_NAME/bin/metal/kernels/"
+cp -p "$REPO_ROOT/engine/metal/src/engine/msl/"*.metal "$STAGE_DIR/$PKG_NAME/bin/metal/engine-msl/"
+cp -p "$REPO_ROOT/engine/include/strata/quant/strata-quant-common.h" "$STAGE_DIR/$PKG_NAME/bin/metal/strata-quant-common.h"
+
+# Record build version & commit metadata
+GIT_SHA="$(git -C "$REPO_ROOT" rev-parse --short=12 HEAD 2>/dev/null || echo unknown)"
+cat > "$STAGE_DIR/$PKG_NAME/VERSION.txt" <<EOF
+version=$VERSION
+git_sha=$GIT_SHA
+geometry=q4_lite
+arch=macos-arm64-metal4
+EOF
+
 cp -p "$REPO_ROOT/LICENSE" "$REPO_ROOT/THIRD_PARTY_NOTICES.md" "$REPO_ROOT/README.md" "$STAGE_DIR/$PKG_NAME/"
 cp -R "$REPO_ROOT/presets" "$STAGE_DIR/$PKG_NAME/presets"
 cp -p "$REPO_ROOT/bench/repro_metal.py" "$STAGE_DIR/$PKG_NAME/bench/"

@@ -1,0 +1,149 @@
+name: Metal CI
+
+# Fast, path-filtered CI on Apple Silicon (macos-26 / Metal 4 SDK):
+#   - Compiles q4_lite `strata`, `strata-vision` (if present), and all Metal parity test binaries
+#     with metal-cpp + ccache caching.
+#   - Runs all no-GPU verification checks (moe_tile_grid_test, Python loop-control tests,
+#     preset syntax + --dry-run, path hygiene, and standalone release packaging smoke test).
+#   Note: GPU kernel parity binaries (gr_parity, mma_parity, expert_parity, cvec_parity) are
+#   compiled & linked here to catch API/ABI/MSL-binding regressions; execution requires a physical
+#   Apple Silicon GPU.
+
+on:
+  push:
+    branches: [metal-fork, main]
+    paths:
+      - 'engine/metal/**'
+      - 'engine/src/**'
+      - 'engine/include/**'
+      - 'engine/cmake/**'
+      - 'engine/third_party/**'
+      - 'engine/CMakeLists.txt'
+      - 'terminal/serve/**'
+      - 'terminal/tools/strata_tokenizer.py'
+      - 'terminal/tools/vision/**'
+      - 'presets/**'
+      - 'scripts/**'
+      - '.github/workflows/metal-ci.yml'
+  pull_request:
+    paths:
+      - 'engine/metal/**'
+      - 'engine/src/**'
+      - 'engine/include/**'
+      - 'engine/cmake/**'
+      - 'engine/third_party/**'
+      - 'engine/CMakeLists.txt'
+      - 'terminal/serve/**'
+      - 'terminal/tools/strata_tokenizer.py'
+      - 'terminal/tools/vision/**'
+      - 'presets/**'
+      - 'scripts/**'
+      - '.github/workflows/metal-ci.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: metal-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-and-check:
+    runs-on: macos-26
+    timeout-minutes: 35
+    env:
+      METAL_CPP_URL: https://developer.apple.com/metal/cpp/files/metal-cpp_26.zip
+      METAL_CPP_SHA256: 4df3c078b9aadcb516212e9cb03004cbc5ce9a3e9c068fa3144d021db585a3a4
+      CCACHE_DIR: ${{ runner.temp }}/ccache
+      CCACHE_MAXSIZE: 2G
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build tools
+        run: brew install ninja ccache
+
+      - name: Cache metal-cpp
+        id: cache-mcpp
+        uses: actions/cache@v4
+        with:
+          path: _mcpp
+          key: metal-cpp-26-${{ env.METAL_CPP_SHA256 }}
+
+      - name: Download metal-cpp
+        if: steps.cache-mcpp.outputs.cache-hit != 'true'
+        run: |
+          curl -fsSL "$METAL_CPP_URL" -o metal-cpp.zip
+          echo "$METAL_CPP_SHA256  metal-cpp.zip" | shasum -a 256 -c -
+          unzip -q metal-cpp.zip -d _mcpp
+          rm -f metal-cpp.zip
+
+      - name: Cache ccache
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.CCACHE_DIR }}
+          key: ccache-q4lite-${{ runner.os }}-${{ hashFiles('engine/metal/CMakeLists.txt') }}-${{ github.sha }}
+          restore-keys: |
+            ccache-q4lite-${{ runner.os }}-${{ hashFiles('engine/metal/CMakeLists.txt') }}-
+            ccache-q4lite-${{ runner.os }}-
+
+      - name: Configure Strata Metal (q4_lite)
+        run: |
+          ccache --zero-stats
+          cmake -S engine/metal -B build-q4-metal -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DSTRATA_METAL_ENGINE=ON \
+            -DSTRATA_GEOMETRY=q4_lite \
+            -DSTRATA_OWN_CPU_QUANT=ON \
+            -DMETAL_CPP_DIR="$PWD/_mcpp/metal-cpp" \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_OBJCXX_COMPILER_LAUNCHER=ccache
+
+      - name: Build strata & Metal parity targets
+        run: |
+          cmake --build build-q4-metal \
+            --target strata moe_tile_grid_test runtime_hello cvec_parity gr_parity mma_parity expert_parity \
+            -j "$(sysctl -n hw.ncpu)"
+          ccache --show-stats
+
+      - name: Build elastic CPU Vision sidecar (if present)
+        if: hashFiles('terminal/tools/vision/CMakeLists.txt') != ''
+        run: |
+          cmake -S terminal/tools/vision -B build-vision -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
+          cmake --build build-vision -j "$(sysctl -n hw.ncpu)"
+
+      - name: Run C++ host unit tests
+        run: ./build-q4-metal/moe_tile_grid_test
+
+      - name: Run Python HTTP & loop-control unit tests
+        run: |
+          python3 -m venv .venv
+          .venv/bin/pip install --quiet jinja2 regex
+          PYTHONPATH="$PWD/terminal" .venv/bin/python -m unittest serve.test_loop_controls -v
+
+      - name: Check presets & path hygiene
+        run: |
+          bash -n presets/qwen4-gsq-iq3xxs-metal/setup.sh
+          bash -n presets/qwen4-gsq-iq3xxs-metal/run.sh
+          bash -n presets/qwen4-looped-metal/setup.sh
+          bash -n presets/qwen4-looped-metal/run.sh
+          ./presets/qwen4-gsq-iq3xxs-metal/setup.sh --dry-run --skip-build --skip-vision-build >/dev/null
+          ./presets/qwen4-gsq-iq3xxs-metal/setup.sh --dry-run --skip-build --skip-vision-build --uncensored --loop-cd-omega 0.15 --gdn-ckpt-f16 >/dev/null
+          ./presets/qwen4-looped-metal/setup.sh --dry-run --skip-build >/dev/null
+          if git grep -n "/Users/" -- engine/metal/ presets/ scripts/ ':(exclude)scripts/verify_metal.sh' README.md THIRD_PARTY_NOTICES.md 2>/dev/null; then
+            echo "ERROR: found hardcoded macOS home path!" >&2
+            exit 1
+          fi
+
+      - name: Standalone release packaging smoke test
+        run: |
+          OUT_DIR=/tmp/ci-pkg ./scripts/package_release.sh ci-smoke
+          tar -tzf /tmp/ci-pkg/strata-metal-ci-smoke-macos-arm64-metal4.tar.gz | grep -q "bin/strata$"
+          tar -tzf /tmp/ci-pkg/strata-metal-ci-smoke-macos-arm64-metal4.tar.gz | grep -q "bin/metal/kernels/mma.metal$"
+          tar -tzf /tmp/ci-pkg/strata-metal-ci-smoke-macos-arm64-metal4.tar.gz | grep -q "bin/metal/engine-msl/ple.metal$"
+          tar -tzf /tmp/ci-pkg/strata-metal-ci-smoke-macos-arm64-metal4.tar.gz | grep -q "bin/metal/strata-quant-common.h$"
+          tar -tzf /tmp/ci-pkg/strata-metal-ci-smoke-macos-arm64-metal4.tar.gz | grep -q "VERSION.txt$"
