@@ -1691,18 +1691,34 @@ void Window::gr_read(std::vector<mtl::Dispatch>& ds, const std::string& pre, boo
     // down / inject and up each take the kernel of their own type (UD-Q8_K_XL: Q8_0 down and inject, BF16 up; one test for both ran the BF16 down kernel on Q8_0 weights: NaN)
     const bool q8 = is_q8(tdn), q8u = is_q8(tup);
     const bool injf = !final_ && !q8off_.count(tin.name) && tin.type == ref::F32;
+    // STRATA_METAL_HC_MMA: 0=off (default), 1=half KS=8 (fastest), 2=f32 KS=8 (strict FP32 parity, 3.4x faster at T=8), 3=half KS=4
+    // Measured on M4 Pro via gr_parity --bench: gr_down_q8_8_8 saturates 264 GB/s at T<=2, while MMA wins by 3.5-3.8x at T>=3;
+    // gr_up_mma wins from T>=2 (272 GB/s at T=2, 234 GB/s at T=8).
+    static const int hc_mma = [] { const char* e = std::getenv("STRATA_METAL_HC_MMA"); return e ? std::atoi(e) : 0; }();
     mtl::Dispatch d2;
     static const bool hcld = std::getenv("STRATA_METAL_HCLD") && std::string(std::getenv("STRATA_METAL_HCLD")) == "1";   // OFF (measured -10.9%, 4 of 4 rounds, M5 Max UD-Q4_K_XL): the HC kernels' units loaded two or three at a time, bitwise the same; registers and occupancy, as the earlier gemvu / moeu unrolls
-    const char* dn = q8 ? (injf ? (hcld ? "gr_downp_q8f_8_8" : "gr_down_q8f_8_8") : (hcld ? "gr_downp_q8_8_8" : "gr_down_q8_8_8"))
-                        : (injf ? (hcld ? "gr_downp_bf16f_8_8" : "gr_down_bf16f_8_8") : "gr_down_8_8");
-    d2.p = P(lib_, dn, mtl::Constants().i(1, ntok), std::string(dn) + "#" + std::to_string(ntok));
-    d2.args = {mtl::Arg::B(*bd, od), mtl::Arg::B(*bi, oi), mtl::Arg::B(xn_), mtl::Arg::B(lo_),
-               mtl::Arg::B(inj_[1 - cur_inj_]), mtl::Arg::V(a)};
-    d2.grid[0] = LR + HC;
-    d2.tg[0] = 256;
+    const bool use_down_mma = hc_mma > 0 && q8 && !injf && ntok >= 3;
+    if (use_down_mma) {
+        const bool ks8 = (hc_mma != 3);
+        const char* dn = (hc_mma == 2) ? "gr_down_mma_q8f32_8" : (ks8 ? "gr_down_mma_q8_8" : "gr_down_mma_q8_4");
+        d2.p = P(lib_, dn, mtl::Constants().i(1, ntok), std::string(dn) + "#" + std::to_string(ntok));
+        d2.args = {mtl::Arg::B(*bd, od), mtl::Arg::B(*bi, oi), mtl::Arg::B(xn_), mtl::Arg::B(lo_),
+                   mtl::Arg::B(inj_[1 - cur_inj_]), mtl::Arg::V(a)};
+        d2.grid[0] = (LR + HC + 7) / 8;
+        d2.tg[0] = (ks8 ? 8 : 4) * 32;
+    } else {
+        const char* dn = q8 ? (injf ? (hcld ? "gr_downp_q8f_8_8" : "gr_down_q8f_8_8") : (hcld ? "gr_downp_q8_8_8" : "gr_down_q8_8_8"))
+                            : (injf ? (hcld ? "gr_downp_bf16f_8_8" : "gr_down_bf16f_8_8") : "gr_down_8_8");
+        d2.p = P(lib_, dn, mtl::Constants().i(1, ntok), std::string(dn) + "#" + std::to_string(ntok));
+        d2.args = {mtl::Arg::B(*bd, od), mtl::Arg::B(*bi, oi), mtl::Arg::B(xn_), mtl::Arg::B(lo_),
+                   mtl::Arg::B(inj_[1 - cur_inj_]), mtl::Arg::V(a)};
+        d2.grid[0] = LR + HC;
+        d2.tg[0] = 256;
+    }
     push(ds, d2);
     mtl::Dispatch d3;
-    const char* up = q8u ? (hcld ? "gr_upp_q8" : "gr_up_q8") : "gr_up";
+    const bool use_up_mma = hc_mma > 0 && q8u && LR <= 320 && ntok >= 2;
+    const char* up = use_up_mma ? ((hc_mma == 2) ? "gr_up_mma_q8f32" : "gr_up_mma_q8") : (q8u ? (hcld ? "gr_upp_q8" : "gr_up_q8") : "gr_up");
     d3.p = P(lib_, up, x16c(mtl::Constants().i(1, ntok)), x16k(std::string(up) + "#" + std::to_string(ntok)));
     GrArgs au = a;
     au.n_tok = MAXT;   // the plane stride of the prepared activation
@@ -1915,9 +1931,11 @@ void Window::layer(std::vector<mtl::Dispatch>& ds, int l, int ntok, int64_t pos0
     gemv(ds, trt, XF_, logits_, 512, ntok);
     nb_ = true;
     if (loop_has(l, kMoeGate)) loop_lora(ds, l, kMoeGate, XF_.b, N, logits_, 0, 512, ntok);   // before the top-k reads the logits
+    static const bool zero_cut_on = !(std::getenv("STRATA_METAL_ZERO_CUT") && std::string(std::getenv("STRATA_METAL_ZERO_CUT")) == "0");
+    const bool layer_res = stream_ && zero_cut_on && !sx_on_ && st_ && st_->layer_pinned_resident(l);
     if (stream_ && st_pred_) {   // the next layer's routing guessed from this layer's FFN input
         const int nl_pred = loop_next_layer(l);
-        if (nl_pred >= 0 && nl_pred < G_NL) {
+        if (nl_pred >= 0 && nl_pred < G_NL && !(zero_cut_on && st_ && st_->layer_pinned_resident(nl_pred))) {
             nb_ = true;   // beside the router GEMV
             gemv(ds, T("blk." + std::to_string(nl_pred) + ".ffn_gate_inp.weight"), XF_, predL_, 512, ntok,
                  (size_t) l * MAXT * 512 * 4);
@@ -1931,7 +1949,8 @@ void Window::layer(std::vector<mtl::Dispatch>& ds, int l, int ntok, int64_t pos0
     }
     // Under Split-MoE overlap, defer the entire shared expert (gate/up/gate_inp/swiglu/down) into [Cut 1, Wait 1)
     // so moe_route signals the host ~0.25 ms earlier and NVMe reads overlap BOTH the full shared expert and all resident experts!
-    const bool sh_after_cut = stream_ && split_moe_ && cuts_ && cut_wait_ && cut_role_ && !sx_on_ && !had_dn(l);
+    // Skip cuts completely on layers whose size class is 100% permanently resident (Zero-Cut fast path).
+    const bool sh_after_cut = stream_ && !layer_res && split_moe_ && cuts_ && cut_wait_ && cut_role_ && !sx_on_ && !had_dn(l);
     if (!sh_after_cut) {
         gemv(ds, T(b + "ffn_gate_shexp.weight"), XF_, gsh_, NFF, ntok);
         nb_ = true;
@@ -2209,7 +2228,7 @@ void Window::layer(std::vector<mtl::Dispatch>& ds, int l, int ntok, int64_t pos0
             push(ds, ddb);  // pending moe_down(plan_b_)
             nb_ = false;
         } else {
-            if (stream_ && cuts_) {
+            if (stream_ && cuts_ && !layer_res) {
                 cuts_->push_back((int) ds.size());   // the host's turn: this layer's experts put in place
                 if (cut_l_) cut_l_->push_back(l);
                 if (cut_role_) cut_role_->push_back(0);
@@ -2711,10 +2730,12 @@ bool Window::stream_arena(std::string& err) {
                          ferr.empty() ? "" : (" (failed: " + ferr + ")").c_str());
         }
     }
-    if (split_moe_ || tail_skip_ > 0.0f)
-        std::fprintf(stderr, "strata metal stream: Split-MoE overlap %s, adaptive tail-skip %.3f (min_res=%.2f)%s\n",
-                     split_moe_ ? "ON" : "off", tail_skip_, tail_keep_min_,
+    if (split_moe_ || tail_skip_ > 0.0f) {
+        const int n_zc = st_ ? st_->pinned_resident_layers() : 0;
+        std::fprintf(stderr, "strata metal stream: Split-MoE overlap %s, Zero-Cut %d/%d layers, adaptive tail-skip %.3f (min_res=%.2f)%s\n",
+                     split_moe_ ? "ON" : "off", n_zc, G_NL, tail_skip_, tail_keep_min_,
                      metal_f16() ? ", F16 dense GEMV ON" : "");
+    }
     g_stream_window = this;
     std::atexit(stream_atexit);
     return true;
@@ -2928,6 +2949,7 @@ void Window::stepprof(const std::vector<mtl::Dispatch>& ds_in, int Tn, Cached* s
             const int8_t r = s < seg->cut_role.size() ? seg->cut_role[s] : 0;
             if (r == 0 || r == 1) route_phys.push_back(seg->cut_l[s]);
         }
+        if (route_phys.size() != routes.size()) route_phys.clear();
     }
     double expert_total = 0;
     for (size_t li = 0; li < routes.size(); ++li) {
