@@ -123,6 +123,102 @@ Users unpacking a prebuilt tarball can skip compilation by passing `--skip-build
 
 ---
 
+## Decode Optimization Stack (Apple M4 Pro 24 GB)
+
+To push speculative verify-window throughput (`T = 1..8`, `DFlash 2`) closer to the Apple M4 Pro's `273 GB/s` unified-memory ceiling, `strata-metal` includes a modular set of Metal decode optimizations. Every kernel-level change is opt-in via environment variables so the default path stays byte-identical to upstream unless enabled.
+
+### What Was Improved
+
+1. **Streaming Observability & Bandwidth Profiling (`STRATA_METAL_PROFILE=1`, `STRATA_METAL_STEPPROF=T`)**
+   - `Window::print_prof()` reports `seg_timing` (command-buffer count, encoders, cuts, spin/cut/wait/GPU milliseconds) and `seg_filler` GPU time.
+   - `STRATA_METAL_STEPPROF=T` now runs safely on SSD-streamed arenas (`stream_=true`) by patching `GdnArgs.commit = 0` on replays, saving/restoring `R_` across iterations, zeroing `plan_b_`, comparing segmented `run_ds` vs. zero-cut `run_graph`, and printing a per-stage bandwidth budget (`GB/window`, `GB/tok`, `% of peak GB/s`).
+2. **Zero-Cut Fast Path for Resident Expert Classes (`STRATA_METAL_ZERO_CUT`, default on when resident)**
+   - In `ExpertStream::make_arena()`, any size class whose unmasked experts fit 100% in the wired arena is marked permanently resident (`pinned_cls_`).
+   - `Window::layer()` skips Split-MoE host cuts, empty `plan_b_` dispatches, and next-layer predictor GEMVs on pinned-resident layers (`40/40` layers at `12.7 GB` lossless or `10.6 GB` with `mask_reap_165.strm`). Set `STRATA_METAL_ZERO_CUT=0` to disable.
+3. **MFlashKV Hot-Pool Zero-Cut (`STRATA_METAL_KV_HOT_NOCUT=1`, opt-in)**
+   - While context fits inside the hot RAM pool (`pos0 + ntok <= hot_cells`, e.g., `65,536` tokens) with zero evictions, `MFlashKv` maintains an `O(1)` contiguous identity invariant (`max_contig_blk >= n_blks`, proving `physical_slot == logical_cell` for every active cell).
+   - Under this invariant, `resolve_qids` is a bit-exact no-op, so `Window` omits all 10 QSA role-3 host cuts and runs the entire 40-layer window in **0 cuts / 1 single Metal command buffer (`run_graph`)**, cutting `resolve` overhead to `0.0 ms`. If context overflows `hot_cells` or an eviction occurs, it switches seamlessly back to segmented `resolve_qids` cuts.
+4. **`simdgroup_matrix` Q8_0 Hyper-Connection Kernels (`STRATA_METAL_HC_MMA=1|2|3`, opt-in)**
+   - Replaces scalar `gr_down_q8` (`ntok >= 3`) and `gr_up_q8` (`ntok >= 2`) with 8×8 `simdgroup_matrix` kernels (`gr_down_mma_q8_t<KS, T>` and `gr_up_mma_q8_t<T>` in `engine/metal/kernels/gr.metal`) using FP32 accumulation (`simdgroup_float8x8`), split-K with zero threadgroup barriers inside the K-loop of `gr_down`, and threadgroup-staged `lo_tg` in `gr_up`.
+   - Modes: `1` = FP16 tiles / FP32 accum (`KS=8`), `2` = FP32 tiles / FP32 accum (`KS=8`, near-FP32 parity: `lo rel L2 5.9e-7`), `3` = FP16 tiles (`KS=4`).
+   - Isolated `gr_parity --bench --ntok 8` on M4 Pro: `158.61 us` (`53.7 GB/s`) → **`48.99 us` (`173.9 GB/s`, `3.23×`)** in FP32 (`HC_MMA=2`) and **`44.62 us` (`191.0 GB/s`, `3.55×`)** in FP16 (`HC_MMA=1`).
+5. **Staged Dense `simdgroup_matrix` GEMV & M4 Tile Tuning (`STRATA_METAL_DENSE_MMA=1|2|3`, opt-in)**
+   - Adds `gemv_mma16` (FP16 tiles, FP32 accum) and `gemv_mma32` (FP32 tiles, FP32 accum) in `engine/metal/kernels/mma.metal` with shared threadgroup-staged activations (`XSTRIDE = 136/132`), bank-conflict-free weight tiles (`WSTRIDE = CHUNK + 8/4`), and vectorized `vec<T, 4>` 4-lanes-per-row decoders for `F32`, `BF16`, `Q8_0`, `IQ4_XS`, `Q4_K`, `Q5_K`, and `Q6_K`.
+   - Dispatched on wide `T >= 6` projections (`+38%` to `+54%` on `gdn_qkv`, `+40%` on `shexp_down`, `+21%` on `Q6_K` LM head in `mma_parity --fast`), combined with M4-tuned `gemv16` `(L, R)` tiles (`L = 1, 2, 4, 8`) for `T = 3..5` (`+11%` to `+53%`).
+   - Modes: `1` = `gemv_mma16` + M4 `gemv16` tiles, `2` = `gemv_mma32` + M4 tiles, `3` = M4 tiles only.
+6. **FP16 Routed MoE Experts with Arena Streaming (`STRATA_METAL_MOE_F16=1`, opt-in, requires `STRATA_METAL_F16=1`)**
+   - Extends `moe_gu16` and `moe_down16` (`engine/metal/kernels/moe.metal`) with `kArena` (`smap`, `W1..W3`) and `QUANT_CTAB` support across all six GSQ-RCO IQ formats (`IQ3_S`, `IQ3_XXS`, `IQ2_S`, `IQ2_XS`, `IQ2_XXS`, `IQ1_M`).
+   - Uses $2^{-4}$-prescaled `Dec16` integer grid decoders (`engine/metal/kernels/units.metal`, multiplying the float block scale by `16.0f`) so `|q| <= 1.0`, giving `16×` more FP16 accumulation headroom against SwiGLU outliers in `moe_down16` and pairing with `8,2,4` down tiles (`+18.1%` in `expert_parity --bench --share 0.6`, `+59%` `gate+up` bandwidth in end-to-end `T=8` `stepprof`).
+
+### Measured Results (`Apple M4 Pro, 24 GB RAM`, `Qwen4-35B-A3B GSQ-RCO-IQ3_XXS`, `DFlash 2 --spec 8`)
+
+Same-day 240-token greedy decode (`--spec 8 --spec-min-p 0.5 --max-context 524288`, `512K` MFlashKV with `65,536`-cell hot pool, `STRATA_METAL_F16=1`):
+
+| Configuration | Decode (`tok/s`) | Speedup | `T=2` (`ms`) | `T=4` (`ms`) | `T=8` (`ms`) | Cuts | Zero-Cut | Footprint (`GB`) |
+|:---|---:|---:|---:|---:|---:|---:|:---:|---:|
+| **Baseline** (`9.5 GB` arena, `SEG_FILL=cut`, `ZERO_CUT=0`) | `66.01` | `1.00×` | `27.13` | `36.98` | `65.84` | `8,730` | `0/40` | `13.3` |
+| **Phase 1 Lossless** (`12.7 GB` arena, `Zero-Cut + HC_MMA=2`) | `95.70` | `1.45×` | `19.63` | `28.52` | `42.15` | `900` | `40/40` | `16.4` |
+| **Phase 2 Lossless** (`12.7 GB` arena, all 10,240 experts, full stack) | **`102.64`** | **`1.55×`** | **`18.29`** | **`23.24`** | **`35.06`** | **`0`** | **`40/40`** | `16.5` |
+| **Phase 2 + REAP 16.5%** (`10.6 GB` arena, `HC_MMA=2` FP32) | `93.68` | `1.42×` | `18.07` | `23.43` | `35.29` | **`0`** | **`40/40`** | `14.5` |
+| **Phase 2 + REAP 16.5%** (`10.6 GB` arena, `HC_MMA=1` FP16) | **`100.34`** | **`1.52×`** | **`17.91`** | **`23.39`** | **`35.45`** | **`0`** | **`40/40`** | `14.5` |
+
+> **Per-window latency (`lossless 12.7 GB` full stack vs. baseline):** `T=1` `30.04 → 16.03 ms` (`1.87×`), `T=2` `27.13 → 18.29 ms` (`1.48×`), `T=4` `36.98 → 23.24 ms` (`1.59×`), `T=8` `65.84 → 35.06 ms` (`1.88×`).
+
+#### `T=8` GPU Stage Breakdown (`STRATA_METAL_STEPPROF=8`, M4 Pro `273 GB/s` peak)
+
+| Stage | Phase 1 (`Zero-Cut + HC_MMA`) | Phase 2 (Full Stack) | Achieved BW (`T=8`) |
+|:---|---:|---:|---:|
+| `experts gate+up` | `9.86 ms` (`85.4 GB/s`) | **`6.85 ms`** | **`136.1 GB/s`** (`+59%`) |
+| `gdn dense` | `7.29 ms` (`87.9 GB/s`) | **`6.42 ms`** | **`99.8 GB/s`** |
+| `experts down` | `4.58 ms` (`99.9 GB/s`) | **`4.24 ms`** | **`120.1 GB/s`** (`+20%`) |
+| `hc` (baseline `12.70 ms`) | `5.44 ms` (`68.3 GB/s`) | **`3.94 ms`** | **`93.0 GB/s`** (`3.22×` vs. base) |
+| `lm head` (`Q6_K`) | `3.44 ms` (`121.1 GB/s`) | **`3.02 ms`** | **`138.1 GB/s`** |
+| `qsa dense` | `2.64 ms` (`83.9 GB/s`) | **`2.28 ms`** | **`97.0 GB/s`** |
+| **Whole `T=8` GPU** | `39.44 ms` (`80.3 GB/s`, `29.4%`) | **`32.53 ms`** | **`101.5 GB/s`** (`37.2%` of `273 GB/s`) |
+
+### Recommended Opt-In Flags
+
+```bash
+# 100% lossless (all 10,240 experts resident, 0 cuts, ~16.5 GB footprint, ~102.6 tok/s on M4 Pro 24 GB):
+STRATA_METAL_ARENA_GB=12.7 \
+STRATA_METAL_SEG_FILL=off \
+STRATA_METAL_F16=1 \
+STRATA_METAL_HC_MMA=2 \
+STRATA_METAL_DENSE_MMA=1 \
+STRATA_METAL_MOE_F16=1 \
+STRATA_METAL_KV_HOT_NOCUT=1
+
+# Lower-RAM REAP 16.5% preset (8,550/8,550 active experts resident, 0 cuts, ~14.5 GB footprint, ~100.3 tok/s):
+STRATA_METAL_ARENA_GB=10.6 \
+STRATA_METAL_EXPERT_MASK=<model_dir>/reap/mask_reap_165.strm \
+STRATA_METAL_SEG_FILL=off \
+STRATA_METAL_F16=1 \
+STRATA_METAL_HC_MMA=1 \
+STRATA_METAL_DENSE_MMA=1 \
+STRATA_METAL_MOE_F16=1 \
+STRATA_METAL_KV_HOT_NOCUT=1
+```
+
+### Kernel Parity & Numerical Verification
+
+All new Metal kernels are validated against double-precision CPU references on Apple M4 Pro (`ALL PASS`) and with `STRATA_METAL_NFCHECK=1` (zero NaN/Inf across full end-to-end decode):
+
+```bash
+# Hyper-connection Q8_0 simdgroup_matrix parity (rel L2 <= 6.7e-7, prepared planes bitwise):
+GR_Q8=1 GR_MMA=4 ./build-q4-metal/gr_parity
+
+# Dense simdgroup_matrix parity & q4_lite shape benchmark (win==1 bitwise; mma32 <= 9.6e-7, mma16 <= 5.0e-4):
+./build-q4-metal/mma_parity
+./build-q4-metal/mma_parity --fast
+
+# FP16 routed IQ MoE parity across all 6 GSQ-RCO quant types (h rel L2 ~6.2e-4, y rel L2 ~4.3e-4):
+for t in IQ3_S IQ3_XXS IQ2_S IQ2_XS IQ2_XXS IQ1_M; do
+  EXPERT_F16=1 QUANT_CTAB=1 ./build-q4-metal/expert_parity --gu $t --dn $t --ntok 8
+done
+```
+
+---
+
 ## Experimental Targets
 
 The same Metal 4 CMake tree (`engine/metal`) also compiles experimental binaries for other geometries/models:
