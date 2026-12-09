@@ -55,13 +55,14 @@ jobs:
     env:
       METAL_CPP_URL: https://developer.apple.com/metal/cpp/files/metal-cpp_26.zip
       METAL_CPP_SHA256: 4df3c078b9aadcb516212e9cb03004cbc5ce9a3e9c068fa3144d021db585a3a4
-      CCACHE_DIR: ${{ runner.temp }}/ccache
       CCACHE_MAXSIZE: 2G
     steps:
       - uses: actions/checkout@v4
 
       - name: Install build tools
-        run: brew install ninja ccache
+        run: |
+          brew install ninja ccache
+          echo "CCACHE_DIR=${RUNNER_TEMP}/ccache" >> "$GITHUB_ENV"
 
       - name: Cache metal-cpp
         id: cache-mcpp
@@ -81,7 +82,7 @@ jobs:
       - name: Cache ccache
         uses: actions/cache@v4
         with:
-          path: ${{ env.CCACHE_DIR }}
+          path: ${{ runner.temp }}/ccache
           key: ccache-q4lite-${{ runner.os }}-${{ hashFiles('engine/metal/CMakeLists.txt') }}-${{ github.sha }}
           restore-keys: |
             ccache-q4lite-${{ runner.os }}-${{ hashFiles('engine/metal/CMakeLists.txt') }}-
