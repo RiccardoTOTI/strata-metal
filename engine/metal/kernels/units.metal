@@ -602,11 +602,29 @@ template <> struct X16<T_Q8_0> {
         X16<T_IQ4_XS>::load(xp, s16, u, xs, xsum);
     }
 };
+// Scale integer IQ grid codes by 2^-4 (exact in FP16) and multiply the float block scale by 16.0f so |q| <= 1,
+// giving 16x more FP16 accumulation headroom (prevents half overflow on large SwiGLU h outliers in moe_down16).
+static inline void put_signed4h(thread half* q, uint g, uint s) {
+    const uchar4 v = as_type<uchar4>(g);
+    const half k = 0.0625h;
+    q[0] = (s & 1) ? -half(v[0]) * k : half(v[0]) * k;
+    q[1] = (s & 2) ? -half(v[1]) * k : half(v[1]) * k;
+    q[2] = (s & 4) ? -half(v[2]) * k : half(v[2]) * k;
+    q[3] = (s & 8) ? -half(v[3]) * k : half(v[3]) * k;
+}
 template <> struct Dec16<T_IQ3_XXS> {
     static inline void run(device const uchar* row, int u, thread half* q, thread float4& sc, threadgroup const uint* tab) {
-        float qf[16];
-        const float s = deq<T_IQ3_XXS>(row + (u >> 4) * 98, u & 15, qf, tab);
-        for (int j = 0; j < 16; ++j) q[j] = half(qf[j]);
+        device const uchar* b = row + (u >> 4) * 98;
+        const int ui = u & 15, ib = ui >> 1, h = ui & 1;
+        const uint aux = rd32(b + 2 + 64 + 4 * ib);
+        device const uchar* qs = b + 2 + 8 * ib + 4 * h;
+        for (int l2 = 0; l2 < 2; ++l2) {
+            const int l = 2 * h + l2;
+            const uint s = ksg(tab, 256, (aux >> (7 * l)) & 127);
+            put_signed4h(q + 8 * l2, g_iq3xxs(tab, qs[2 * l2]), s);
+            put_signed4h(q + 8 * l2 + 4, g_iq3xxs(tab, qs[2 * l2 + 1]), s >> 4);
+        }
+        const float s = rdh(b) * (0.5f + float(aux >> 28)) * 8.0f;
         sc = float4(s, s, 0.0f, 0.0f);
     }
 };
@@ -618,13 +636,116 @@ template <> struct X16<T_IQ3_XXS> {
 };
 template <> struct Dec16<T_IQ3_S> {
     static inline void run(device const uchar* row, int u, thread half* q, thread float4& sc, threadgroup const uint* tab) {
-        float qf[16];
-        const float s = deq<T_IQ3_S>(row + (u >> 4) * 110, u & 15, qf, tab);
-        for (int j = 0; j < 16; ++j) q[j] = half(qf[j]);
+        device const uchar* b = row + (u >> 4) * 110;
+        const int ui = u & 15, ib = ui >> 1, h = ui & 1;
+        const uint qh = b[66 + ib];
+        for (int l2 = 0; l2 < 2; ++l2) {
+            const int l = 2 * h + l2;
+            const uint i1 = uint(b[2 + 8 * ib + 2 * l]) | ((qh << (8 - 2 * l)) & 256);
+            const uint i2 = uint(b[2 + 8 * ib + 2 * l + 1]) | ((qh << (7 - 2 * l)) & 256);
+            const uint s = b[74 + 4 * ib + l];
+            put_signed4h(q + 8 * l2, g_iq3s(tab, i1), s);
+            put_signed4h(q + 8 * l2 + 4, g_iq3s(tab, i2), s >> 4);
+        }
+        const uint sv = b[106 + (ib >> 1)];
+        const float s = rdh(b) * float(1 + 2 * ((sv >> (4 * (ib & 1))) & 15)) * 16.0f;
         sc = float4(s, s, 0.0f, 0.0f);
     }
 };
 template <> struct X16<T_IQ3_S> {
+    static inline void load(device const half* xp, device const float*, int u, thread half* xs, thread float* xsum) {
+        load16h(xp + 16 * u, xs);
+        xsum[0] = xsum[1] = 0.0f;
+    }
+};
+template <> struct Dec16<T_IQ2_XXS> {
+    static inline void run(device const uchar* row, int u, thread half* q, thread float4& sc, threadgroup const uint* tab) {
+        device const uchar* b = row + (u >> 4) * 66;
+        const int ui = u & 15, ib = ui >> 1, h = ui & 1;
+        const uint a0 = rd32(b + 2 + 8 * ib), a1 = rd32(b + 2 + 8 * ib + 4);
+        for (int l2 = 0; l2 < 2; ++l2) {
+            const int l = 2 * h + l2;
+            const uint idx = (a0 >> (8 * l)) & 255;
+            const uint s = ksg(tab, 512, (a1 >> (7 * l)) & 127);
+            put_signed4h(q + 8 * l2, g_iq2xxs(tab, idx, 0), s);
+            put_signed4h(q + 8 * l2 + 4, g_iq2xxs(tab, idx, 1), s >> 4);
+        }
+        const float s = rdh(b) * (0.5f + float(a1 >> 28)) * 4.0f;
+        sc = float4(s, s, 0.0f, 0.0f);
+    }
+};
+template <> struct X16<T_IQ2_XXS> {
+    static inline void load(device const half* xp, device const float*, int u, thread half* xs, thread float* xsum) {
+        load16h(xp + 16 * u, xs);
+        xsum[0] = xsum[1] = 0.0f;
+    }
+};
+template <> struct Dec16<T_IQ2_XS> {
+    static inline void run(device const uchar* row, int u, thread half* q, thread float4& sc, threadgroup const uint* tab) {
+        device const uchar* b = row + (u >> 4) * 74;
+        const int ui = u & 15, ib = ui >> 1, h = ui & 1;
+        device const ushort* qs = (device const ushort*)(b + 2);
+        for (int l2 = 0; l2 < 2; ++l2) {
+            const uint v = qs[4 * ib + 2 * h + l2];
+            const uint idx = v & 511, s = ksg(tab, 1024, v >> 9);
+            put_signed4h(q + 8 * l2, g_iq2xs(tab, idx, 0), s);
+            put_signed4h(q + 8 * l2 + 4, g_iq2xs(tab, idx, 1), s >> 4);
+        }
+        const uint sv = b[66 + ib];
+        const float s = rdh(b) * (0.5f + float((sv >> (4 * h)) & 15)) * 4.0f;
+        sc = float4(s, s, 0.0f, 0.0f);
+    }
+};
+template <> struct X16<T_IQ2_XS> {
+    static inline void load(device const half* xp, device const float*, int u, thread half* xs, thread float* xsum) {
+        load16h(xp + 16 * u, xs);
+        xsum[0] = xsum[1] = 0.0f;
+    }
+};
+template <> struct Dec16<T_IQ2_S> {
+    static inline void run(device const uchar* row, int u, thread half* q, thread float4& sc, threadgroup const uint* tab) {
+        device const uchar* b = row + (u >> 4) * 82;
+        const int ui = u & 15, ib = ui >> 1, h = ui & 1;
+        const uint qh = b[66 + ib];
+        for (int l2 = 0; l2 < 2; ++l2) {
+            const int l = 2 * h + l2;
+            const uint idx = uint(b[2 + 4 * ib + l]) | ((qh << (8 - 2 * l)) & 0x300);
+            const uint s = b[2 + 32 + 4 * ib + l];
+            put_signed4h(q + 8 * l2, g_iq2s(tab, idx, 0), s);
+            put_signed4h(q + 8 * l2 + 4, g_iq2s(tab, idx, 1), s >> 4);
+        }
+        const uint sv = b[74 + ib];
+        const float s = rdh(b) * (0.5f + float((sv >> (4 * h)) & 15)) * 4.0f;
+        sc = float4(s, s, 0.0f, 0.0f);
+    }
+};
+template <> struct X16<T_IQ2_S> {
+    static inline void load(device const half* xp, device const float*, int u, thread half* xs, thread float* xsum) {
+        load16h(xp + 16 * u, xs);
+        xsum[0] = xsum[1] = 0.0f;
+    }
+};
+template <> struct Dec16<T_IQ1_M> {
+    static inline void run(device const uchar* row, int u, thread half* q, thread float4& sc, threadgroup const uint*) {
+        device const uchar* b = row + (u >> 4) * 56;
+        const int ui = u & 15, ib = ui >> 1, h = ui & 1;
+        device const ushort* scw = (device const ushort*)(b + 48);
+        const float d = float(as_type<half>(ushort((scw[0] >> 12) | ((scw[1] >> 8) & 0x0f0) | ((scw[2] >> 4) & 0x0f00) | (scw[3] & 0xf000))));
+        const float dl = d * (2 * ((scw[ib >> 1] >> (6 * (ib & 1) + 3 * h)) & 7) + 1);
+        const uint qh = b[32 + 2 * ib + h];
+        const int qb = 4 * ib + 2 * h;
+        const ulong g0 = iq1s_grid[uint(b[qb]) | ((qh << 8) & 0x700u)];
+        const ulong g1 = iq1s_grid[uint(b[qb + 1]) | ((qh << 4) & 0x700u)];
+        const half d0 = (qh & 0x08) ? -0.125h : 0.125h, d1 = (qh & 0x80) ? -0.125h : 0.125h;
+        for (int j = 0; j < 8; ++j) {
+            const uint b0 = uint((g0 >> (8 * j)) & 0xffu), b1 = uint((g1 >> (8 * j)) & 0xffu);
+            q[j] = half(int(b0) - ((b0 & 0x80u) ? 256 : 0)) + d0;
+            q[8 + j] = half(int(b1) - ((b1 & 0x80u) ? 256 : 0)) + d1;
+        }
+        sc = float4(dl, dl, 0.0f, 0.0f);
+    }
+};
+template <> struct X16<T_IQ1_M> {
     static inline void load(device const half* xp, device const float*, int u, thread half* xs, thread float* xsum) {
         load16h(xp + 16 * u, xs);
         xsum[0] = xsum[1] = 0.0f;

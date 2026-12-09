@@ -233,3 +233,330 @@ kernel void gemv_mma(device const uchar* W [[buffer(0)]], device const float* x 
 #define MM_SET(F) MM(F, 1) MM(F, 2) MM(F, 4)
 MM_SET(T_BF16) MM_SET(T_Q8_0) MM_SET(T_Q4_0) MM_SET(T_Q5_0) MM_SET(T_IQ4_NL) MM_SET(T_IQ4_XS) MM_SET(T_Q2_0)
 MM_SET(T_IQ3_XXS) MM_SET(T_IQ3_S) MM_SET(T_Q2_K) MM_SET(T_Q3_K) MM_SET(T_Q4_K) MM_SET(T_Q5_K) MM_SET(T_Q6_K) MM_SET(T_NVFP4)
+
+// ---- Fast staged simdgroup_matrix GEMV (opt-in: STRATA_METAL_DENSE_MMA) -------------------------------------------
+// Fixes the bottlenecks of gemv_mma above on Apple Silicon:
+//   1. Stages x[128 x 8] transposed into threadgroup memory ONCE per 128-K chunk (coalesced device reads, shared
+//      across SG simdgroups, zero transpose penalty on simdgroup_load(B)).
+//   2. Decodes weights directly into bank-conflict-free threadgroup tiles (WSTRIDE = CHUNK + pad, shifting each
+//      of the 8 rows by +4 TG banks) using vectorized 4-lanes-per-row decoders (no float w[32] register array).
+//   3. Supports half input tiles (simdgroup_half8x8 -> simdgroup_float8x8 FP32 accumulate: 2x MMA throughput,
+//      half TG memory) and float input tiles (gemv_mma32).
+
+template <int F, typename T> struct MmaChunk {
+    enum { CHUNK = 128, WSTRIDE = (sizeof(T) == 2 ? 136 : 132) };
+    static inline void decode(device const uchar* W, int row0, int n_out, uint row_bytes, int k0,
+                              threadgroup T* w8, ushort lane, threadgroup const uint* tab) {
+        constexpr int UNIT = fmt<F>::UNIT, UPC = 128 / UNIT, H = UNIT / 2;
+        for (int it = int(lane); it < 8 * UPC; it += 32) {
+            const int r = it / UPC, uu = it - r * UPC;
+            const int rr = min(row0 + r, n_out - 1);
+            float w[UNIT];
+            int p0, p1;
+            DW<F>::run(W + ulong(rr) * row_bytes, k0 / UNIT + uu, k0, w, p0, p1, tab);
+            threadgroup T* wr = w8 + r * WSTRIDE;
+            for (int j = 0; j < H; ++j) {
+                wr[p0 + j] = T(w[j]);
+                wr[p1 + j] = T(w[H + j]);
+            }
+        }
+    }
+};
+
+template <typename T> struct MmaChunk<T_Q8_0, T> {
+    enum { CHUNK = 32, WSTRIDE = (sizeof(T) == 2 ? 40 : 36) };
+    static inline void decode(device const uchar* W, int row0, int n_out, uint row_bytes, int k0,
+                              threadgroup T* w8, ushort lane, threadgroup const uint*) {
+        const int r = int(lane >> 2), c4 = int(lane & 3);
+        const int rr = min(row0 + r, n_out - 1);
+        device const uchar* blk = W + ulong(rr) * row_bytes + ulong(k0 >> 5) * 34ul;
+        const T d = T(*(device const half*)blk);
+        device const ushort* p = (device const ushort*)(blk + 2 + c4 * 8);
+        threadgroup T* wd = w8 + r * WSTRIDE + c4 * 8;
+        const ushort v0 = p[0], v1 = p[1], v2 = p[2], v3 = p[3];
+        typedef vec<T, 4> T4;
+        *(threadgroup T4*)(wd) = T4(T(as_type<char>(uchar(v0 & 255))), T(as_type<char>(uchar(v0 >> 8))),
+                                    T(as_type<char>(uchar(v1 & 255))), T(as_type<char>(uchar(v1 >> 8)))) * d;
+        *(threadgroup T4*)(wd + 4) = T4(T(as_type<char>(uchar(v2 & 255))), T(as_type<char>(uchar(v2 >> 8))),
+                                        T(as_type<char>(uchar(v3 & 255))), T(as_type<char>(uchar(v3 >> 8)))) * d;
+    }
+};
+
+template <typename T> struct MmaChunk<T_IQ4_XS, T> {
+    enum { CHUNK = 32, WSTRIDE = (sizeof(T) == 2 ? 40 : 36) };
+    static inline void decode(device const uchar* W, int row0, int n_out, uint row_bytes, int k0,
+                              threadgroup T* w8, ushort lane, threadgroup const uint* tab) {
+        const int r = int(lane >> 2), c4 = int(lane & 3);
+        const int rr = min(row0 + r, n_out - 1);
+        device const uchar* b = W + ulong(rr) * row_bytes + ulong(k0 >> 8) * 136ul;
+        const int ui = (k0 >> 5) & 7;
+        const uint sh = *(device const ushort*)(b + 2);
+        const int ls = int((b[4 + (ui >> 1)] >> (4 * (ui & 1))) & 15) | int(((sh >> (2 * ui)) & 3) << 4);
+        const T s = T(rdh(b) * float(ls - 32));
+        device const ushort* p = (device const ushort*)(b + 8 + 16 * ui + 4 * c4);
+        const ushort p0 = p[0], p1 = p[1];
+        const half2 a0 = as_type<half2>(tab[p0 & 255]), a1 = as_type<half2>(tab[p0 >> 8]);
+        const half2 b0 = as_type<half2>(tab[p1 & 255]), b1 = as_type<half2>(tab[p1 >> 8]);
+        typedef vec<T, 4> T4;
+        threadgroup T* wd0 = w8 + r * WSTRIDE + 4 * c4;
+        *(threadgroup T4*)(wd0)      = T4(T(a0.x), T(a1.x), T(b0.x), T(b1.x)) * s;
+        *(threadgroup T4*)(wd0 + 16) = T4(T(a0.y), T(a1.y), T(b0.y), T(b1.y)) * s;
+    }
+};
+
+template <typename T> struct MmaChunk<T_Q4_K, T> {
+    enum { CHUNK = 64, WSTRIDE = (sizeof(T) == 2 ? 72 : 68) };
+    static inline void decode(device const uchar* W, int row0, int n_out, uint row_bytes, int k0,
+                              threadgroup T* w8, ushort lane, threadgroup const uint*) {
+        const int r = int(lane >> 2), sub = int(lane & 3), m = sub >> 1, h8 = sub & 1;
+        const int rr = min(row0 + r, n_out - 1);
+        device const uchar* b = W + ulong(rr) * row_bytes + ulong(k0 >> 8) * 144ul;
+        const int c = (k0 >> 6) & 3;
+        const float d = rdh(b), dm = rdh(b + 2);
+        float s1, m1, s2, m2;
+        scale_min_k4(2 * c, b + 4, s1, m1);
+        scale_min_k4(2 * c + 1, b + 4, s2, m2);
+        const T d1 = T(d * s1), mm1 = T(dm * m1), d2 = T(d * s2), mm2 = T(dm * m2);
+        device const uint* qp = (device const uint*)(b + 16 + 32 * c + 16 * m + 8 * h8);
+        threadgroup T* o0 = w8 + r * WSTRIDE + 16 * m + 8 * h8;
+        threadgroup T* o1 = o0 + 32;
+        typedef vec<T, 4> T4;
+        for (int w = 0; w < 2; ++w) {
+            const uint v = qp[w];
+            const T4 lo = T4(T(v & 15u), T((v >> 8) & 15u), T((v >> 16) & 15u), T((v >> 24) & 15u));
+            const T4 hi = T4(T((v >> 4) & 15u), T((v >> 12) & 15u), T((v >> 20) & 15u), T((v >> 28) & 15u));
+            *(threadgroup T4*)(o0 + 4 * w) = fma(lo, d1, -mm1);
+            *(threadgroup T4*)(o1 + 4 * w) = fma(hi, d2, -mm2);
+        }
+    }
+};
+
+template <typename T> struct MmaChunk<T_Q5_K, T> {
+    enum { CHUNK = 64, WSTRIDE = (sizeof(T) == 2 ? 72 : 68) };
+    static inline void decode(device const uchar* W, int row0, int n_out, uint row_bytes, int k0,
+                              threadgroup T* w8, ushort lane, threadgroup const uint*) {
+        const int r = int(lane >> 2), sub = int(lane & 3), m = sub >> 1, h8 = sub & 1;
+        const int rr = min(row0 + r, n_out - 1);
+        device const uchar* b = W + ulong(rr) * row_bytes + ulong(k0 >> 8) * 176ul;
+        const int c = (k0 >> 6) & 3;
+        const float d = rdh(b), dm = rdh(b + 2);
+        float s1, m1, s2, m2;
+        scale_min_k4(2 * c, b + 4, s1, m1);
+        scale_min_k4(2 * c + 1, b + 4, s2, m2);
+        const T d1 = T(d * s1), mm1 = T(dm * m1), d2 = T(d * s2), mm2 = T(dm * m2);
+        device const uint* ql = (device const uint*)(b + 48 + 32 * c + 16 * m + 8 * h8);
+        device const uint* qh = (device const uint*)(b + 16 + 16 * m + 8 * h8);
+        const uint s1b = uint(2 * c), s2b = uint(2 * c + 1);
+        threadgroup T* o0 = w8 + r * WSTRIDE + 16 * m + 8 * h8;
+        threadgroup T* o1 = o0 + 32;
+        typedef vec<T, 4> T4;
+        for (int w = 0; w < 2; ++w) {
+            const uint vl = ql[w], vh = qh[w];
+            const T4 lo = T4(
+                T((vl & 15u) | (((vh >> s1b) & 1u) << 4)),
+                T(((vl >> 8) & 15u) | (((vh >> (8 + s1b)) & 1u) << 4)),
+                T(((vl >> 16) & 15u) | (((vh >> (16 + s1b)) & 1u) << 4)),
+                T(((vl >> 24) & 15u) | (((vh >> (24 + s1b)) & 1u) << 4)));
+            const T4 hi = T4(
+                T(((vl >> 4) & 15u) | (((vh >> s2b) & 1u) << 4)),
+                T(((vl >> 12) & 15u) | (((vh >> (8 + s2b)) & 1u) << 4)),
+                T(((vl >> 20) & 15u) | (((vh >> (16 + s2b)) & 1u) << 4)),
+                T(((vl >> 28) & 15u) | (((vh >> (24 + s2b)) & 1u) << 4)));
+            *(threadgroup T4*)(o0 + 4 * w) = fma(lo, d1, -mm1);
+            *(threadgroup T4*)(o1 + 4 * w) = fma(hi, d2, -mm2);
+        }
+    }
+};
+
+template <typename T> struct MmaChunk<T_Q6_K, T> {
+    enum { CHUNK = 128, WSTRIDE = (sizeof(T) == 2 ? 136 : 132) };
+    static inline void decode(device const uchar* W, int row0, int n_out, uint row_bytes, int k0,
+                              threadgroup T* w8, ushort lane, threadgroup const uint*) {
+        const int r = int(lane >> 2), sub = int(lane & 3), m = sub >> 1, p = sub & 1;
+        const int rr = min(row0 + r, n_out - 1);
+        device const uchar* b = W + ulong(rr) * row_bytes + ulong(k0 >> 8) * 210ul;
+        const int n = (k0 >> 7) & 1;
+        device const ushort* ql = (device const ushort*)(b + 64 * n + 32 * p + 16 * m);
+        device const ushort* qh = (device const ushort*)(b + 128 + 32 * n + 16 * m);
+        device const char* sc = (device const char*)(b + 192);
+        const float d = rdh(b + 208);
+        const T ds1 = T(d * float(sc[8 * n + m + 2 * p]));
+        const T ds2 = T(d * float(sc[8 * n + m + 2 * p + 4]));
+        threadgroup T* o0 = w8 + r * WSTRIDE + 32 * p + 16 * m;
+        threadgroup T* o1 = o0 + 64;
+        const uint sh1 = uint(2 * p), sh2 = uint(2 * p + 4);
+        typedef vec<T, 4> T4;
+        for (int w = 0; w < 8; w += 2) {
+            const ushort vl0 = ql[w], vh0 = qh[w], vl1 = ql[w + 1], vh1 = qh[w + 1];
+            const T4 c0 = T4(
+                T(int((vl0 & 15u) | (((vh0 >> sh1) & 3u) << 4)) - 32),
+                T(int(((vl0 >> 8) & 15u) | ((((vh0 >> 8) >> sh1) & 3u) << 4)) - 32),
+                T(int((vl1 & 15u) | (((vh1 >> sh1) & 3u) << 4)) - 32),
+                T(int(((vl1 >> 8) & 15u) | ((((vh1 >> 8) >> sh1) & 3u) << 4)) - 32));
+            const T4 c1 = T4(
+                T(int(((vl0 >> 4) & 15u) | (((vh0 >> sh2) & 3u) << 4)) - 32),
+                T(int(((vl0 >> 12) & 15u) | ((((vh0 >> 8) >> sh2) & 3u) << 4)) - 32),
+                T(int(((vl1 >> 4) & 15u) | (((vh1 >> sh2) & 3u) << 4)) - 32),
+                T(int(((vl1 >> 12) & 15u) | ((((vh1 >> 8) >> sh2) & 3u) << 4)) - 32));
+            *(threadgroup T4*)(o0 + 2 * w) = c0 * ds1;
+            *(threadgroup T4*)(o1 + 2 * w) = c1 * ds2;
+        }
+    }
+};
+
+template <typename T> struct MmaChunk<T_BF16, T> {
+    enum { CHUNK = 32, WSTRIDE = (sizeof(T) == 2 ? 40 : 36) };
+    static inline void decode(device const uchar* W, int row0, int n_out, uint row_bytes, int k0,
+                              threadgroup T* w8, ushort lane, threadgroup const uint*) {
+        const int r = int(lane >> 2), c4 = int(lane & 3);
+        const int rr = min(row0 + r, n_out - 1);
+        device const uint4* p = (device const uint4*)(W + ulong(rr) * row_bytes + ulong(k0) * 2ul + ulong(c4) * 16ul);
+        const uint4 v = p[0];
+        typedef vec<T, 4> T4;
+        threadgroup T* wd = w8 + r * WSTRIDE + c4 * 8;
+        *(threadgroup T4*)(wd)     = T4(T(as_type<float>(v.x << 16)), T(as_type<float>(v.x & 0xFFFF0000u)),
+                                        T(as_type<float>(v.y << 16)), T(as_type<float>(v.y & 0xFFFF0000u)));
+        *(threadgroup T4*)(wd + 4) = T4(T(as_type<float>(v.z << 16)), T(as_type<float>(v.z & 0xFFFF0000u)),
+                                        T(as_type<float>(v.w << 16)), T(as_type<float>(v.w & 0xFFFF0000u)));
+    }
+};
+
+template <typename T> struct MmaChunk<T_F32, T> {
+    enum { CHUNK = 32, WSTRIDE = (sizeof(T) == 2 ? 40 : 36) };
+    static inline void decode(device const uchar* W, int row0, int n_out, uint row_bytes, int k0,
+                              threadgroup T* w8, ushort lane, threadgroup const uint*) {
+        const int r = int(lane >> 2), c4 = int(lane & 3);
+        const int rr = min(row0 + r, n_out - 1);
+        device const float4* p = (device const float4*)(W + ulong(rr) * row_bytes + ulong(k0) * 4ul + ulong(c4) * 32ul);
+        const float4 v0 = p[0], v1 = p[1];
+        typedef vec<T, 4> T4;
+        threadgroup T* wd = w8 + r * WSTRIDE + c4 * 8;
+        *(threadgroup T4*)(wd)     = T4(T(v0.x), T(v0.y), T(v0.z), T(v0.w));
+        *(threadgroup T4*)(wd + 4) = T4(T(v1.x), T(v1.y), T(v1.z), T(v1.w));
+    }
+};
+
+template <int F, int SG, typename T>
+kernel void gemv_mma_fast(device const uchar* W [[buffer(0)]], device const float* x [[buffer(1)]],
+                          device float* y [[buffer(2)]], constant MmaArgs& a [[buffer(3)]],
+                          uint3 tg [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]],
+                          ushort lane [[thread_index_in_simdgroup]], ushort tid [[thread_index_in_threadgroup]]) {
+    constexpr int CHUNK = MmaChunk<F, T>::CHUNK;
+    constexpr int WSTRIDE = MmaChunk<F, T>::WSTRIDE;
+    constexpr int XSTRIDE = (sizeof(T) == 2 ? 136 : 132);
+    threadgroup T xt[8 * XSTRIDE];
+    threadgroup T wt[SG][8 * WSTRIDE];
+    threadgroup float ct[SG][64];
+    threadgroup uint tab[fmt<F>::TAB];
+    typedef vec<T, 4> T4;
+    load_tab<F>(tab, tid, SG * 32);
+    // Zero-fill padding token rows once before the K loop
+    if (MMA_NTOK < 8) {
+        for (int e = int(tid); e < (8 - MMA_NTOK) * 32; e += SG * 32) {
+            const int t = MMA_NTOK + (e >> 5), k4 = (e & 31) << 2;
+            *(threadgroup T4*)(xt + t * XSTRIDE + k4) = T4(0);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const int row0 = (int(tg.x) * SG + int(sg)) * 8;
+    const int n_out = int(a.n_out);
+    simdgroup_float8x8 C = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    threadgroup T* w8 = wt[sg];
+    for (int k0 = 0; k0 < int(a.n_in); k0 += 128) {
+        for (int e = int(tid); e < 32 * MMA_NTOK; e += SG * 32) {
+            const int t = e >> 5, k4 = (e & 31) << 2;
+            const float4 xv = *(device const float4*)(x + t * int(a.x_stride) + k0 + k4);
+            *(threadgroup T4*)(xt + t * XSTRIDE + k4) = T4(T(xv.x), T(xv.y), T(xv.z), T(xv.w));
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (int ks = 0; ks < 128; ks += CHUNK) {
+            MmaChunk<F, T>::decode(W, row0, n_out, a.row_bytes, k0 + ks, w8, lane, tab);
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+            for (int k8 = 0; k8 < CHUNK; k8 += 8) {
+                simdgroup_matrix<T, 8, 8> A, B;
+                simdgroup_load(A, w8 + k8, WSTRIDE);
+                simdgroup_load(B, xt + ks + k8, XSTRIDE, ulong2(0, 0), true);
+                simdgroup_multiply_accumulate(C, A, B, C);
+            }
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    simdgroup_store(C, ct[sg], 8);
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    for (int e = int(lane); e < 64; e += 32) {
+        const int r = e >> 3, t = e & 7;
+        if (t < MMA_NTOK && row0 + r < n_out) y[t * int(a.y_stride) + row0 + r] = ct[sg][e];
+    }
+}
+
+// Split-K variant for small n_out (e.g., 256/512/2048): 8 output rows per TG, KS simdgroups split K in 128-chunks.
+// Zero threadgroup_barrier inside the K loop!
+template <int F, int KS, typename T>
+kernel void gemv_mma_sk(device const uchar* W [[buffer(0)]], device const float* x [[buffer(1)]],
+                        device float* y [[buffer(2)]], constant MmaArgs& a [[buffer(3)]],
+                        uint3 tg [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]],
+                        ushort lane [[thread_index_in_simdgroup]], ushort tid [[thread_index_in_threadgroup]]) {
+    constexpr int CHUNK = MmaChunk<F, T>::CHUNK;
+    constexpr int WSTRIDE = MmaChunk<F, T>::WSTRIDE;
+    threadgroup T wt[KS][8 * WSTRIDE];
+    threadgroup T xt[KS][CHUNK * 8];
+    threadgroup float ct[KS][64];
+    threadgroup uint tab[fmt<F>::TAB];
+    load_tab<F>(tab, tid, KS * 32);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const int row0 = int(tg.x) * 8;
+    const int n_out = int(a.n_out);
+    const int n_ch = int(a.n_in) / CHUNK;
+    const int c0 = int(sg) * n_ch / KS, c1 = (int(sg) + 1) * n_ch / KS;
+    simdgroup_float8x8 C = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    threadgroup T* w8 = wt[sg];
+    threadgroup T* xs = xt[sg];
+    if (MMA_NTOK < 8) {
+        for (int k = int(lane); k < CHUNK; k += 32) {
+            for (int t = MMA_NTOK; t < 8; ++t) xs[k * 8 + t] = T(0);
+        }
+    }
+    for (int ci = c0; ci < c1; ++ci) {
+        const int k0 = ci * CHUNK;
+        MmaChunk<F, T>::decode(W, row0, n_out, a.row_bytes, k0, w8, lane, tab);
+        for (int e = int(lane); e < CHUNK * MMA_NTOK; e += 32) {
+            const int t = e / CHUNK, k = e - t * CHUNK;
+            xs[k * 8 + t] = T(x[t * int(a.x_stride) + k0 + k]);
+        }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        for (int k8 = 0; k8 < CHUNK; k8 += 8) {
+            simdgroup_matrix<T, 8, 8> A, B;
+            simdgroup_load(A, w8 + k8, WSTRIDE);
+            simdgroup_load(B, xs + k8 * 8, 8);
+            simdgroup_multiply_accumulate(C, A, B, C);
+        }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    simdgroup_store(C, ct[sg], 8);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0) {
+        for (int e = int(lane); e < 64; e += 32) {
+            const int r = e >> 3, t = e & 7;
+            if (t < MMA_NTOK && row0 + r < n_out) {
+                float v = 0.0f;
+                for (int k = 0; k < KS; ++k) v += ct[k][e];
+                y[t * int(a.y_stride) + row0 + r] = v;
+            }
+        }
+    }
+}
+
+#define MM16_(F, S) template [[host_name("gemv_mma16_" #F "_" #S)]] kernel decltype(gemv_mma_fast<F, S, half>) gemv_mma_fast<F, S, half>;
+#define MM32_(F, S) template [[host_name("gemv_mma32_" #F "_" #S)]] kernel decltype(gemv_mma_fast<F, S, float>) gemv_mma_fast<F, S, float>;
+#define MM16K_(F, K) template [[host_name("gemv_mma16k_" #F "_" #K)]] kernel decltype(gemv_mma_sk<F, K, half>) gemv_mma_sk<F, K, half>;
+#define MM32K_(F, K) template [[host_name("gemv_mma32k_" #F "_" #K)]] kernel decltype(gemv_mma_sk<F, K, float>) gemv_mma_sk<F, K, float>;
+#define MM16(F, S) MM16_(F, S)
+#define MM32(F, S) MM32_(F, S)
+#define MM16K(F, K) MM16K_(F, K)
+#define MM32K(F, K) MM32K_(F, K)
+#define MM_FAST_SMALL(F) MM16(F, 2) MM16(F, 4) MM32(F, 2) MM32(F, 4) MM16K(F, 4) MM32K(F, 4)
+#define MM_FAST_BIG(F)   MM16(F, 2) MM16(F, 4) MM32(F, 2) MM32(F, 4) MM16K(F, 4) MM32K(F, 2)
+MM_FAST_SMALL(T_F32) MM_FAST_SMALL(T_BF16) MM_FAST_SMALL(T_Q8_0) MM_FAST_SMALL(T_IQ4_XS)
+MM_FAST_SMALL(T_Q4_K) MM_FAST_SMALL(T_Q5_K)
+MM_FAST_BIG(T_Q6_K) MM_FAST_BIG(T_Q3_K) MM_FAST_BIG(T_Q2_0)

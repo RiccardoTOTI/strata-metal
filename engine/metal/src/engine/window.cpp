@@ -183,6 +183,10 @@ bool metal_f16() {
     static const int mode = [] { const char* e = std::getenv("STRATA_METAL_F16"); return e == nullptr || *e == '\0' ? -1 : (std::string(e) == "1" ? 1 : 0); }();
     return mode == 1 || (mode < 0 && g_f16_auto);
 }
+bool metal_moe_f16() {
+    static const bool on = [] { const char* e = std::getenv("STRATA_METAL_MOE_F16"); return e && std::atoi(e) != 0; }();
+    return on && metal_f16();
+}
 bool f16_auto_for(const std::string& path, bool streaming) {
     if (streaming) return false;
     const size_t k = path.find_last_of("/\\");
@@ -551,6 +555,7 @@ private:
     mtl::Buffer kv_wmap_, kv_wmap_pg_;
     int64_t kv_pos0_ = 0;
     bool kv_sel_ = true;
+    bool kv_hot_nocut_ = false;
     size_t idx_elem_b() const { return idx_f16_ ? 2u : 4u; }
     size_t kv_k_row_b() const { return kv_k4_ ? (size_t) G_QKV * (G_QD / 2) : (size_t) G_QKV * G_QD; }
     size_t kv_v_row_b() const { return (kv_k4_ || kv_v4_) ? (size_t) G_QKV * (G_QD / 2) : (size_t) G_QKV * G_QD; }
@@ -1221,7 +1226,8 @@ bool Window::init(const strata::core::ModelGeometry& g, strata::core::SessionSta
     {
         using namespace strata_metal;
         auto cc = [&](const MslLib& L) { return cx_->compile(L.files, L.prelude); };
-        lib_ = cc(lib_core(metal_f16(), kq_down_prelude(f_)));
+        const int dmma = [] { const char* e = std::getenv("STRATA_METAL_DENSE_MMA"); return e ? std::atoi(e) : 0; }();
+        lib_ = cc(lib_core(metal_f16(), kq_down_prelude(f_), dmma == 1 || dmma == 2, metal_moe_f16()));
         lgdn_ = cc(lib_gdn());
         lqsa_ = cc(lib_qsa(kv_v4_, kv_k4_, idx_f16_));
         lsmp_ = cc(lib_sample());
@@ -1598,10 +1604,49 @@ void Window::gemv(std::vector<mtl::Dispatch>& ds, const gguf::Tensor& t, const A
                   size_t y_stride, int ntok, size_t y_off, const mtl::Buffer* wb) {
     const int n_in = (int) t.shape[0], n_out = t.shape.size() > 1 ? (int) t.shape[1] : 1;
     const int ty = t.type;
+    // Opt-in dense MMA + M4 tile tuning (STRATA_METAL_DENSE_MMA: 0=off, 1=mma16+tiles, 2=mma32+tiles, 3=tiles only)
+    static const int dmma = [] { const char* e = std::getenv("STRATA_METAL_DENSE_MMA"); return e ? std::atoi(e) : 0; }();
+    if ((dmma == 1 || dmma == 2) && x.n == n_in && (n_in % 128 == 0) && ntok >= 6 && ntok <= MAXT) {
+        const bool use_mma =
+            (n_out >= 4096 && (ty == ref::IQ4_XS || ty == ref::Q4_K || ty == ref::Q5_K)) ||
+            (n_out >= 32768 && ty == ref::Q6_K) ||
+            (n_in == 512 && n_out >= 2048 && ty == ref::Q8_0);
+        if (use_mma) {
+            constexpr int sg = 4;
+            const std::string fn = std::string(dmma == 2 ? "gemv_mma32_" : "gemv_mma16_") + std::to_string(ty) + "_" + std::to_string(sg);
+            const mtl::Pipeline* p = P(lib_, fn, mtl::Constants().i(4, ntok), fn + "#" + std::to_string(ntok));
+            struct MmaArgs { uint32_t n_in, n_out, row_bytes, x_stride, y_stride; };
+            MmaArgs ma{(uint32_t) n_in, (uint32_t) n_out, (uint32_t) ref::row_bytes(ty, n_in), (uint32_t) n_in, (uint32_t) y_stride};
+            mtl::Dispatch d;
+            d.p = p;
+            d.args = {mtl::Arg::B(wb ? *wb : W_, t.offset), mtl::Arg::B(x.b, 0), mtl::Arg::B(y, y_off), mtl::Arg::V(ma)};
+            d.grid[0] = (n_out + 8 * sg - 1) / (8 * sg);
+            d.tg[0] = 32 * sg;
+            push(ds, d);
+            return;
+        }
+    }
     int L = 16, Rr = 1, S = 4, K = 1;
     if (n_in >= 6144) { L = 32; Rr = 1; S = 8; K = 2; }
     else if (n_in == 640) { L = 8; Rr = 1; S = 4; K = 1; }
     else if (n_out <= 640 || ty == ref::Q2_0 || ty == ref::BF16) { L = 32; Rr = 1; S = 4; K = 1; }
+    if (dmma != 0 && ntok >= 3 && !gyro_dense_) {
+        if (n_out >= 4096) {
+            if (ntok <= 5) {
+                if (ty == ref::Q4_K || ty == ref::Q5_K || ty == ref::Q6_K) { L = 2; Rr = 1; }
+                else if (ty == ref::IQ4_XS) { L = 1; Rr = 1; }
+            } else {
+                if (ty == ref::Q6_K) { L = 4; Rr = 2; }
+                else if (ty == ref::Q4_K || ty == ref::Q5_K || ty == ref::IQ4_XS) { L = 8; Rr = 2; }
+            }
+        } else if (n_in == 4096 && n_out == 2048) {
+            if (ty == ref::IQ4_XS || ty == ref::Q4_K || ty == ref::Q5_K) { L = 8; Rr = 2; }
+        } else if (n_out == 512 && ty == ref::Q8_0 && ntok >= 6) {
+            L = 16; Rr = 1;
+        } else if (n_in == 512 && n_out == 2048 && ty == ref::Q8_0 && ntok >= 6) {
+            L = 8; Rr = 2;
+        }
+    }
     static const bool gyro_tiles = !(std::getenv("STRATA_METAL_GYRO_TILES") && std::string(std::getenv("STRATA_METAL_GYRO_TILES")) == "0");   // off: the A/B arm
     if (gyro_dense_ && gyro_tiles && ntok >= 2) {
         // Gyro's dense weights are Q5_K / Q6_K / Q8_0 (3.6 GB a token).  gemv_parity --one on the M4, 2 tokens: Q5_K 2560->10240
@@ -1890,7 +1935,7 @@ void Window::layer(std::vector<mtl::Dispatch>& ds, int l, int ntok, int64_t pos0
             push(ds, k);
             if (rec_) rec_->push_back({(int) ds.size() - 1, 0});
         }
-        if (paged && cuts_ && cut_role_ && cut_l_) {
+        if (paged && !kv_hot_nocut_ && cuts_ && cut_role_ && cut_l_) {
             const int cpos = (int) ds.size();
             cuts_->push_back(cpos);
             if (cut_wait_) cut_wait_->push_back(cpos);
@@ -2111,7 +2156,14 @@ void Window::layer(std::vector<mtl::Dispatch>& ds, int l, int ntok, int64_t pos0
             if (gu_e && !tq_) { gl = gu_o[0]; gr = gu_o[1]; gs = gu_o[2]; }
             if (dn_e && !dq2) { dl = dn_o[0]; dr = dn_o[1]; ds_ = dn_o[2]; }
         }
-        const bool m16 = f16_enc_ && !stream_ && tg_.type == ref::Q2_0 && dq2 && !had_gu(l) && !had_dn(l);
+        auto iq_f16 = [](int ty) {
+            return ty == ref::IQ3_XXS || ty == ref::IQ3_S || ty == ref::IQ2_XXS ||
+                   ty == ref::IQ2_XS || ty == ref::IQ2_S || ty == ref::IQ1_M;
+        };
+        const bool m16_q2 = f16_enc_ && !stream_ && tg_.type == ref::Q2_0 && dq2 && !had_gu(l) && !had_dn(l);
+        const bool m16_iq = f16_enc_ && metal_moe_f16() && iq_f16(tg_.type) && iq_f16(td.type) && !had_gu(l) && !had_dn(l);
+        const bool m16 = m16_q2 || m16_iq;
+        if (m16_iq && !std::getenv("STRATA_METAL_MOE_DN")) { dl = 8; dr = 2; ds_ = 4; }
         a.gx_gu = NFF / (gs * (32 / gl) * gr);
         a.gx_dn = N / (ds_ * (32 / dl) * dr);
         if (emask_.handle) {
@@ -2150,13 +2202,13 @@ void Window::layer(std::vector<mtl::Dispatch>& ds, int l, int ntok, int64_t pos0
         mtl::Constants ac = stream_ ? mtl::Constants().b(20, true) : mtl::Constants();
         ac.b(23, ct);
         const std::string ak = std::string(stream_ ? "#arena" : "") + (ct ? "#ct" : "");
-        g.p = m16 ? P(lib_, gun, {}, gun) : P(lib_, gun, ac, gun + ak);
+        g.p = m16_q2 ? P(lib_, gun, {}, gun) : P(lib_, gun, ac, gun + ak);
         const bool hg = had_gu(l), hd = had_dn(l);
         if (hg) had_rows(ds, lib_, "d:", XF_.b, 0, XR_, 0, ntok, N, hsx_.handle ? &hsx_ : nullptr, false);   // before the host's turn
         g.args = {mtl::Arg::B(EW, ebase), hg ? mtl::Arg::B(XR_) : mtl::Arg::B(XF_.b, XF_.plane_bytes() * xkind(tg_.type)), mtl::Arg::B(h_),
                   mtl::Arg::B(plan_), mtl::Arg::V(a), mtl::Arg::B(XF_.b, XF_.plane_bytes() * 4)};
-        if (m16) {   // x from the half plane x * 4^-(i % 4), h also as half
-            g.args[1] = mtl::Arg::B(XF_.b, XF_.x16_bytes() + (size_t) 2 * MAXT * N);
+        if (m16) {   // Q2_0: half plane 1 (x * 4^-(i % 4)); IQ3/IQ2/IQ1_M: half plane 0 (raw half x), h also as half
+            g.args[1] = mtl::Arg::B(XF_.b, XF_.x16_bytes() + (m16_q2 ? (size_t) 2 * MAXT * N : 0u));
             g.args.push_back(mtl::Arg::B(h16_));
         }
         if (stream_)
@@ -2166,7 +2218,7 @@ void Window::layer(std::vector<mtl::Dispatch>& ds, int l, int ntok, int64_t pos0
         g.indirect = &plan_;
         g.ind_off = P_IGU * 4;
         mtl::Dispatch dd;
-        dd.p = m16 ? P(lib_, dnn, {}, dnn) : P(lib_, dnn, ac, dnn + ak);
+        dd.p = m16_q2 ? P(lib_, dnn, {}, dnn) : P(lib_, dnn, ac, dnn + ak);
         dd.args = {mtl::Arg::B(EW, ebase), mtl::Arg::B(h_), mtl::Arg::B(ye_), mtl::Arg::B(plan_), mtl::Arg::V(a), mtl::Arg::B(h_)};
         if (m16) dd.args = {mtl::Arg::B(EW, ebase), mtl::Arg::B(h16_), mtl::Arg::B(ye_), mtl::Arg::B(plan_), mtl::Arg::V(a)};
         if (stream_)
@@ -2364,25 +2416,28 @@ bool Window::run(int Tn, const int32_t* tokens, int64_t pos0, bool head, int32_t
     }
     tp_pre_ = now_ms();
     const bool sel = !(fuse_ && pos0 + Tn <= G_BUD);
-    if (sel || kv_ssd_) qdirty_ = true;
-    else if (qdirty_) {
-        for (int t = 0; t < MAXT; ++t)
-            for (int c = 0; c < G_BUD; ++c) qids_.as<int>()[t * G_BUD + c] = c;
-        qdirty_ = false;
-    }
     kv_pos0_ = pos0;
     kv_sel_ = sel;
+    kv_hot_nocut_ = false;
     if (kv_ssd_ && !rows_) {
         const int nq = loop_qsa_slots_for(eff_passes);
         for (int qi = 0; qi < nq; ++qi)
             kv_ssd_->prepare_write(qi, pos0, Tn, kv_wmap_.as<int32_t>() + (size_t) qi * MAXT);
+        static const bool kv_nocut_on = std::getenv("STRATA_METAL_KV_HOT_NOCUT") && std::atoi(std::getenv("STRATA_METAL_KV_HOT_NOCUT")) != 0;
+        kv_hot_nocut_ = kv_nocut_on && kv_ssd_->all_hot_identity(nq, pos0 + Tn);
+    }
+    if (sel || (kv_ssd_ && !kv_hot_nocut_)) qdirty_ = true;
+    else if (qdirty_) {
+        for (int t = 0; t < MAXT; ++t)
+            for (int c = 0; c < G_BUD; ++c) qids_.as<int>()[t * G_BUD + c] = c;
+        qdirty_ = false;
     }
     const int fold_passes = pend_fold_ > 0 ? pend_fold_passes_ : 0;
     const int base_key = rows_ ? 1000000 + Tn * 2 + (sel ? 1 : 0) + (int) (pend_fold_ * 100)
                                : (((((Tn * 2 + (head ? 1 : 0)) * 2 + hp_) * (MAXT + 1)) + pend_fold_) * 2 + (sel ? 1 : 0)) * 2 +
                                      (mrope_on() ? 1 : 0);
     const int64_t key = rows_ ? (int64_t) base_key
-                              : ((((int64_t) base_key * 16 + eff_passes) * 16 + fold_passes) * 2 + (cd_active ? 1 : 0));
+                              : (((((int64_t) base_key * 16 + eff_passes) * 16 + fold_passes) * 2 + (cd_active ? 1 : 0)) * 2 + (kv_hot_nocut_ ? 1 : 0));
     mrope_sync(pos0, Tn);
     const int fold_n = pend_fold_;
     pend_fold_ = 0;
@@ -2443,10 +2498,11 @@ bool Window::run(int Tn, const int32_t* tokens, int64_t pos0, bool head, int32_t
     Cached& cw = wcache_[key];
     rec_ = &cw.qsa;
     f16_enc_ = metal_f16() && head && !rows_;   // dense GEMVs + LM head on fp16 path (m16 routed Q2_0 stays !stream_)
-    cuts_ = (stream_ || kv_ssd_) ? &cw.cuts : nullptr;
+    const bool need_kv_cuts = kv_ssd_ && !kv_hot_nocut_;
+    cuts_ = (stream_ || need_kv_cuts) ? &cw.cuts : nullptr;
     cut_wait_ = stream_ && split_moe_ ? &cw.waits : nullptr;
-    cut_role_ = (stream_ && split_moe_) || kv_ssd_ ? &cw.cut_role : nullptr;
-    cut_l_ = (stream_ && (lp_ || split_moe_)) || kv_ssd_ ? &cw.cut_l : nullptr;
+    cut_role_ = (stream_ && split_moe_) || need_kv_cuts ? &cw.cut_role : nullptr;
+    cut_l_ = (stream_ && (lp_ || split_moe_)) || need_kv_cuts ? &cw.cut_l : nullptr;
     std::vector<mtl::Dispatch>& ds = cw.ds;
     nb_ = false;
     if (fold_n > 0) fold(ds, fold_n, 1 - hp_, fold_passes);   // the last window's commit (hp_ already turned)
@@ -2732,9 +2788,16 @@ bool Window::stream_arena(std::string& err) {
     }
     if (split_moe_ || tail_skip_ > 0.0f) {
         const int n_zc = st_ ? st_->pinned_resident_layers() : 0;
-        std::fprintf(stderr, "strata metal stream: Split-MoE overlap %s, Zero-Cut %d/%d layers, adaptive tail-skip %.3f (min_res=%.2f)%s\n",
+        const int dmma = [] { const char* e = std::getenv("STRATA_METAL_DENSE_MMA"); return e ? std::atoi(e) : 0; }();
+        const int hcmma = [] { const char* e = std::getenv("STRATA_METAL_HC_MMA"); return e ? std::atoi(e) : 0; }();
+        const bool kvnocut = std::getenv("STRATA_METAL_KV_HOT_NOCUT") && std::atoi(std::getenv("STRATA_METAL_KV_HOT_NOCUT")) != 0;
+        std::fprintf(stderr, "strata metal stream: Split-MoE overlap %s, Zero-Cut %d/%d layers, adaptive tail-skip %.3f (min_res=%.2f)%s%s%s%s%s\n",
                      split_moe_ ? "ON" : "off", n_zc, G_NL, tail_skip_, tail_keep_min_,
-                     metal_f16() ? ", F16 dense GEMV ON" : "");
+                     metal_f16() ? ", F16 dense GEMV ON" : "",
+                     metal_moe_f16() ? ", MoE F16 ON" : "",
+                     dmma ? ", Dense MMA ON" : "",
+                     hcmma ? ", HC MMA ON" : "",
+                     (kv_ssd_ && kvnocut) ? ", MFlashKV hot-nocut ON" : "");
     }
     g_stream_window = this;
     std::atexit(stream_atexit);

@@ -97,6 +97,8 @@ public:
             L.clock_hand = 0;
             L.epoch = 1;
             L.used_slots = 0;
+            L.max_contig_blk = 0;
+            L.all_hot_identity = true;
         }
 
         // Start 6 NVMe I/O worker threads (matching ExpertStream)
@@ -151,6 +153,19 @@ public:
         return qi >= 0 && qi < n_qsa_ && layers_[(size_t) qi].evicted_any;
     }
 
+    // O(1) proof that every logical cell in [0, end_cell) across the first `n_layers` QSA layers is currently
+    // resident in the hot RAM pool at physical cell == logical cell (so resolve_qids is a bit-exact no-op).
+    bool all_hot_identity(int n_layers, int64_t end_cell) const {
+        if (end_cell <= 0 || end_cell > (int64_t) hot_cells()) return false;
+        const int n_blks = (int) ((end_cell + kBlk - 1) >> kBlkShift);
+        const int nl = std::min(n_layers, n_qsa_);
+        for (int qi = 0; qi < nl; ++qi) {
+            const Layer& L = layers_[(size_t) qi];
+            if (!L.all_hot_identity || L.evicted_any || L.max_contig_blk < n_blks) return false;
+        }
+        return true;
+    }
+
     void reset_layer(int qi, bool clear_disk_flags = false) {
         if (qi < 0 || qi >= n_qsa_) return;
         Layer& L = layers_[(size_t) qi];
@@ -163,7 +178,9 @@ public:
         L.clock_hand = 0;
         L.epoch = 1;
         L.used_slots = 0;
+        L.max_contig_blk = 0;
         L.evicted_any = false;
+        L.all_hot_identity = true;
     }
 
     void reset_all(bool clear_disk_flags = true) {
@@ -412,6 +429,8 @@ public:
                     std::memcpy(Ld.ksc + (size_t) sd * len_sc_, d + off_ks_, len_sc_);
                     std::memcpy(Ld.vsc + (size_t) sd * len_sc_, d + off_vs_, len_sc_);
                     Ld.slot_dirty[(size_t) sd] = 0;
+                } else {
+                    Ld.all_hot_identity = false;
                 }
                 Ld.blk_on_disk[(size_t) b] = 1;
             }
@@ -509,6 +528,8 @@ public:
                 if (s >= 0) {
                     std::memcpy(part_ptr(L, part) + (size_t) s * part_blk_len + in_blk, in, take);
                     L.slot_dirty[(size_t) s] = 0;
+                } else {
+                    L.all_hot_identity = false;
                 }
                 L.blk_on_disk[(size_t) b] = 1;
                 in += take; pos += take; rem -= take;
@@ -542,7 +563,9 @@ private:
         int clock_hand = 0;
         uint32_t epoch = 1;
         int used_slots = 0;
+        int max_contig_blk = 0;
         bool evicted_any = false;
+        bool all_hot_identity = true;
     };
 
     struct IoJob {
@@ -605,6 +628,13 @@ private:
                 ++L.used_slots;
                 L.slot_to_blk[(size_t) s] = new_blk;
                 L.blk_to_slot[(size_t) new_blk] = s;
+                if (s != new_blk) {
+                    L.all_hot_identity = false;
+                } else {
+                    while (L.max_contig_blk < n_hot_blks_ &&
+                           L.blk_to_slot[(size_t) L.max_contig_blk] == L.max_contig_blk)
+                        ++L.max_contig_blk;
+                }
                 return s;
             }
         }
@@ -648,8 +678,10 @@ private:
             }
             L.blk_to_slot[(size_t) old_b] = -1;
             L.evicted_any = true;
+            L.all_hot_identity = false;
             ++evicts_;
         }
+        if (victim != new_blk) L.all_hot_identity = false;
         L.slot_to_blk[(size_t) victim] = new_blk;
         L.blk_to_slot[(size_t) new_blk] = victim;
         return victim;

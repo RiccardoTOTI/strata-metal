@@ -23,9 +23,15 @@ struct MslLib {
 inline const char* kNoQuantHeader = "#define NO_GGML_COMMON 1\n";
 
 // the decode window
-inline MslLib lib_core(bool f16, const std::string& kq) {
-    return {{"quant.metal", "units.metal", "moe.metal", "gemv.metal", "router.metal", "gr.metal", "gr2.metal", "glue.metal"},
-            geo::prelude() + (f16 ? std::string("#define STRATA_METAL_F16 1\n") : std::string()) + kq};
+inline MslLib lib_core(bool f16, const std::string& kq, bool dense_mma = false, bool moe_f16 = false) {
+    std::vector<std::string> files = {"quant.metal", "units.metal", "moe.metal", "gemv.metal"};
+    if (dense_mma) files.push_back("mma.metal");
+    files.insert(files.end(), {"router.metal", "gr.metal", "gr2.metal", "glue.metal"});
+    return {std::move(files),
+            geo::prelude() +
+                (f16 ? std::string("#define STRATA_METAL_F16 1\n") : std::string()) +
+                (f16 && moe_f16 ? std::string("#define STRATA_METAL_MOE_F16 1\n") : std::string()) +
+                kq};
 }
 inline MslLib lib_gdn() { return {{"gdn.metal"}, kNoQuantHeader}; }
 inline MslLib lib_qsa(bool kv_v4 = false, bool kv_k4 = false, bool idx_f16 = false) {
