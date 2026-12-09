@@ -11,7 +11,7 @@ name: Metal CI
 
 on:
   push:
-    branches: [metal-fork, main]
+    branches: [main]
     paths:
       - 'engine/metal/**'
       - 'engine/src/**'

@@ -116,7 +116,7 @@ BUILD_DIR="$PWD/bin" ./presets/qwen4-gsq-iq3xxs-metal/setup.sh --skip-build --sk
 ### Option B — Build from Source (One Command)
 
 ```bash
-git clone -b metal-fork https://github.com/RiccardoTOTI/strata-metal.git
+git clone https://github.com/RiccardoTOTI/strata-metal.git
 cd strata-metal
 
 # Build strata + download Qwen4-35B-A3B GSQ-RCO-IQ3_XXS, PLE-Q4, DFlash 2 & configs
@@ -165,7 +165,7 @@ cmake --build build-q4-metal --target strata -j
 ```
 
 **CI & Automated Releases (GitHub Actions on `macos-26`):**
-- [`.github/workflows/metal-ci.yml`](.github/workflows/metal-ci.yml) — path-filtered CI on `metal-fork` & PRs with `metal-cpp` + `ccache` caching, compiling `q4_lite` `strata` + parity targets and running host C++/Python/preset/packaging checks.
+- [`.github/workflows/metal-ci.yml`](.github/workflows/metal-ci.yml) — path-filtered CI on `main` & PRs with `metal-cpp` + `ccache` caching, compiling `q4_lite` `strata` + parity targets and running host C++/Python/preset/packaging checks.
 - [`.github/workflows/metal-release.yml`](.github/workflows/metal-release.yml) — builds and publishes standalone `macos-arm64-metal4` tarballs + SHA-256 automatically when pushing a version tag (`git tag v0.2.28-metal.1 && git push origin v0.2.28-metal.1`) or via manual `workflow_dispatch`.
 
 ---
