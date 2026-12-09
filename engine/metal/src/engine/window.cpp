@@ -621,6 +621,7 @@ private:
     const char* k_comb() const { return ldb_ ? "moe_combine_sh2" : "moe_combine_sh"; }
     bool fuse_ = !(std::getenv("STRATA_METAL_FUSE") && std::string(std::getenv("STRATA_METAL_FUSE")) == "0");
     bool qdirty_ = false;
+    struct Cached;
     // STRATA_METAL_KPROF=T (test tooling): once, after the 20th cached window of T tokens with the head, the GPU time
     // of each kernel class alone (the window's own dispatches of that pipeline + weight role, run by themselves)
     void kprof(const std::vector<mtl::Dispatch>& ds, int Tn);
@@ -629,7 +630,7 @@ private:
     // default 5, median); a group's time is the difference of two prefixes, so the gaps between dispatches and the overlap of the groups that
     // share a barrier are inside the numbers.  Also the weight bytes read per part (dense from the tensor table, experts from the routed ids of
     // every layer: the distinct experts) and the GB/s each part reaches.  STRATA_METAL_STEPPROF_OUT=path: one line per group.
-    void stepprof(const std::vector<mtl::Dispatch>& ds, int Tn);
+    void stepprof(const std::vector<mtl::Dispatch>& ds, int Tn, Cached* seg = nullptr);
 #ifdef STRATA_METAL_DEV_TOOLS
     void nanscan(const std::vector<mtl::Dispatch>& ds, int Tn, const int32_t* tokens);   // tools/nanscan.inc (dev builds only)
 #endif
@@ -2383,16 +2384,32 @@ bool Window::run(int Tn, const int32_t* tokens, int64_t pos0, bool head, int32_t
             if (kind == 2) d.grid[0] = (uint32_t) (((pos0 + Tn) / 4 + 1 + 7) / 8);
         }
         seg_T_ = Tn;
+        static const int st_cfg = std::getenv("STRATA_METAL_STEPPROF") ? std::atoi(std::getenv("STRATA_METAL_STEPPROF")) : 0;
+        static int seen2 = 0;
+        static const int st_at = std::getenv("STRATA_METAL_STEPPROF_AT") ? std::atoi(std::getenv("STRATA_METAL_STEPPROF_AT")) : 20;
+        const bool do_stepprof = (st_cfg == Tn && head && seen2 + 1 == st_at);
+        std::vector<float> r_save;
+        if (do_stepprof) {
+            r_save.resize((size_t) Tn * HC * N);
+            std::memcpy(r_save.data(), R_.ptr, r_save.size() * sizeof(float));
+        }
         const double r0 = now_ms();
         last_gpu_ms_ = 1000.0 * run_ds(c);
         {
             static const int kt = std::getenv("STRATA_METAL_KPROF") ? std::atoi(std::getenv("STRATA_METAL_KPROF")) : 0;
             static int seen = 0;
             if (kt == Tn && head && ++seen == 20 && !stream_) kprof(c.ds, Tn);
-            static const int st = std::getenv("STRATA_METAL_STEPPROF") ? std::atoi(std::getenv("STRATA_METAL_STEPPROF")) : 0;
-            static int seen2 = 0;
-            static const int st_at = std::getenv("STRATA_METAL_STEPPROF_AT") ? std::atoi(std::getenv("STRATA_METAL_STEPPROF_AT")) : 20;
-            if (st == Tn && head && ++seen2 == st_at && !stream_) stepprof(c.ds, Tn);
+            if (st_cfg == Tn && head && ++seen2 == st_at) {
+                if (!r_save.empty()) {
+                    std::vector<float> r_after((size_t) Tn * HC * N);
+                    std::memcpy(r_after.data(), R_.ptr, r_after.size() * sizeof(float));
+                    std::memcpy(R_.ptr, r_save.data(), r_save.size() * sizeof(float));
+                    stepprof(c.ds, Tn, stream_ ? &c : nullptr);
+                    std::memcpy(R_.ptr, r_after.data(), r_after.size() * sizeof(float));
+                } else {
+                    stepprof(c.ds, Tn, stream_ ? &c : nullptr);
+                }
+            }
 #ifdef STRATA_METAL_DEV_TOOLS
             static const int ns = std::getenv("STRATA_METAL_NANSCAN") ? std::atoi(std::getenv("STRATA_METAL_NANSCAN")) : 0;
             static int seen3 = 0;
@@ -2786,9 +2803,55 @@ void Window::kprof(const std::vector<mtl::Dispatch>& ds, int Tn) {
     for (const auto& [m, c] : rows) std::fprintf(stderr, "strata metal kprof: %8.3f ms %5.1f%%  %s\n", m, 100.0 * m / sum, c.c_str());
 }
 
-void Window::stepprof(const std::vector<mtl::Dispatch>& ds, int Tn) {
+void Window::stepprof(const std::vector<mtl::Dispatch>& ds_in, int Tn, Cached* seg) {
     std::map<const mtl::Pipeline*, std::string> pname;
     for (const auto& [k, v] : pcache_) pname[&v] = k.substr(0, k.find('#'));
+    std::vector<float> r_init((size_t) Tn * HC * N);
+    std::memcpy(r_init.data(), R_.ptr, r_init.size() * sizeof(float));
+    auto reset_r = [&]() { std::memcpy(R_.ptr, r_init.data(), r_init.size() * sizeof(float)); };
+    std::vector<mtl::Dispatch> ds_buf;
+    double seg_wall_med = 0.0, seg_gpu_med = 0.0;
+    if (stream_ && seg != nullptr) {
+        ds_buf = ds_in;
+        // Keep recurrent GDN state invariant across replays (both T=1 self-commit and any leading fold() dispatches).
+        for (auto& d : ds_buf) {
+            const std::string c = pname.count(d.p) ? pname[d.p] : "";
+            if (c.rfind("gdn_step", 0) == 0) {
+                for (auto& g : d.args) {
+                    if (g.bytes.size() == sizeof(GdnArgs)) {
+                        GdnArgs ga;
+                        std::memcpy(&ga, g.bytes.data(), sizeof ga);
+                        ga.commit = 0u;
+                        std::memcpy(g.bytes.data(), &ga, sizeof ga);
+                    }
+                }
+            }
+        }
+        Cached c_prof = *seg;
+        c_prof.ds = ds_buf;
+        // 1 warm pass ensures all routed experts for this window are loaded into the arena, then 5 timed segmented runs.
+        reset_r();
+        run_ds(c_prof);
+        std::vector<double> sw, sg;
+        for (int i = 0; i < 5; ++i) {
+            reset_r();
+            const double w0 = now_ms();
+            const double gm = 1000.0 * run_ds(c_prof);
+            sw.push_back(now_ms() - w0);
+            sg.push_back(gm);
+        }
+        std::sort(sw.begin(), sw.end());
+        std::sort(sg.begin(), sg.end());
+        seg_wall_med = sw[2];
+        seg_gpu_med = sg[2];
+        if (plan_b_.ptr) {
+            int* pb = plan_b_.as<int>();
+            pb[P_NG] = 0;
+            pb[P_IGU + 1] = 0;
+            pb[P_IDN + 1] = 0;
+        }
+    }
+    const std::vector<mtl::Dispatch>& ds = (stream_ && seg != nullptr) ? ds_buf : ds_in;
     std::map<uint64_t, const gguf::Tensor*> wt;       // W_ offset -> tensor
     for (const auto& [k, v] : f_.tensors) wt[v.offset] = &v;
     std::map<size_t, const gguf::Tensor*> qt;         // Q8_ offset -> tensor (the load-time Q8_0 copies)
@@ -2816,8 +2879,9 @@ void Window::stepprof(const std::vector<mtl::Dispatch>& ds, int Tn) {
             if (d.args[a].buf == &Q8_) return (double) (t->shape[0] / 32 * 34) * (t->shape.size() > 1 ? (double) t->shape[1] : 1.0);
             return (double) t->bytes;
         };
-        if (c.rfind("moe_gu", 0) == 0) part = "experts gate+up";
-        else if (c.rfind("moe_down", 0) == 0) part = "experts down";
+        const bool is_pending = (d.args.size() > 3 && d.args[3].buf == &plan_b_);
+        if (c.rfind("moe_gu", 0) == 0) part = is_pending ? "experts pending (empty)" : "experts gate+up";
+        else if (c.rfind("moe_down", 0) == 0) part = is_pending ? "experts pending (empty)" : "experts down";
         else if (c.rfind("moe_route", 0) == 0) part = "router";
         else if (c.rfind("moe_combine", 0) == 0) part = "combine";
         else if (c.rfind("q4m_moe_gu", 0) == 0) part = "experts gate+up";       // the .strata experts (q4m_moe.metal)
@@ -2854,37 +2918,58 @@ void Window::stepprof(const std::vector<mtl::Dispatch>& ds, int Tn) {
     for (size_t i = 0; i < n; ++i)
         if (pname.count(ds[i].p) && pname[ds[i].p].rfind("moe_route", 0) == 0) routes.push_back(i);
     const int reps = std::getenv("STRATA_METAL_STEPPROF_REPS") ? std::max(1, std::atoi(std::getenv("STRATA_METAL_STEPPROF_REPS"))) : 5;
-    std::fprintf(stderr, "strata metal stepprof: T%d, %zu dispatches in %zu barrier groups, %zu layers routed, %d reps per prefix\n", Tn, n, m, routes.size(), reps);
-    for (int i = 0; i < 40; ++i) cx_->run_graph(ds);   // clocks up
-    const double full = [&] { std::vector<double> t; for (int i = 0; i < 15; ++i) t.push_back(1000.0 * cx_->run_graph(ds)); std::sort(t.begin(), t.end()); return t[7]; }();
+    std::fprintf(stderr, "strata metal stepprof: T%d, %zu dispatches in %zu barrier groups, %zu layers routed, %d reps per prefix%s\n",
+                 Tn, n, m, routes.size(), reps, (stream_ && seg != nullptr) ? " (streamed arena)" : "");
+    // distinct experts per layer (in streamed mode, also verifies every routed expert is resident before unsegmented replay)
+    std::vector<int> distinct;
+    std::vector<int> route_phys;
+    if (stream_ && seg != nullptr) {
+        for (size_t s = 0; s < seg->cut_l.size(); ++s) {
+            const int8_t r = s < seg->cut_role.size() ? seg->cut_role[s] : 0;
+            if (r == 0 || r == 1) route_phys.push_back(seg->cut_l[s]);
+        }
+    }
+    double expert_total = 0;
+    for (size_t li = 0; li < routes.size(); ++li) {
+        reset_r();
+        cx_->run_graph(ds, routes[li] + 1);
+        const int phys_l = (li < route_phys.size()) ? route_phys[li] : (int) li;
+        std::set<int> u;
+        for (int k = 0; k < Tn * TOPK; ++k) {
+            const int v = ids_.as<int32_t>()[k];
+            if (v >= 0) {
+                u.insert(v);
+                if (stream_ && st_ && st_->slot_of(phys_l, v) < 0) {
+                    std::fprintf(stderr, "strata metal stepprof: aborting unsegmented replay — layer %d expert %d not resident in arena\n", phys_l, v);
+                    return;
+                }
+            }
+        }
+        distinct.push_back((int) u.size());
+    }
+    for (int i = 0; i < 15; ++i) { reset_r(); cx_->run_graph(ds); }   // clocks up
+    const double full = [&] { std::vector<double> t; for (int i = 0; i < 15; ++i) { reset_r(); t.push_back(1000.0 * cx_->run_graph(ds)); } std::sort(t.begin(), t.end()); return t[7]; }();
     std::vector<std::vector<double>> tp(m + 1);
     // the GPU heats up during the hundreds of runs: every pass is scaled by (the cool whole-window time / the whole window run at the start of that pass)
     for (int r = 0; r < reps; ++r) {
         double fr = 0;
-        { std::vector<double> q; for (int i = 0; i < 5; ++i) q.push_back(1000.0 * cx_->run_graph(ds)); std::sort(q.begin(), q.end()); fr = q[2]; }
+        { std::vector<double> q; for (int i = 0; i < 5; ++i) { reset_r(); q.push_back(1000.0 * cx_->run_graph(ds)); } std::sort(q.begin(), q.end()); fr = q[2]; }
         const double sc = full / fr;
+        reset_r();
         tp[0].push_back(sc * 1000.0 * cx_->run_graph(ds, 0));
-        for (size_t j = 1; j <= m; ++j) tp[j].push_back(sc * 1000.0 * cx_->run_graph(ds, gs[j]));
+        for (size_t j = 1; j <= m; ++j) { reset_r(); tp[j].push_back(sc * 1000.0 * cx_->run_graph(ds, gs[j])); }
         std::fprintf(stderr, "strata metal stepprof: pass %d: whole window %.3f ms (cool %.3f, scale %.3f)\n", r, fr, full, sc);
     }
     std::vector<double> t(m + 1);
     for (size_t j = 0; j <= m; ++j) { std::sort(tp[j].begin(), tp[j].end()); t[j] = tp[j][tp[j].size() / 2]; }
-    // distinct experts per layer
-    std::vector<int> distinct;
-    double expert_total = 0;
-    for (size_t li = 0; li < routes.size(); ++li) {
-        cx_->run_graph(ds, routes[li] + 1);
-        std::set<int> u;
-        for (int k = 0; k < Tn * TOPK; ++k) { const int v = ids_.as<int32_t>()[k]; if (v >= 0) u.insert(v); }
-        distinct.push_back((int) u.size());
-    }
-    auto expert_bytes = [&](size_t layer, bool gu, bool dn) {
-        const std::string L = "blk." + std::to_string(layer) + ".";
+    auto expert_bytes = [&](size_t idx, bool gu, bool dn) {
+        const int phys_l = (idx < route_phys.size()) ? route_phys[idx] : (int) idx;
+        const std::string L = "blk." + std::to_string(phys_l) + ".";
         auto eb = [&](const char* nm) { const gguf::Tensor* tt = f_.find(L + nm); return tt ? (double) tt->bytes / std::max(1, nexp_) : 0.0; };
         double b = 0;
         if (gu) b += eb("ffn_gate_exps.weight") + eb("ffn_up_exps.weight");
         if (dn) b += eb("ffn_down_exps.weight");
-        return b * (layer < distinct.size() ? distinct[layer] : 0);
+        return b * (idx < distinct.size() ? distinct[idx] : 0);
     };
     for (size_t li = 0; li < distinct.size(); ++li) expert_total += expert_bytes(li, true, true);
     // per group: time, part (the experts if the group has any, else the dispatch with the most weight bytes, else the first), bytes
@@ -2917,6 +3002,16 @@ void Window::stepprof(const std::vector<mtl::Dispatch>& ds, int Tn) {
     std::fprintf(stderr, "strata metal stepprof: window T%d: whole-window GPU %.3f ms (median of 15), prefix chain %.3f ms (empty-list base %.3f ms), weight bytes %.1f MiB (experts %.1f MiB, distinct per layer avg %.2f)\n",
                  Tn, full, t[m] - t[0], t[0], sumb / 1048576.0, expert_total / 1048576.0,
                  distinct.empty() ? 0.0 : std::accumulate(distinct.begin(), distinct.end(), 0.0) / (double) distinct.size());
+    if (stream_ && seg != nullptr) {
+        std::fprintf(stderr, "strata metal stepprof: cut comparison (T%d): segmented run_ds wall %.3f ms (GPU %.3f ms) vs zero-cut run_graph GPU %.3f ms -> cut overhead %.3f ms wall / %.3f ms GPU\n",
+                     Tn, seg_wall_med, seg_gpu_med, full, seg_wall_med - full, seg_gpu_med - full);
+    }
+    {
+        const double gb_win = sumb / 1e9;
+        const double bw_eff = full > 0 ? gb_win / (full / 1000.0) : 0.0;
+        std::fprintf(stderr, "strata metal stepprof: bandwidth budget (T%d): %.3f GB/window (%.3f GB/tok), achieved %.1f GB/s (%.1f%% of 273 GB/s M4 Pro)\n",
+                     Tn, gb_win, gb_win / (double) Tn, bw_eff, 100.0 * bw_eff / 273.0);
+    }
     std::vector<std::pair<double, std::string>> rows;
     for (auto& [k, r] : by) rows.push_back({r.ms, k});
     std::sort(rows.rbegin(), rows.rend());
@@ -3017,6 +3112,26 @@ void Window::print_prof(bool periodic) {
     }
     line("commit", cprof_);
     line("draft", dprof_);
+    if (cx_ != nullptr) {
+        const mtl::Context::SegTiming& st = cx_->seg_timing();
+        if (st.n_cb > 0) {
+            int64_t nwin = 0;
+            for (const auto& [k, x] : prof_) nwin += x.n;
+            const double div = nwin > 0 ? (double) nwin : (double) st.n_cb;
+            std::fprintf(stderr,
+                         "strata metal profile: seg_timing (%llu cbs, %llu encs, %llu cuts, %llu dis, %llu plain_dis across %lld wins): "
+                         "per-win encode %.3f, commit %.3f, spin %.3f, cut %.3f, wait %.3f, gpu %.3f ms "
+                         "(totals: encode %.1f, spin %.1f, cut %.1f, wait %.1f, gpu %.1f ms)\n",
+                         (unsigned long long) st.n_cb, (unsigned long long) st.n_enc, (unsigned long long) st.n_cut,
+                         (unsigned long long) st.n_dis, (unsigned long long) st.n_dis_plain, (long long) nwin,
+                         st.encode_ms / div, st.commit_ms / div, st.spin_ms / div, st.cut_ms / div, st.wait_ms / div, st.gpu_ms / div,
+                         st.encode_ms, st.spin_ms, st.cut_ms, st.wait_ms, st.gpu_ms);
+            const auto fs = cx_->fill_stats();
+            if (fs.n > 0)
+                std::fprintf(stderr, "strata metal profile: seg_filler %llu bufs, %.1f ms GPU total (%.1f us/buf)\n",
+                             (unsigned long long) fs.n, fs.gpu_ms, fs.gpu_ms * 1000.0 / (double) fs.n);
+        }
+    }
 }
 
 bool Window::finish(int Tn, const int32_t* tokens, int64_t pos0, bool head, int32_t* out, double t0) {
