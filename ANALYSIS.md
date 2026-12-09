@@ -97,6 +97,29 @@ Levo residui (dove siamo ancora sotto il tetto di banda M4 Pro ≈ 273 GB/s):
    le dispatch per layer (già parzialmente fatto con "5 interleaved pairs") e usare
    `MTLDispatchThreadgroupsWithIndirectBuffer`/parallel comandi per sovrapposizione expert/router.
 
+## 4b. Cosa rubare da DwarfStar (antirez/ds4) — détail in COMPARE_DS4.md
+
+Confronto fatto il 2026-12-09: ds4 vince solo su DeepSeek V4/GLM (64–128 GB); per
+Qwen4 su M4 Pro 24GB il tetto di banda del loro stesso modello (~5.54 GB/token a
+273 GB/s → ~43–49 tok/s, con Q4_K da 22.71 GiB costretto in SSD streaming) è la metà
+dei 96–100 tok/s misurati dal nostro fork. Restano 3 idee da adottare:
+
+1. **Budget di banda per token (GB/token)**: ilsoro modello (trunk 5.25 + vocab 1.02 +
+   expert 0.57 + stato/KV ≈ 5.54 GB/token) è la méthodologia migliore per definire il
+   tetto e misurare l'efficienza reale dei kernel. Da adottare nei nostri benchmark:
+   calcolare GB/token effettivi per run e rapportarli ai 273 GB/s dell'M4 Pro.
+   (Riferimento: il nostro decode a 96–100 tok/s implica ~2.7–2.8 GB/token con DFlash2.)
+2. **Launch grouping dei layer ricorrenti**: ds4 su CUDA raggruppa ogni layer GDN in un
+   solo launch (CUDA graph replay). Equivalente Metal: un dispatch per layer GDN invece
+   di tre — fusione con l'ottimizzazione §4.8 (dispatch coalescing).
+3. **Vocab troncato del drafter**: ds4 tronca il vocabolario MTP a 98.304 entry
+   (salta ~600 MB di lettura per guess). Abbiamo già l'equivalente più piccolo
+   (DFlash2 vocab 85k zero-CJK); resta da verificare che il draft scoring non legga
+   mai il vocab completo sui prompt con token fuori dal vocabolario draft.
+
+Da NON adottare: l'architettura single-file (ds4 non ha parity test/gate di exactness
+per Qwen4, noi sì) e il percorso Qwen4 di ds4 (Q4_K 60.86 GiB, n-gram BF16 38 GiB su disco).
+
 ## 5. Roadmap proposta
 
 1. **Base**: checkout di `upstream/feat/looped-v4-t3-metal` come `main` del nostro fork (o rebase).
