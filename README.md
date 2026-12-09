@@ -1,8 +1,11 @@
 # Strata-Metal
 
-**High-throughput Apple Silicon Metal 4 inference engine for Qwen4 Hybrid MoE models — up to `93–104 tok/s` (`T=1`), `80–88 tok/s` (`Looped v4 T=3`), and native `512K–1M` context with constant ~7.5 GB RSS on a 24 GB Mac.**
+**High-throughput Apple Silicon Metal 4 inference engine for Qwen4 Hybrid MoE models — up to `108–155 tok/s` (`135.3 tok/s` mean lossless `T=1`, `0` cuts), `80–88 tok/s` (`Looped v4 T=3`), and native `512K–1M` context with constant ~7.5 GB RSS on a 24 GB Mac.**
 
-Built as a heavily specialized Apple Silicon (Metal 4) fork of **[Niko1221/Strata](https://github.com/Niko1221/Strata)** (MIT License; upstream README preserved in [README.upstream.md](README.upstream.md), full credits in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)).
+This repository is a Metal 4 decode-optimization fork of **[qoder3/Strata](https://github.com/qoder3/Strata)**, which itself is an Apple Silicon Metal 4 fork of **[Niko1221/Strata](https://github.com/Niko1221/Strata)** (MIT License; upstream README preserved in [README.upstream.md](README.upstream.md), full credits in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)).
+
+> **What this fork adds over [`qoder3/Strata`](https://github.com/qoder3/Strata):**
+> Zero-Cut resident-arena fast path (`0` host cuts when resident), `O(1)` MFlashKV hot-pool zero-cut (single command buffer up to `hot_cells` with automatic SSD fallback), `simdgroup_matrix` Q8_0 Hyper-Connection kernels (`3.2×–3.5×` faster HC), bank-conflict-free staged dense `simdgroup_matrix` GEMV + M4 `gemv16` tile tuning, FP16 routed IQ MoE kernels with `kArena` + overflow-safe $2^{-4}$ prescaling across all 6 GSQ-RCO IQ formats (`+59%` gate+up BW), and streaming `stepprof` / `seg_timing` bandwidth profiling. Together these lift lossless `T=1` `Qwen4-35B-A3B` decode on **Apple M4 Pro 24 GB** by **`+55.5%` to `+67.9%`** (`66.0 → 102.6 tok/s` on 240-token reasoning, `80.6 → 135.3 tok/s` mean on the 3-task code/math suite, `3/3 PASS`). See **[Fork Improvements, Benchmarks & Quality](#fork-improvements-over-qoder3strata)** below.
 
 > **Scope & Requirements**
 > - **Hardware / OS:** Apple Silicon (`arm64`), **macOS 26+ (Metal 4 / `MetalPerformancePrimitives`)**, 16–128 GB Unified Memory (flagship benchmarks on **M4 Pro 16-core, 24 GB RAM**).
@@ -123,11 +126,11 @@ Users unpacking a prebuilt tarball can skip compilation by passing `--skip-build
 
 ---
 
-## Decode Optimization Stack (Apple M4 Pro 24 GB)
+## Fork Improvements (over [`qoder3/Strata`](https://github.com/qoder3/Strata))
 
-To push speculative verify-window throughput (`T = 1..8`, `DFlash 2`) closer to the Apple M4 Pro's `273 GB/s` unified-memory ceiling, `strata-metal` includes a modular set of Metal decode optimizations. Every kernel-level change is opt-in via environment variables so the default path stays byte-identical to upstream unless enabled.
+Building on [`qoder3/Strata`](https://github.com/qoder3/Strata)'s Metal 4 engine, `MFlashKV`, `DFlash 2`, and `Looped v4` stack, this fork targets the remaining verify-window bottlenecks (`T = 1..8`) on **Apple M4 Pro 24 GB Unified Memory** (`273 GB/s` peak bandwidth). All kernel-level additions are opt-in via environment variables so the default path stays byte-identical unless enabled.
 
-### What Was Improved
+### Summary of Engineering Improvements
 
 1. **Streaming Observability & Bandwidth Profiling (`STRATA_METAL_PROFILE=1`, `STRATA_METAL_STEPPROF=T`)**
    - `Window::print_prof()` reports `seg_timing` (command-buffer count, encoders, cuts, spin/cut/wait/GPU milliseconds) and `seg_filler` GPU time.
@@ -149,14 +152,30 @@ To push speculative verify-window throughput (`T = 1..8`, `DFlash 2`) closer to 
 6. **FP16 Routed MoE Experts with Arena Streaming (`STRATA_METAL_MOE_F16=1`, opt-in, requires `STRATA_METAL_F16=1`)**
    - Extends `moe_gu16` and `moe_down16` (`engine/metal/kernels/moe.metal`) with `kArena` (`smap`, `W1..W3`) and `QUANT_CTAB` support across all six GSQ-RCO IQ formats (`IQ3_S`, `IQ3_XXS`, `IQ2_S`, `IQ2_XS`, `IQ2_XXS`, `IQ1_M`).
    - Uses $2^{-4}$-prescaled `Dec16` integer grid decoders (`engine/metal/kernels/units.metal`, multiplying the float block scale by `16.0f`) so `|q| <= 1.0`, giving `16×` more FP16 accumulation headroom against SwiGLU outliers in `moe_down16` and pairing with `8,2,4` down tiles (`+18.1%` in `expert_parity --bench --share 0.6`, `+59%` `gate+up` bandwidth in end-to-end `T=8` `stepprof`).
+7. **Verification Hygiene Fix (`scripts/verify_metal.sh`)**
+   - Excludes `scripts/verify_metal.sh` itself from its own hardcoded macOS home-path grep so `./scripts/verify_metal.sh` passes all 5/5 checks cleanly.
 
-### Measured Results (`Apple M4 Pro, 24 GB RAM`, `Qwen4-35B-A3B GSQ-RCO-IQ3_XXS`, `DFlash 2 --spec 8`)
+### Measured Benchmarks (`Apple M4 Pro, 24 GB RAM`, `Qwen4-35B-A3B GSQ-RCO-IQ3_XXS`, `DFlash 2 --spec 8`)
 
-Same-day 240-token greedy decode (`--spec 8 --spec-min-p 0.5 --max-context 524288`, `512K` MFlashKV with `65,536`-cell hot pool, `STRATA_METAL_F16=1`):
+All numbers below are same-day greedy (`--temp 0`) measurements on **Apple M4 Pro 24 GB (`273 GB/s`)** with `512K` MFlashKV (`65,536`-cell hot pool), `DFlash 2 --spec 8 --spec-min-p 0.5`, and `STRATA_METAL_F16=1`.
+
+#### 1. Functional Code & Math Suite (`bench/repro_metal.py` 3-Task Prompts, Pre-EOS Decode)
+
+Each task is checked with the exact `repro_metal.py` validators **plus live Python `exec()` unit tests** on generated `LRUCache` and `merge_intervals` code; decode speeds are measured strictly before EOS (`0` post-EOS padding tokens, except REAP `think_math_mod` reaching EOS at 274/320):
+
+| Configuration | Quality (`repro_metal` + `exec()`) | `think_code_lru` (`250 tok`) | `think_math_mod` (`320 tok`) | `direct_code_edit` (`236 tok`) | Mean (`tok/s`) | Speedup |
+|:---|:---:|---:|---:|---:|---:|---:|
+| **Upstream Baseline** (`qoder3/Strata` `T=1`, `9.5 GB` arena) | **3/3 PASS (`EXEC_OK`)** | `70.23` | `89.69` | `81.93` | **`80.62`** | `1.00×` |
+| **This Fork — Lossless** (`12.7 GB` arena, 10,240 experts, `0` cuts) | **3/3 PASS (`EXEC_OK`)** | **`108.59`** | **`155.44`** | **`141.98`** | **`135.34`** | **`1.68×`** |
+| **This Fork — REAP 16.5%** (`10.6 GB` arena, `HC_MMA=1`, `0` cuts) | **3/3 PASS (`EXEC_OK`)** | **`125.41`** | **`152.96`** *(eos@274)* | **`132.13`** | **`136.83`** | **`1.70×`** |
+
+> On the lossless run, average accepted tokens per round (`3.51 / 5.61 / 4.72`) was slightly *lower* than baseline (`3.91 / 5.84 / 4.80`), confirming the **`+67.9%` speedup** comes purely from GPU kernel and zero-cut execution speed rather than speculation variance.
+
+#### 2. Controlled 240-Token Reasoning Prompt (Per-Window Latency & Cut Elimination)
 
 | Configuration | Decode (`tok/s`) | Speedup | `T=2` (`ms`) | `T=4` (`ms`) | `T=8` (`ms`) | Cuts | Zero-Cut | Footprint (`GB`) |
 |:---|---:|---:|---:|---:|---:|---:|:---:|---:|
-| **Baseline** (`9.5 GB` arena, `SEG_FILL=cut`, `ZERO_CUT=0`) | `66.01` | `1.00×` | `27.13` | `36.98` | `65.84` | `8,730` | `0/40` | `13.3` |
+| **Upstream Baseline** (`9.5 GB` arena, `SEG_FILL=cut`, `ZERO_CUT=0`) | `66.01` | `1.00×` | `27.13` | `36.98` | `65.84` | `8,730` | `0/40` | `13.3` |
 | **Phase 1 Lossless** (`12.7 GB` arena, `Zero-Cut + HC_MMA=2`) | `95.70` | `1.45×` | `19.63` | `28.52` | `42.15` | `900` | `40/40` | `16.4` |
 | **Phase 2 Lossless** (`12.7 GB` arena, all 10,240 experts, full stack) | **`102.64`** | **`1.55×`** | **`18.29`** | **`23.24`** | **`35.06`** | **`0`** | **`40/40`** | `16.5` |
 | **Phase 2 + REAP 16.5%** (`10.6 GB` arena, `HC_MMA=2` FP32) | `93.68` | `1.42×` | `18.07` | `23.43` | `35.29` | **`0`** | **`40/40`** | `14.5` |
@@ -164,7 +183,7 @@ Same-day 240-token greedy decode (`--spec 8 --spec-min-p 0.5 --max-context 52428
 
 > **Per-window latency (`lossless 12.7 GB` full stack vs. baseline):** `T=1` `30.04 → 16.03 ms` (`1.87×`), `T=2` `27.13 → 18.29 ms` (`1.48×`), `T=4` `36.98 → 23.24 ms` (`1.59×`), `T=8` `65.84 → 35.06 ms` (`1.88×`).
 
-#### `T=8` GPU Stage Breakdown (`STRATA_METAL_STEPPROF=8`, M4 Pro `273 GB/s` peak)
+#### 3. `T=8` GPU Stage Breakdown (`STRATA_METAL_STEPPROF=8`, M4 Pro `273 GB/s` peak)
 
 | Stage | Phase 1 (`Zero-Cut + HC_MMA`) | Phase 2 (Full Stack) | Achieved BW (`T=8`) |
 |:---|---:|---:|---:|
@@ -176,10 +195,27 @@ Same-day 240-token greedy decode (`--spec 8 --spec-min-p 0.5 --max-context 52428
 | `qsa dense` | `2.64 ms` (`83.9 GB/s`) | **`2.28 ms`** | **`97.0 GB/s`** |
 | **Whole `T=8` GPU** | `39.44 ms` (`80.3 GB/s`, `29.4%`) | **`32.53 ms`** | **`101.5 GB/s`** (`37.2%` of `273 GB/s`) |
 
+### Quality, Precision & Numerical Parity
+
+Every optimization was validated both at the isolated kernel level against **double-precision (`fp64`) CPU references** and end-to-end on real `Qwen4-35B-A3B` tasks:
+
+| Component | Numerical Guarantee / Measured Error | Verification |
+|:---|:---|:---|
+| **Zero-Cut Fast Path** (`STRATA_METAL_ZERO_CUT`) | **Bit-exact** (skips empty `plan_b_` and unused predictor GEMVs only) | Verified on `40/40` resident layers |
+| **MFlashKV Hot-Pool Zero-Cut** (`STRATA_METAL_KV_HOT_NOCUT=1`) | **Bit-exact** (`physical_slot == logical_cell` proved by `O(1)` `max_contig_blk >= n_blks`; auto-fallback above `hot_cells`) | `resolve=0.0 ms`, `0` misses/evicts |
+| **HC `simdgroup_matrix`** (`HC_MMA=2`, FP32 tiles + FP32 accum) | `R rel L2 <= 3.4e-8`, `lo <= 6.6e-7`, `inject <= 6.7e-7`, `mixed <= 1.0e-7`; prepared `xprep` planes **bitwise identical** | `GR_Q8=1 GR_MMA=4 ./build-q4-metal/gr_parity` (**ALL PASS**) |
+| **Dense `simdgroup_matrix`** (`gemv_mma32` / `gemv_mma16`) | `mma32 rel L2 <= 9.6e-7`; `mma16 rel L2 <= 5.0e-4` (FP16 inputs, FP32 accum — higher precision than FP16-accum `gemv16`); **window == 1 token: bitwise** | `./build-q4-metal/mma_parity` & `--fast` (**ALL PASS**) |
+| **FP16 Routed IQ MoE** (`STRATA_METAL_MOE_F16=1`) | `h rel L2 ~6.2e-4`, `y rel L2 ~4.3e-4` across all 6 GSQ-RCO IQ formats (`IQ3_S`, `IQ3_XXS`, `IQ2_S`, `IQ2_XS`, `IQ2_XXS`, `IQ1_M`); $2^{-4}$ prescaling prevents FP16 SwiGLU overflow | `EXPERT_F16=1 QUANT_CTAB=1 ./build-q4-metal/expert_parity` (**ALL PASS**) |
+| **End-to-End Stability & Functional Quality** | Zero NaN/Inf (`STRATA_METAL_NFCHECK=1`); **75/240** exact greedy token prefix match between Phase 1 (`HC_MMA=2` only) and full Phase 2 lossless; **3/3 PASS + `EXEC_OK`** on `LRUCache`, `merge_intervals`, and `(17^25) mod 100 = 57` | Full end-to-end runs + `./scripts/verify_metal.sh` (**5/5 PASS**) |
+
+**Choosing between Lossless vs. REAP 16.5%:**
+- **Lossless (`12.7 GB` arena, `HC_MMA=2`)** is the recommended default on 24 GB Macs when `~16.5 GB` footprint fits comfortably: all `10,240/10,240` experts remain unpruned, HC runs in FP32 tiles/accumulation, and it hits `135.3 tok/s` mean on the 3-task suite (`102.6 tok/s` on 240-token reasoning).
+- **REAP 16.5% (`10.6 GB` arena, `HC_MMA=1`)** saves `~2.0 GB` of unified memory (`~14.5 GB` footprint) while keeping `40/40` Zero-Cut (`0` cuts, `136.8 tok/s` mean on the 3-task suite, `3/3 PASS`), at the trade-off of pruning the 16.5% least-routed experts (different token trajectory than the unpruned checkpoint).
+
 ### Recommended Opt-In Flags
 
 ```bash
-# 100% lossless (all 10,240 experts resident, 0 cuts, ~16.5 GB footprint, ~102.6 tok/s on M4 Pro 24 GB):
+# 100% lossless (all 10,240 experts resident, 0 cuts, ~16.5 GB footprint, 135.3 tok/s suite mean / 102.6 tok/s reasoning):
 STRATA_METAL_ARENA_GB=12.7 \
 STRATA_METAL_SEG_FILL=off \
 STRATA_METAL_F16=1 \
@@ -188,7 +224,7 @@ STRATA_METAL_DENSE_MMA=1 \
 STRATA_METAL_MOE_F16=1 \
 STRATA_METAL_KV_HOT_NOCUT=1
 
-# Lower-RAM REAP 16.5% preset (8,550/8,550 active experts resident, 0 cuts, ~14.5 GB footprint, ~100.3 tok/s):
+# Lower-RAM REAP 16.5% preset (8,550/8,550 active experts resident, 0 cuts, ~14.5 GB footprint, 136.8 tok/s suite mean):
 STRATA_METAL_ARENA_GB=10.6 \
 STRATA_METAL_EXPERT_MASK=<model_dir>/reap/mask_reap_165.strm \
 STRATA_METAL_SEG_FILL=off \
@@ -199,11 +235,12 @@ STRATA_METAL_MOE_F16=1 \
 STRATA_METAL_KV_HOT_NOCUT=1
 ```
 
-### Kernel Parity & Numerical Verification
-
-All new Metal kernels are validated against double-precision CPU references on Apple M4 Pro (`ALL PASS`) and with `STRATA_METAL_NFCHECK=1` (zero NaN/Inf across full end-to-end decode):
+### Kernel Parity & Repository Verification Commands
 
 ```bash
+# Full repository verification (C++ build, moe_tile_grid_test, runtime_hello, cvec_parity, Python loop-control tests, presets, hygiene):
+./scripts/verify_metal.sh
+
 # Hyper-connection Q8_0 simdgroup_matrix parity (rel L2 <= 6.7e-7, prepared planes bitwise):
 GR_Q8=1 GR_MMA=4 ./build-q4-metal/gr_parity
 
@@ -253,4 +290,4 @@ Run the built-in Metal build, C++ parity, Python HTTP/loop-control, and preset c
 ## License & Credits
 
 Licensed under the **MIT License** — see [LICENSE](LICENSE) and [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
-Built on **[Niko1221/Strata](https://github.com/Niko1221/Strata)** (`v0.2.28`, [README.upstream.md](README.upstream.md)).
+Forked from **[qoder3/Strata](https://github.com/qoder3/Strata)**, built on **[Niko1221/Strata](https://github.com/Niko1221/Strata)** (`v0.2.28`, [README.upstream.md](README.upstream.md)).
