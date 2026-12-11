@@ -1,4 +1,28 @@
-# Strata-Metal
+<h1 align="center">Strata-Metal</h1>
+
+<p align="center">
+  <strong>Optimized Apple Silicon Metal 4 decode engine for <code>Qwen4-35B-A3B</code> on 24 GB Unified Memory</strong>
+</p>
+
+<p align="center">
+  <a href="https://github.com/RiccardoTOTI/strata-metal/releases/latest"><img alt="Release" src="https://img.shields.io/github/v/release/RiccardoTOTI/strata-metal?label=release&color=007ec6" /></a>
+  <a href="https://github.com/RiccardoTOTI/strata-metal/actions/workflows/metal-ci.yml"><img alt="Metal CI" src="https://img.shields.io/github/actions/workflow/status/RiccardoTOTI/strata-metal/metal-ci.yml?label=CI" /></a>
+  <a href="https://github.com/RiccardoTOTI/strata-metal/actions/workflows/metal-release.yml"><img alt="Release Build" src="https://img.shields.io/github/actions/workflow/status/RiccardoTOTI/strata-metal/metal-release.yml?label=release%20build" /></a>
+  <a href="./LICENSE"><img alt="License" src="https://img.shields.io/github/license/RiccardoTOTI/strata-metal?color=007ec6" /></a>
+  <a href="https://github.com/RiccardoTOTI/strata-metal/releases"><img alt="Downloads" src="https://img.shields.io/github/downloads/RiccardoTOTI/strata-metal/total?label=downloads&color=4c1" /></a>
+  <img alt="Apple Silicon arm64" src="https://img.shields.io/badge/Apple_Silicon-arm64-111111?logo=apple&logoColor=white" />
+  <img alt="macOS 26+ Metal 4" src="https://img.shields.io/badge/macOS-26%2B_%C2%B7_Metal_4-0071E3?logo=apple&logoColor=white" />
+  <img alt="C++ / Metal MSL" src="https://img.shields.io/badge/C%2B%2B_%2F_Metal-MSL-00599C?logo=cplusplus&logoColor=white" />
+</p>
+
+<p align="center">
+  <a href="#benchmarks-apple-m4-pro-24-gb-qwen4-35b-a3b-gsq-rco-iq3_xxs"><img alt="Model Qwen4-35B-A3B GSQ-RCO" src="https://img.shields.io/badge/model-Qwen4--35B--A3B_GSQ--RCO-7C3AED" /></a>
+  <a href="#benchmarks-apple-m4-pro-24-gb-qwen4-35b-a3b-gsq-rco-iq3_xxs"><img alt="Decode 135+ tok/s Lossless" src="https://img.shields.io/badge/decode-135%2B_tok%2Fs_%C2%B7_Lossless-10B981" /></a>
+  <a href="#what-this-fork-adds-over-qoder3strata"><img alt="Context 512K MFlashKV" src="https://img.shields.io/badge/context-512K_%C2%B7_MFlashKV-0EA5E9" /></a>
+  <a href="#what-this-fork-adds-over-qoder3strata"><img alt="Zero-Cut Flat Dispatch" src="https://img.shields.io/badge/cuts-0_%C2%B7_Flat_Dispatch-14B8A6" /></a>
+  <img alt="RAM 24 GB Unified" src="https://img.shields.io/badge/RAM-24_GB_Unified-6366F1" />
+  <a href="https://github.com/RiccardoTOTI/QwenSpark"><img alt="Companion UI QwenSpark" src="https://img.shields.io/badge/menu_bar_UI-QwenSpark-EC4899" /></a>
+</p>
 
 **Optimized Apple Silicon Metal 4 decode engine for `Qwen4-35B-A3B` on 24 GB Unified Memory — `135.3 tok/s` mean (`+67.9%` over upstream, 100% lossless, `0` cuts) on Apple M4 Pro.**
 
@@ -114,7 +138,7 @@ All new Metal kernels are verified against **double-precision (`fp64`) CPU refer
 Every version tag (`v*`) publishes a standalone `macos-arm64-metal4` archive on [GitHub Releases](https://github.com/RiccardoTOTI/strata-metal/releases) (includes `bin/strata`, relocatable `bin/metal/` MSL kernels & quant header, presets, and SHA-256):
 
 ```bash
-VERSION=v0.2.28-metal.1
+VERSION=v0.2.29-metal.1
 curl -fL "https://github.com/RiccardoTOTI/strata-metal/releases/download/${VERSION}/strata-metal-${VERSION}-macos-arm64-metal4.tar.gz" -o strata-metal.tar.gz
 tar -xzf strata-metal.tar.gz
 cd "strata-metal-${VERSION}-macos-arm64-metal4"
