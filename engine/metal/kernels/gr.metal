@@ -264,18 +264,20 @@ kernel void gr_up_f(device const uchar* w_up [[buffer(0)]], device const float* 
                               0.00006103515625f};
         const float p4s[4] = {1.0f, 0.00390625f, 1.52587890625e-05f, 5.9604644775390625e-08f};
         raw[0] = m;
-        raw[plane] = m * q2s[j & 7];
-        raw[2 * plane] = m * p4s[j & 3];
-        raw[3 * plane] = (j & 1) ? m * 0.00390625f : m;
-        if (xh16) put_x16(xp, plane, t * n + dd, j, m);
-        msum[t][j] = m;
+        if (xpmask & 1u) raw[plane] = m * q2s[j & 7];
+        if (xpmask & 2u) raw[2 * plane] = m * p4s[j & 3];
+        if (xpmask & 4u) raw[3 * plane] = (j & 1) ? m * 0.00390625f : m;
+        if (xh16 && (xpmask & (16u | 32u | 64u))) put_x16(xp, plane, t * n + dd, j, m);
+        if (xpmask & 8u) msum[t][j] = m;
     }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (t < GR_NTOK && j == 0) {
-        // the per-16 sum in xprep's order (even and odd partial sums, then added)
-        float s0 = 0.0f, s1 = 0.0f;
-        for (int k = 0; k < 16; k += 2) { s0 += msum[t][k]; s1 += msum[t][k + 1]; }
-        xp[4 * a.n_tok * uint(n) + t * (n / 16) + tg.x] = s0 + s1;
+    if (xpmask & 8u) {
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (t < GR_NTOK && j == 0) {
+            // the per-16 sum in xprep's order (even and odd partial sums, then added)
+            float s0 = 0.0f, s1 = 0.0f;
+            for (int k = 0; k < 16; k += 2) { s0 += msum[t][k]; s1 += msum[t][k + 1]; }
+            xp[4 * a.n_tok * uint(n) + t * (n / 16) + tg.x] = s0 + s1;
+        }
     }
 }
 
@@ -421,17 +423,19 @@ kernel void gr_up_mma_q8_t(device const uchar* w_up [[buffer(0)]], device const 
                               0.00006103515625f};
         const float p4s[4] = {1.0f, 0.00390625f, 1.52587890625e-05f, 5.9604644775390625e-08f};
         raw[0] = m;
-        raw[plane] = m * q2s[j & 7];
-        raw[2 * plane] = m * p4s[j & 3];
-        raw[3 * plane] = (j & 1) ? m * 0.00390625f : m;
-        if (xh16) put_x16(xp, plane, t * n + dd, j, m);
-        msum[t][j] = m;
+        if (xpmask & 1u) raw[plane] = m * q2s[j & 7];
+        if (xpmask & 2u) raw[2 * plane] = m * p4s[j & 3];
+        if (xpmask & 4u) raw[3 * plane] = (j & 1) ? m * 0.00390625f : m;
+        if (xh16 && (xpmask & (16u | 32u | 64u))) put_x16(xp, plane, t * n + dd, j, m);
+        if (xpmask & 8u) msum[t][j] = m;
     }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (t < GR_NTOK && j == 0) {
-        float s0 = 0.0f, s1 = 0.0f;
-        for (int k = 0; k < 16; k += 2) { s0 += msum[t][k]; s1 += msum[t][k + 1]; }
-        xp[4 * a.n_tok * uint(n) + t * (n / 16) + tg.x] = s0 + s1;
+    if (xpmask & 8u) {
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (t < GR_NTOK && j == 0) {
+            float s0 = 0.0f, s1 = 0.0f;
+            for (int k = 0; k < 16; k += 2) { s0 += msum[t][k]; s1 += msum[t][k + 1]; }
+            xp[4 * a.n_tok * uint(n) + t * (n / 16) + tg.x] = s0 + s1;
+        }
     }
 }
 

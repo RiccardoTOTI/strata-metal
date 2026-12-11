@@ -29,9 +29,19 @@ Every kernel-level optimization is **opt-in via environment variables**, keeping
 5. **FP16 Routed IQ MoE Experts with Arena Streaming (`STRATA_METAL_MOE_F16=1`, opt-in, requires `STRATA_METAL_F16=1`)**
    - Extends `moe_gu16` and `moe_down16` (`engine/metal/kernels/moe.metal`) with `kArena` (`smap`, `W1..W3`) and `QUANT_CTAB` support across all six GSQ-RCO IQ formats (`IQ3_S`, `IQ3_XXS`, `IQ2_S`, `IQ2_XS`, `IQ2_XXS`, `IQ1_M`), using `8,2,4` down tiles.
    - Uses $2^{-4}$-prescaled `Dec16` integer grid decoders (`engine/metal/kernels/units.metal`, multiplying the float block scale by `16.0f`) so `|q| <= 1.0`, adding `16×` FP16 accumulation headroom against SwiGLU outliers in `moe_down16`.
-6. **Streaming Profiling & Bandwidth Budget (`STRATA_METAL_PROFILE=1`, `STRATA_METAL_STEPPROF=T`)**
+6. **FP16 MoE Fast Path & Branchless Sign Decode (`STRATA_METAL_MOE_OPT`, default ON; `=0` to disable)**
+   - Adds `MOE_H16_ONLY` (`fc 27`, skips dead FP32 `h` write in `moe_gu16`) and `MOE_NE8` (`fc 28`, processes `ne = 5..8` in a single weight pass for `NR <= 2` in `moe_gu16`/`moe_down16`), vectorized branchless `put_signed4h` (`half4` IEEE-754 sign-bit XOR), and guards the startup threadgroup barrier on `!ctab`.
+7. **Consumer-Driven Activation Plane Masking (`STRATA_METAL_XPREP_OPT`, default ON; `=0` to disable)**
+   - Computes an exact per-producer bitmask (`XPREP_MASK`, `fc 29`) across `gr.metal`, `gdn.metal`, `qsa.metal`, `glue.metal`, and `quant.metal` from `plan_gemv` / `gemv_xmask`, eliminating dead prescaled float/half planes and unused `S16` reductions.
+8. **2×1 Multi-Tile `Q6_K` LM-Head MMA & Fused Shared-Expert SwiGLU (`STRATA_METAL_DENSE_OPT`, default `1`; `=0` to disable)**
+   - Dispatches `gemv_mma16_2r_14_2` (`16 rows/simdgroup`, `SG=2`, `ct` aliased onto `wt` TG memory) for `Q6_K` `lm_head` (**`2.940 → 2.597 ms`**, **`141.9 → 160.7 GB/s`**, **`+13.3%`** on M4 Pro).
+   - Fuses `ffn_gate_shexp` + `ffn_up_shexp` + `swiglu_prep` (`Q8_0`) into one barrier-free SIMT kernel (`shexp_gu_swiglu_q8_f16<16, 4>`), eliminating **80 dispatches** (`959 → 879`) and 40 global barriers with **0 B extra RAM**.
+9. **Flat Graph Dispatch & Persistent `MTLBinaryArchive` Pipeline Cache (`STRATA_METAL_FLAT` & `STRATA_METAL_CACHE`, default ON; `=0` to disable)**
+   - Flattens zero-cut decode graphs into `FlatDispatch` arrays (`val[128]`, `kMaxArgs=24`) with PSO + buffer/offset binding deduplication and `O(1)` QSA `pos0` patching (`run_graph_flat`).
+   - Persists compiled Metal pipelines in `~/Library/Caches/strata-metal` keyed by SHA-256 of `(GPU, macOS version, mathMode, full MSL source)` with atomic `.tmp`→`rename` flush and automatic recovery on corrupt/stale archives (`-2s` warm startup).
+10. **Streaming Profiling & Bandwidth Budget (`STRATA_METAL_PROFILE=1`, `STRATA_METAL_STEPPROF=T`)**
    - Adds `seg_timing` / `seg_filler` counters to `Window::print_prof()` and unlocks safe streaming `stepprof` (non-mutating `GdnArgs.commit = 0`, `R_` save/restore, `run_ds` vs. `run_graph` cut overhead comparison, and per-stage `GB/s` / `GB/tok` budget).
-7. **Verification Hygiene Fix (`scripts/verify_metal.sh`)**
+11. **Verification Hygiene Fix (`scripts/verify_metal.sh`)**
    - Excludes `scripts/verify_metal.sh` itself from its own macOS home-path hygiene grep so `./scripts/verify_metal.sh` passes all 5/5 checks cleanly.
 
 ---
@@ -89,7 +99,7 @@ All new Metal kernels are verified against **double-precision (`fp64`) CPU refer
 | **HC `simdgroup_matrix`** (`HC_MMA=2`, FP32 tiles + FP32 accum) | `R rel L2 <= 3.4e-8`, `lo <= 6.6e-7`, `inject <= 6.7e-7`, `mixed <= 1.0e-7`; prepared `xprep` planes **bitwise identical** | `GR_Q8=1 GR_MMA=4 ./build-q4-metal/gr_parity` (**ALL PASS**) |
 | **Dense `simdgroup_matrix`** (`gemv_mma32` / `gemv_mma16`) | `mma32 rel L2 <= 9.6e-7`; `mma16 rel L2 <= 5.0e-4` (FP16 inputs, FP32 accum — higher precision than FP16-accum `gemv16`); **window == 1 token: bitwise** | `./build-q4-metal/mma_parity` & `--fast` (**ALL PASS**) |
 | **FP16 Routed IQ MoE** (`STRATA_METAL_MOE_F16=1`) | `h rel L2 ~6.2e-4`, `y rel L2 ~4.3e-4` across all 6 GSQ-RCO IQ formats (`IQ3_S`, `IQ3_XXS`, `IQ2_S`, `IQ2_XS`, `IQ2_XXS`, `IQ1_M`); $2^{-4}$ prescaling prevents FP16 SwiGLU overflow | `EXPERT_F16=1 QUANT_CTAB=1 ./build-q4-metal/expert_parity` (**ALL PASS**) |
-| **End-to-End Stability & Functional Quality** | Zero NaN/Inf (`STRATA_METAL_NFCHECK=1`); **75/240** exact greedy token prefix match between Phase 1 (`HC_MMA=2` only) and full Phase 2 lossless; **3/3 PASS + `EXEC_OK`** on `LRUCache`, `merge_intervals`, and `(17^25) mod 100 = 57` | End-to-end suite + `./scripts/verify_metal.sh` (**5/5 PASS**) |
+| **End-to-End Stability & Functional Quality** | Zero NaN/Inf (`STRATA_METAL_NFCHECK=1`) across all modes (`F16=0`, `DENSE_MMA=0`, `MOE_F16=0`, `HC_MMA=1`, `ARENA_GB=9.5` with cuts, corrupt-cache recovery); **240/240** exact greedy token parity between Phase 2 baseline and Sprint 1+2 default stack (`+4.67%` median A/B decode `128.56 → 134.57 tok/s`, `3/3` pairs won, `16.9 GB` footprint, `0 B` extra RAM); **3/3 PASS + `EXEC_OK`** on `LRUCache`, `merge_intervals`, and `(17^25) mod 100 = 57` (`111.93 → 127.64 tok/s`, `+14.0%` pre-EOS mean) | End-to-end suite + `./scripts/verify_metal.sh` (**5/5 PASS**) |
 
 **Lossless vs. REAP 16.5%:**
 - **Lossless (`12.7 GB` arena, `HC_MMA=2`)** keeps all `10,240/10,240` experts unpruned with FP32 HC tiles/accumulation (`~16.5 GB` footprint, `135.3 tok/s` suite mean / `102.6 tok/s` reasoning). Recommended default on 24 GB Macs.
@@ -130,7 +140,8 @@ cd strata-metal
 Pass the opt-in environment variables when starting the server or running `build-q4-metal/strata` directly:
 
 ```bash
-# 100% Lossless (recommended on 24 GB Mac: all 10,240 experts, 0 cuts, ~16.5 GB footprint)
+# 100% Lossless (recommended on 24 GB Mac: all 10,240 experts, 0 cuts, ~16.5-16.9 GB footprint)
+# Note: STRATA_METAL_MOE_OPT, XPREP_OPT, FLAT, DENSE_OPT, and CACHE are ON by default in C++ (set =0 to disable).
 export STRATA_METAL_ARENA_GB=12.7
 export STRATA_METAL_SEG_FILL=off
 export STRATA_METAL_F16=1

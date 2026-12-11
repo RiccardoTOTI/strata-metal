@@ -49,10 +49,11 @@ int main(int argc, char** argv) {
             for (int i = 0; i < n_in * MAXT; ++i) x.as<float>()[i] = r.sym();
             std::vector<float> wf((size_t)n_in * n_out);
             ref::dequant(t, W.ptr, wf.data(), wf.size());
-            for (const char* kind : {"gemv_mma32", "gemv_mma16", "gemv_mma16k"}) {
+            for (const char* kind : {"gemv_mma32", "gemv_mma16", "gemv_mma16k", "gemv_mma32_2r", "gemv_mma16_2r"}) {
                 const bool is_sk = std::string(kind) == "gemv_mma16k";
-                const bool is_f16 = std::string(kind) != "gemv_mma32";
-                const int sg = is_sk ? 4 : 4;
+                const bool is_2r = std::string(kind).find("_2r") != std::string::npos;
+                const bool is_f16 = std::string(kind).find("32") == std::string::npos;
+                const int sg = is_2r ? 2 : 4;
                 const double tol = is_f16 ? 2e-3 : 1e-5;
                 for (int nt : {1, 3, 8}) {
                     const std::string kn = std::string(kind) + "_" + std::to_string(t) + "_" + std::to_string(sg);
@@ -61,7 +62,8 @@ int main(int argc, char** argv) {
                     mtl::Dispatch d;
                     d.p = &p;
                     d.args = {mtl::Arg::B(W), mtl::Arg::B(x), mtl::Arg::B(y), mtl::Arg::V(a)};
-                    d.grid[0] = is_sk ? (n_out + 7) / 8 : (n_out + 8 * sg - 1) / (8 * sg);
+                    const int rpt = is_sk ? 8 : (is_2r ? 16 * sg : 8 * sg);
+                    d.grid[0] = (n_out + rpt - 1) / rpt;
                     d.tg[0] = 32 * sg;
                     cx.run({d});
                     double se = 0, sr = 0;
@@ -118,8 +120,8 @@ int main(int argc, char** argv) {
             {"router",  ref::F32,    2048, 256},
             {"lm_head", ref::Q6_K,   2048, 248320},
         };
-        std::printf("%-8s %-6s %4s | %8s %8s %8s %8s | best GB/s\n",
-                    "shape", "type", "ntok", "g16_def", "g16_best", "mma16", "mma16k");
+        std::printf("%-8s %-6s %4s | %8s %8s %8s %8s %8s | best GB/s\n",
+                    "shape", "type", "ntok", "g16_def", "g16_best", "mma16", "mma2r", "mma16k");
         for (const Shape& s : shapes) {
             const size_t rb = ref::row_bytes(s.type, s.n_in), mb = rb * s.n_out;
             const int copies = (int)std::max<size_t>(4, std::min<size_t>(64, (1ull << 30) / mb));
@@ -177,17 +179,18 @@ int main(int argc, char** argv) {
                     const double tg = run_g(L, Rr);
                     if (tg < t_gbest) { t_gbest = tg; bL = L; bR = Rr; }
                 }
-                auto bench_mma = [&](const char* pfx, std::initializer_list<int> sgs, bool is_sk, int& best_sg) {
+                auto bench_mma = [&](const char* pfx, std::initializer_list<int> sgs, bool is_sk, bool is_2r, int& best_sg) {
                     double best = 1e9;
                     for (int sg : sgs) {
                         mtl::Pipeline pm = cx.pipeline(lib, std::string(pfx) + "_" + std::to_string(s.type) + "_" + std::to_string(sg),
                                                        mtl::Constants().i(4, nt));
                         MmaArgs ma{(uint32_t)s.n_in, (uint32_t)s.n_out, (uint32_t)rb, (uint32_t)s.n_in, (uint32_t)s.n_out};
                         std::vector<mtl::Dispatch> dm;
+                        const int rpt = is_sk ? 8 : (is_2r ? 16 * sg : 8 * sg);
                         for (int k = 0; k < nrep; ++k) {
                             mtl::Dispatch d; d.p = &pm;
                             d.args = {mtl::Arg::B(W, (size_t)(k % copies) * mb), mtl::Arg::B(x), mtl::Arg::B(y), mtl::Arg::V(ma)};
-                            d.grid[0] = is_sk ? (s.n_out + 7) / 8 : (s.n_out + 8 * sg - 1) / (8 * sg);
+                            d.grid[0] = (s.n_out + rpt - 1) / rpt;
                             d.tg[0] = 32 * sg;
                             dm.push_back(d);
                         }
@@ -196,15 +199,16 @@ int main(int argc, char** argv) {
                     }
                     return best;
                 };
-                int sg16 = 0, sgk = 0;
-                const double t_m16 = bench_mma("gemv_mma16", {2, 4}, false, sg16);
-                const double t_m16k = bench_mma("gemv_mma16k", {4}, true, sgk);
-                const double best_all = std::min({t_gbest, t_m16, t_m16k});
-                const char* who = best_all == t_gbest ? "g16" : (best_all == t_m16 ? "m16" : "m16k");
-                std::printf("%-8s %-6s %4d | %8.2f %8.2f %8.2f %8.2f | def %5.1f -> %s %5.1f GB/s (%.2fx, gL=%d,R=%d)\n",
+                int sg16 = 0, sg2r = 0, sgk = 0;
+                const double t_m16 = bench_mma("gemv_mma16", {2, 4}, false, false, sg16);
+                const double t_m2r = bench_mma("gemv_mma16_2r", {2, 4}, false, true, sg2r);
+                const double t_m16k = bench_mma("gemv_mma16k", {4}, true, false, sgk);
+                const double best_all = std::min({t_gbest, t_m16, t_m2r, t_m16k});
+                const char* who = best_all == t_gbest ? "g16" : (best_all == t_m2r ? "m2r" : (best_all == t_m16 ? "m16" : "m16k"));
+                std::printf("%-8s %-6s %4d | %8.2f %8.2f %8.2f %8.2f %8.2f | def %5.1f -> %s %5.1f GB/s (%.2fx, sg2r=%d)\n",
                             s.name, ref::type_name(s.type), nt,
-                            t_gdef * 1e6, t_gbest * 1e6, t_m16 * 1e6, t_m16k * 1e6,
-                            mb / t_gdef / 1e9, who, mb / best_all / 1e9, t_gdef / best_all, bL, bR);
+                            t_gdef * 1e6, t_gbest * 1e6, t_m16 * 1e6, t_m2r * 1e6, t_m16k * 1e6,
+                            mb / t_gdef / 1e9, who, mb / best_all / 1e9, t_gdef / best_all, sg2r);
             }
             cx.free(W); cx.free(x); cx.free(y); cx.free(xp);
         }

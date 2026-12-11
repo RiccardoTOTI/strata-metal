@@ -130,12 +130,12 @@ kernel void xprep(device const float* x [[buffer(0)]], device float* xp [[buffer
     const float p4s[4] = {1.0f, 0.00390625f, 1.52587890625e-05f, 5.9604644775390625e-08f};
     for (int j = 0; j < 16; ++j) {
         raw[j] = v[j];
-        raw[plane + j] = v[j] * q2s[j & 7];
-        raw[2 * plane + j] = v[j] * p4s[j & 3];
-        raw[3 * plane + j] = (j & 1) ? v[j] * 0.00390625f : v[j];
-        if (xh16) put_x16(xp, plane, t * n + 16 * i + j, j, v[j]);
+        if (xpmask & 1u) raw[plane + j] = v[j] * q2s[j & 7];
+        if (xpmask & 2u) raw[2 * plane + j] = v[j] * p4s[j & 3];
+        if (xpmask & 4u) raw[3 * plane + j] = (j & 1) ? v[j] * 0.00390625f : v[j];
+        if (xh16 && (xpmask & (16u | 32u | 64u))) put_x16(xp, plane, t * n + 16 * i + j, j, v[j]);
     }
-    xp[4 * plane + t * per + i] = s0 + s1;
+    if (xpmask & 8u) xp[4 * plane + t * per + i] = s0 + s1;
 }
 
 // ---- decoders: Dec<F>::run(row, u, q, sc) decodes unit u of a row into q[UNIT] and sc = (d1, d2, m1, m2), so that
@@ -604,13 +604,14 @@ template <> struct X16<T_Q8_0> {
 };
 // Scale integer IQ grid codes by 2^-4 (exact in FP16) and multiply the float block scale by 16.0f so |q| <= 1,
 // giving 16x more FP16 accumulation headroom (prevents half overflow on large SwiGLU h outliers in moe_down16).
+// Vectorized branchless half4 + IEEE-754 sign-bit XOR.
 static inline void put_signed4h(thread half* q, uint g, uint s) {
     const uchar4 v = as_type<uchar4>(g);
-    const half k = 0.0625h;
-    q[0] = (s & 1) ? -half(v[0]) * k : half(v[0]) * k;
-    q[1] = (s & 2) ? -half(v[1]) * k : half(v[1]) * k;
-    q[2] = (s & 4) ? -half(v[2]) * k : half(v[2]) * k;
-    q[3] = (s & 8) ? -half(v[3]) * k : half(v[3]) * k;
+    const half4 mag = half4(v) * 0.0625h;
+    const ushort4 sm = ushort4((s & 1u) ? 0x8000u : 0u, (s & 2u) ? 0x8000u : 0u,
+                               (s & 4u) ? 0x8000u : 0u, (s & 8u) ? 0x8000u : 0u);
+    const half4 r = as_type<half4>(as_type<ushort4>(mag) ^ sm);
+    q[0] = r.x; q[1] = r.y; q[2] = r.z; q[3] = r.w;
 }
 template <> struct Dec16<T_IQ3_XXS> {
     static inline void run(device const uchar* row, int u, thread half* q, thread float4& sc, threadgroup const uint* tab) {

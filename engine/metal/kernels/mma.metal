@@ -560,3 +560,174 @@ kernel void gemv_mma_sk(device const uchar* W [[buffer(0)]], device const float*
 MM_FAST_SMALL(T_F32) MM_FAST_SMALL(T_BF16) MM_FAST_SMALL(T_Q8_0) MM_FAST_SMALL(T_IQ4_XS)
 MM_FAST_SMALL(T_Q4_K) MM_FAST_SMALL(T_Q5_K)
 MM_FAST_BIG(T_Q6_K) MM_FAST_BIG(T_Q3_K) MM_FAST_BIG(T_Q2_0)
+
+// ---- Sprint 2A: 2x1 Multi-Tile simdgroup_matrix GEMV (16 rows/simdgroup, B cached in registers, TG ct alias) ----
+// Processes 16 output rows per simdgroup (two 8x8 accumulators C0, C1) reusing a single 8-row weight scratch
+// buffer w8 per simdgroup and holding B tiles in registers across both 8-row halves (2x fewer B loads, 2x fewer
+// x DRAM fetches across TGs, zero extra ct TG memory via alias).
+template <int F, int SG, typename T>
+kernel void gemv_mma_2r(device const uchar* W [[buffer(0)]], device const float* x [[buffer(1)]],
+                        device float* y [[buffer(2)]], constant MmaArgs& a [[buffer(3)]],
+                        uint3 tg [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]],
+                        ushort lane [[thread_index_in_simdgroup]], ushort tid [[thread_index_in_threadgroup]]) {
+    constexpr int CHUNK = MmaChunk<F, T>::CHUNK;
+    constexpr int WSTRIDE = MmaChunk<F, T>::WSTRIDE;
+    constexpr int XSTRIDE = (sizeof(T) == 2 ? 136 : 132);
+    constexpr int NK8 = CHUNK / 8;
+    threadgroup T xt[8 * XSTRIDE];
+    // Alias wt (SG * 8 * WSTRIDE * sizeof(T)) with ct (SG * 64 * 4 bytes) — wt is always >= 256 bytes/sg
+    threadgroup T wt[SG][8 * WSTRIDE];
+    threadgroup uint tab[fmt<F>::TAB];
+    typedef vec<T, 4> T4;
+    if (fmt<F>::TAB > 1) load_tab<F>(tab, tid, SG * 32);
+    if (MMA_NTOK < 8) {
+        for (int e = int(tid); e < (8 - MMA_NTOK) * 32; e += SG * 32) {
+            const int t = MMA_NTOK + (e >> 5), k4 = (e & 31) << 2;
+            *(threadgroup T4*)(xt + t * XSTRIDE + k4) = T4(0);
+        }
+    }
+    if (fmt<F>::TAB > 1 || MMA_NTOK < 8) threadgroup_barrier(mem_flags::mem_threadgroup);
+    const int row0 = (int(tg.x) * SG + int(sg)) * 16;
+    const int n_out = int(a.n_out);
+    simdgroup_float8x8 C0 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 C1 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    threadgroup T* w8 = wt[sg];
+    for (int k0 = 0; k0 < int(a.n_in); k0 += 128) {
+        for (int e = int(tid); e < 32 * MMA_NTOK; e += SG * 32) {
+            const int t = e >> 5, k4 = (e & 31) << 2;
+            const float4 xv = *(device const float4*)(x + t * int(a.x_stride) + k0 + k4);
+            *(threadgroup T4*)(xt + t * XSTRIDE + k4) = T4(T(xv.x), T(xv.y), T(xv.z), T(xv.w));
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (int ks = 0; ks < 128; ks += CHUNK) {
+            MmaChunk<F, T>::decode(W, row0, n_out, a.row_bytes, k0 + ks, w8, lane, tab);
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+            if (NK8 <= 8) {
+                simdgroup_matrix<T, 8, 8> B[NK8 <= 8 ? NK8 : 1];
+                for (int bi = 0; bi < NK8; ++bi) {
+                    simdgroup_matrix<T, 8, 8> A;
+                    simdgroup_load(A, w8 + bi * 8, WSTRIDE);
+                    simdgroup_load(B[bi], xt + ks + bi * 8, XSTRIDE, ulong2(0, 0), true);
+                    simdgroup_multiply_accumulate(C0, A, B[bi], C0);
+                }
+                simdgroup_barrier(mem_flags::mem_threadgroup);
+                if (row0 + 8 < n_out) {
+                    MmaChunk<F, T>::decode(W, row0 + 8, n_out, a.row_bytes, k0 + ks, w8, lane, tab);
+                    simdgroup_barrier(mem_flags::mem_threadgroup);
+                    for (int bi = 0; bi < NK8; ++bi) {
+                        simdgroup_matrix<T, 8, 8> A;
+                        simdgroup_load(A, w8 + bi * 8, WSTRIDE);
+                        simdgroup_multiply_accumulate(C1, A, B[bi], C1);
+                    }
+                    simdgroup_barrier(mem_flags::mem_threadgroup);
+                }
+            } else {
+                for (int k8 = 0; k8 < CHUNK; k8 += 8) {
+                    simdgroup_matrix<T, 8, 8> A, B;
+                    simdgroup_load(A, w8 + k8, WSTRIDE);
+                    simdgroup_load(B, xt + ks + k8, XSTRIDE, ulong2(0, 0), true);
+                    simdgroup_multiply_accumulate(C0, A, B, C0);
+                }
+                simdgroup_barrier(mem_flags::mem_threadgroup);
+                if (row0 + 8 < n_out) {
+                    MmaChunk<F, T>::decode(W, row0 + 8, n_out, a.row_bytes, k0 + ks, w8, lane, tab);
+                    simdgroup_barrier(mem_flags::mem_threadgroup);
+                    for (int k8 = 0; k8 < CHUNK; k8 += 8) {
+                        simdgroup_matrix<T, 8, 8> A, B;
+                        simdgroup_load(A, w8 + k8, WSTRIDE);
+                        simdgroup_load(B, xt + ks + k8, XSTRIDE, ulong2(0, 0), true);
+                        simdgroup_multiply_accumulate(C1, A, B, C1);
+                    }
+                    simdgroup_barrier(mem_flags::mem_threadgroup);
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    threadgroup float* cs = (threadgroup float*)w8;
+    simdgroup_store(C0, cs, 8);
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    for (int e = int(lane); e < 64; e += 32) {
+        const int r = e >> 3, t = e & 7;
+        if (t < MMA_NTOK && row0 + r < n_out) y[t * int(a.y_stride) + row0 + r] = cs[e];
+    }
+    if (row0 + 8 < n_out) {
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        simdgroup_store(C1, cs, 8);
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        for (int e = int(lane); e < 64; e += 32) {
+            const int r = e >> 3, t = e & 7;
+            if (t < MMA_NTOK && row0 + 8 + r < n_out) y[t * int(a.y_stride) + row0 + 8 + r] = cs[e];
+        }
+    }
+}
+
+#ifdef STRATA_METAL_F16
+// ---- Sprint 2A: SIMT Fused Shared-Expert Gate + Up + SwiGLU (Q8_0, LPR=16, SG=4 -> 8 rows/TG, ZERO TG barriers!) ----
+// Reads XF_ half plane 0 ONCE for both W_gate and W_up, computes silu(g)*u in registers, writes XH_ raw + optional xh0.
+// Eliminates 80 dispatches + 40 global GPU barriers + gsh_/ush_ DRAM traffic across 40 layers with 0 extra RAM!
+struct ShexpGuArgs {
+    ulong wg_off;
+    ulong wu_off;
+    uint n_in;
+    uint n_ff;
+    uint row_bytes;
+    uint x_stride;
+    uint max_t;
+    uint pad;
+};
+
+template <int LPR, int SG>
+kernel void shexp_gu_swiglu_q8_f16(device const uchar* W [[buffer(0)]], device const half* xh [[buffer(1)]],
+                                   device float* xp [[buffer(2)]], constant ShexpGuArgs& a [[buffer(3)]],
+                                   uint3 tg [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]],
+                                   ushort lane [[thread_index_in_simdgroup]]) {
+    constexpr int RG = 32 / LPR;
+    const int li = int(lane % LPR);
+    const int row = (int(tg.x) * SG + int(sg)) * RG + int(lane / LPR);
+    if (row >= int(a.n_ff)) return;
+    device const uchar* rg = W + a.wg_off + ulong(row) * a.row_bytes;
+    device const uchar* ru = W + a.wu_off + ulong(row) * a.row_bytes;
+    float ag[8], au[8];
+    for (int t = 0; t < MMA_NTOK; ++t) ag[t] = au[t] = 0.0f;
+    const int U = int(a.n_in) / 32;
+    for (int u = li; u < U; u += LPR) {
+        half qg[32], qu[32];
+        float4 cg, cu;
+        Dec16<T_Q8_0>::run(rg, u, qg, cg, nullptr);
+        Dec16<T_Q8_0>::run(ru, u, qu, cu, nullptr);
+        for (int t = 0; t < MMA_NTOK; ++t) {
+            half xs[32];
+            float xsum[2];
+            X16<T_Q8_0>::load(xh + t * int(a.x_stride), nullptr, u, xs, xsum);
+            ag[t] += unit_combine16<32>(qg, cg, xs, xsum);
+            au[t] += unit_combine16<32>(qu, cu, xs, xsum);
+        }
+    }
+    const uint plane = a.max_t * a.n_ff;
+    for (int t = 0; t < MMA_NTOK; ++t) {
+        const float gv = lane_sum<LPR>(ag[t]);
+        const float uv = lane_sum<LPR>(au[t]);
+        if (li == 0) {
+            const float h = gv / (1.0f + exp(-gv)) * uv;
+            const uint idx = uint(t) * a.n_ff + uint(row);
+            xp[idx] = h;
+            if (xh16 && (xpmask & 16u)) {
+                device half* dst16 = (device half*)(xp + 4 * plane + plane / 16);
+                dst16[idx] = half(h);
+            }
+        }
+    }
+}
+#endif
+
+#define MM2R16_(F, S) template [[host_name("gemv_mma16_2r_" #F "_" #S)]] kernel decltype(gemv_mma_2r<F, S, half>) gemv_mma_2r<F, S, half>;
+#define MM2R32_(F, S) template [[host_name("gemv_mma32_2r_" #F "_" #S)]] kernel decltype(gemv_mma_2r<F, S, float>) gemv_mma_2r<F, S, float>;
+#define MM2R16(F, S) MM2R16_(F, S)
+#define MM2R32(F, S) MM2R32_(F, S)
+#define MM2R_SET(F) MM2R16(F, 2) MM2R16(F, 4) MM2R32(F, 2) MM2R32(F, 4)
+MM2R_SET(T_F32) MM2R_SET(T_BF16) MM2R_SET(T_Q8_0) MM2R_SET(T_IQ4_XS) MM2R_SET(T_Q4_K) MM2R_SET(T_Q5_K) MM2R_SET(T_Q6_K)
+
+#ifdef STRATA_METAL_F16
+template [[host_name("shexp_gu_swiglu_q8_f16")]] kernel decltype(shexp_gu_swiglu_q8_f16<16, 4>) shexp_gu_swiglu_q8_f16<16, 4>;
+#endif

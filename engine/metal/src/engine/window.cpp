@@ -187,6 +187,22 @@ bool metal_moe_f16() {
     static const bool on = [] { const char* e = std::getenv("STRATA_METAL_MOE_F16"); return e && std::atoi(e) != 0; }();
     return on && metal_f16();
 }
+bool metal_moe_opt() {
+    static const bool on = [] { const char* e = std::getenv("STRATA_METAL_MOE_OPT"); return !(e && *e && std::atoi(e) == 0); }();
+    return on && metal_f16();
+}
+bool metal_xprep_opt() {
+    static const bool on = [] { const char* e = std::getenv("STRATA_METAL_XPREP_OPT"); return !(e && *e && std::atoi(e) == 0); }();
+    return on;
+}
+bool metal_flat() {
+    static const bool on = [] { const char* e = std::getenv("STRATA_METAL_FLAT"); return !(e && *e && std::atoi(e) == 0); }();
+    return on;
+}
+int metal_dense_opt() {
+    static const int mode = [] { const char* e = std::getenv("STRATA_METAL_DENSE_OPT"); return (e && *e) ? std::atoi(e) : 1; }();
+    return mode;
+}
 bool f16_auto_for(const std::string& path, bool streaming) {
     if (streaming) return false;
     const size_t k = path.find_last_of("/\\");
@@ -210,8 +226,17 @@ bool gemv16_tile(int L, int R, int S, int K) {
     return std::find(std::begin(t16), std::end(t16), std::array<int, 4>{L, R, S, K}) != std::end(t16);
 }
 // the writers of the window's x: their pipelines with the half planes (function constant 25) under STRATA_METAL_F16
-mtl::Constants x16c(mtl::Constants c = {}) { return metal_f16() ? c.b(25, true) : c; }
-std::string x16k(const std::string& k) { return metal_f16() ? k + "#h" : k; }
+// and optional plane bitmask (function constant 29) under STRATA_METAL_XPREP_OPT
+mtl::Constants x16c(mtl::Constants c = {}, uint32_t xmask = 0xFFu) {
+    if (metal_f16()) c.b(25, true);
+    if (xmask != 0xFFu) c.u(29, xmask);
+    return c;
+}
+std::string x16k(const std::string& k, uint32_t xmask = 0xFFu) {
+    std::string r = metal_f16() ? k + "#h" : k;
+    if (xmask != 0xFFu) r += "#m" + std::to_string(xmask);
+    return r;
+}
 
 int xkind(int t) {
     switch (t) {
@@ -383,11 +408,23 @@ private:
         ds.push_back(std::move(d));
     }
     std::map<const mtl::Pipeline*, std::string> pkey_of_;
+    struct GemvPlan {
+        bool use_mma = false;
+        bool use_mma_2r = false;
+        int mma_sg = 4;
+        int dmma = 0;
+        bool f16 = false;
+        int k16 = -1;
+        int L = 16, Rr = 1, S = 4, K = 1;
+    };
+    GemvPlan plan_gemv(const gguf::Tensor& t, int x_n, int ntok) const;
+    uint32_t gemv_xmask(const gguf::Tensor& t, int x_n, int ntok) const;
     void gemv(std::vector<mtl::Dispatch>& ds, const gguf::Tensor& t, const Act& x, const mtl::Buffer& y, size_t y_stride,
               int ntok, size_t y_off = 0, const mtl::Buffer* wb = nullptr);
-    void xprep(std::vector<mtl::Dispatch>& ds, const mtl::Buffer& x, const Act& out, int n);
+    void xprep(std::vector<mtl::Dispatch>& ds, const mtl::Buffer& x, const Act& out, int n, uint32_t xmask = 0xFFu);
     void act_rot(std::vector<mtl::Dispatch>& ds, const Act& a, int n, int ntok);
-    void gr_read(std::vector<mtl::Dispatch>& ds, const std::string& pre, bool apply, const Act& out, bool final_, int ntok);
+    void gr_read(std::vector<mtl::Dispatch>& ds, const std::string& pre, bool apply, const Act& out, bool final_, int ntok,
+                 uint32_t xmask = 0xFFu);
     void layer(std::vector<mtl::Dispatch>& ds, int l, int ntok, int64_t pos0);
     void ple_cpu(int T);
     // the MTP layer: the input branches + attention HC read + K/V append for `n` rows (srcR rows, host tokens) at
@@ -643,12 +680,15 @@ private:
     // the encoded window per (T, head, hp_): built once, then only the positions are patched (the host's encode cost)
     struct Cached {
         std::vector<mtl::Dispatch> ds;
+        std::vector<mtl::FlatDispatch> flat;    // STRATA_METAL_FLAT=1: contiguous zero-alloc tape for 0-cut graphs
+        std::vector<std::tuple<int, int, int>> flat_qsa;   // (flat idx, arg idx, kind) for O(1) QsaArgs patch
         std::vector<int> cuts;                  // SSD streaming: the segment ends (one per layer, before its experts)
         std::vector<int> waits;                 // Split-MoE: delayed GPU waits overlapping shared + resident experts with SSD
         std::vector<int> cut_l;                 // the physical layer of each cut (a looped core visits its layers again)
         std::vector<int8_t> cut_role;           // 0: whole at_layer, 1: begin_layer + split plan, 2: finish_layer
         std::vector<std::pair<int, int>> qsa;   // (dispatch, kind): 0 QsaArgs n_tok = T, 1 the merge (MAXT), 2 the scores
     };
+    void build_flat(Cached& c);
     std::map<int64_t, Cached> wcache_;
     bool f16_enc_ = false;   // STRATA_METAL_F16: a decode window is being encoded (the MTP layer stays fp32)
     std::vector<std::pair<int, int>>* rec_ = nullptr;
@@ -1227,7 +1267,7 @@ bool Window::init(const strata::core::ModelGeometry& g, strata::core::SessionSta
         using namespace strata_metal;
         auto cc = [&](const MslLib& L) { return cx_->compile(L.files, L.prelude); };
         const int dmma = [] { const char* e = std::getenv("STRATA_METAL_DENSE_MMA"); return e ? std::atoi(e) : 0; }();
-        lib_ = cc(lib_core(metal_f16(), kq_down_prelude(f_), dmma == 1 || dmma == 2, metal_moe_f16()));
+        lib_ = cc(lib_core(metal_f16(), kq_down_prelude(f_), dmma == 1 || dmma == 2 || metal_dense_opt() != 0, metal_moe_f16()));
         lgdn_ = cc(lib_gdn());
         lqsa_ = cc(lib_qsa(kv_v4_, kv_k4_, idx_f16_));
         lsmp_ = cc(lib_sample());
@@ -1600,30 +1640,29 @@ bool Window::init(const strata::core::ModelGeometry& g, strata::core::SessionSta
     return true;
 }
 
-void Window::gemv(std::vector<mtl::Dispatch>& ds, const gguf::Tensor& t, const Act& x, const mtl::Buffer& y,
-                  size_t y_stride, int ntok, size_t y_off, const mtl::Buffer* wb) {
+Window::GemvPlan Window::plan_gemv(const gguf::Tensor& t, int x_n, int ntok) const {
+    GemvPlan pl{};
     const int n_in = (int) t.shape[0], n_out = t.shape.size() > 1 ? (int) t.shape[1] : 1;
     const int ty = t.type;
     // Opt-in dense MMA + M4 tile tuning (STRATA_METAL_DENSE_MMA: 0=off, 1=mma16+tiles, 2=mma32+tiles, 3=tiles only)
     static const int dmma = [] { const char* e = std::getenv("STRATA_METAL_DENSE_MMA"); return e ? std::atoi(e) : 0; }();
-    if ((dmma == 1 || dmma == 2) && x.n == n_in && (n_in % 128 == 0) && ntok >= 6 && ntok <= MAXT) {
-        const bool use_mma =
+    pl.dmma = dmma;
+    if ((dmma == 1 || dmma == 2) && x_n == n_in && (n_in % 128 == 0) && ntok >= 6 && ntok <= MAXT) {
+        pl.use_mma =
             (n_out >= 4096 && (ty == ref::IQ4_XS || ty == ref::Q4_K || ty == ref::Q5_K)) ||
             (n_out >= 32768 && ty == ref::Q6_K) ||
             (n_in == 512 && n_out >= 2048 && ty == ref::Q8_0);
-        if (use_mma) {
-            constexpr int sg = 4;
-            const std::string fn = std::string(dmma == 2 ? "gemv_mma32_" : "gemv_mma16_") + std::to_string(ty) + "_" + std::to_string(sg);
-            const mtl::Pipeline* p = P(lib_, fn, mtl::Constants().i(4, ntok), fn + "#" + std::to_string(ntok));
-            struct MmaArgs { uint32_t n_in, n_out, row_bytes, x_stride, y_stride; };
-            MmaArgs ma{(uint32_t) n_in, (uint32_t) n_out, (uint32_t) ref::row_bytes(ty, n_in), (uint32_t) n_in, (uint32_t) y_stride};
-            mtl::Dispatch d;
-            d.p = p;
-            d.args = {mtl::Arg::B(wb ? *wb : W_, t.offset), mtl::Arg::B(x.b, 0), mtl::Arg::B(y, y_off), mtl::Arg::V(ma)};
-            d.grid[0] = (n_out + 8 * sg - 1) / (8 * sg);
-            d.tg[0] = 32 * sg;
-            push(ds, d);
-            return;
+        if (pl.use_mma) {
+            const int dopt = metal_dense_opt();
+            if (dopt != 0) {
+                if (ty == ref::Q6_K && n_out >= 32768) {
+                    pl.use_mma_2r = true;
+                    pl.mma_sg = 2;
+                } else if (dopt >= 2 && (ty == ref::Q4_K || ty == ref::Q5_K) && n_out >= 4096) {
+                    pl.mma_sg = 2;
+                }
+            }
+            return pl;
         }
     }
     int L = 16, Rr = 1, S = 4, K = 1;
@@ -1649,16 +1688,11 @@ void Window::gemv(std::vector<mtl::Dispatch>& ds, const gguf::Tensor& t, const A
     }
     static const bool gyro_tiles = !(std::getenv("STRATA_METAL_GYRO_TILES") && std::string(std::getenv("STRATA_METAL_GYRO_TILES")) == "0");   // off: the A/B arm
     if (gyro_dense_ && gyro_tiles && ntok >= 2) {
-        // Gyro's dense weights are Q5_K / Q6_K / Q8_0 (3.6 GB a token).  gemv_parity --one on the M4, 2 tokens: Q5_K 2560->10240
-        // 261 us with 16,1,4,1 against 210 with 2,1,4,1 (-20%), 2560->6144 158 -> 129, 6144->2560 162 -> 139, 2560->12288
-        // 313 -> 247, and the shared down Q8_0 640->2560 36 -> 19 us with 4,2,4,1.  (The tile changes the order of the lane sums.)
         if (ty == ref::Q5_K && n_in == 2560 && n_out >= 6144) { L = 2; Rr = 1; S = 4; K = 1; }
         else if (ty == ref::Q5_K && n_in == 6144) { L = 2; Rr = 1; S = 4; K = 1; }
         else if (ty == ref::Q8_0 && n_in == 640) { L = 4; Rr = 2; S = 4; K = 1; }
     }
     {
-        // windows of several tokens: NR rows a lane share each x load (the window's cost is its x traffic).  The sums
-        // run in the same order for any NR, so the answers do not change.  STRATA_METAL_GEMV_NR (1, 2): the tile.
         static const int nr_env = [] { const char* e = std::getenv("STRATA_METAL_GEMV_NR"); return e ? std::atoi(e) : 1; }();
         if (ntok > 1 && nr_env == 2 && n_out >= 2048) {
             if (S == 8 && K == 2) { S = 4; K = 2; }
@@ -1666,8 +1700,51 @@ void Window::gemv(std::vector<mtl::Dispatch>& ds, const gguf::Tensor& t, const A
             if (K == 1 || (L == 32 && K == 2)) Rr = 2;
         }
     }
-    const int k16 = f16_enc_ && x.n == n_in ? x16_kind(ty) : -1;
-    const bool f16 = k16 >= 0 && gemv16_tile(L, Rr, S, K);
+    pl.L = L; pl.Rr = Rr; pl.S = S; pl.K = K;
+    pl.k16 = f16_enc_ && x_n == n_in ? x16_kind(ty) : -1;
+    pl.f16 = pl.k16 >= 0 && gemv16_tile(L, Rr, S, K);
+    return pl;
+}
+
+uint32_t Window::gemv_xmask(const gguf::Tensor& t, int x_n, int ntok) const {
+    const GemvPlan pl = plan_gemv(t, x_n, ntok);
+    if (pl.use_mma) return 0u;
+    if (pl.f16) {
+        if (pl.k16 == 0) return 16u;
+        if (pl.k16 == 1) return 32u | 8u;
+        return 64u | 8u;
+    }
+    const int xk = xkind(t.type);
+    if (xk == 1) return 1u | 8u;
+    if (xk == 2) return 2u | 8u;
+    if (xk == 3) return 4u | 8u;
+    return 0u;
+}
+
+void Window::gemv(std::vector<mtl::Dispatch>& ds, const gguf::Tensor& t, const Act& x, const mtl::Buffer& y,
+                  size_t y_stride, int ntok, size_t y_off, const mtl::Buffer* wb) {
+    const int n_in = (int) t.shape[0], n_out = t.shape.size() > 1 ? (int) t.shape[1] : 1;
+    const int ty = t.type;
+    const GemvPlan pl = plan_gemv(t, x.n, ntok);
+    if (pl.use_mma) {
+        const int sg = pl.mma_sg;
+        const int rpt = (pl.use_mma_2r ? 16 : 8) * sg;
+        const std::string pfx = pl.use_mma_2r ? (pl.dmma == 2 ? "gemv_mma32_2r_" : "gemv_mma16_2r_")
+                                              : (pl.dmma == 2 ? "gemv_mma32_" : "gemv_mma16_");
+        const std::string fn = pfx + std::to_string(ty) + "_" + std::to_string(sg);
+        const mtl::Pipeline* p = P(lib_, fn, mtl::Constants().i(4, ntok), fn + "#" + std::to_string(ntok));
+        struct MmaArgs { uint32_t n_in, n_out, row_bytes, x_stride, y_stride; };
+        MmaArgs ma{(uint32_t) n_in, (uint32_t) n_out, (uint32_t) ref::row_bytes(ty, n_in), (uint32_t) n_in, (uint32_t) y_stride};
+        mtl::Dispatch d;
+        d.p = p;
+        d.args = {mtl::Arg::B(wb ? *wb : W_, t.offset), mtl::Arg::B(x.b, 0), mtl::Arg::B(y, y_off), mtl::Arg::V(ma)};
+        d.grid[0] = (n_out + rpt - 1) / rpt;
+        d.tg[0] = 32 * sg;
+        push(ds, d);
+        return;
+    }
+    const int L = pl.L, Rr = pl.Rr, S = pl.S, K = pl.K, k16 = pl.k16;
+    const bool f16 = pl.f16;
     const std::string fn = std::string(f16 ? "gemv16_" : "gemv_") + std::to_string(ty) + "_" + std::to_string(L) + "_" +
                            std::to_string(Rr) + "_" + std::to_string(S) + "_" + std::to_string(K);
     const mtl::Pipeline* p = P(lib_, fn, mtl::Constants().i(0, ntok), fn + "#" + std::to_string(ntok));
@@ -1684,9 +1761,9 @@ void Window::gemv(std::vector<mtl::Dispatch>& ds, const gguf::Tensor& t, const A
     push(ds, d);
 }
 
-void Window::xprep(std::vector<mtl::Dispatch>& ds, const mtl::Buffer& x, const Act& out, int n) {
+void Window::xprep(std::vector<mtl::Dispatch>& ds, const mtl::Buffer& x, const Act& out, int n, uint32_t xmask) {
     mtl::Dispatch d;
-    d.p = P(lib_, "xprep", x16c(), x16k("xprep"));
+    d.p = P(lib_, "xprep", x16c({}, xmask), x16k("xprep", xmask));
     const uint32_t nn = n, nt = MAXT;
     d.args = {mtl::Arg::B(x), mtl::Arg::B(out.b), mtl::Arg::V(nn), mtl::Arg::V(nt)};
     d.tg[0] = 256;
@@ -1709,7 +1786,7 @@ void Window::act_rot(std::vector<mtl::Dispatch>& ds, const Act& a, int n, int nt
 
 // the hyper-connection read (gr.metal, 3 dispatches): the previous sublayer's write folded in when `apply`
 void Window::gr_read(std::vector<mtl::Dispatch>& ds, const std::string& pre, bool apply, const Act& out, bool final_,
-                     int ntok) {
+                     int ntok, uint32_t xmask) {
     const gguf::Tensor& tn = T(pre + "_norm.weight");
     const gguf::Tensor& tdn = T(pre + "_down.weight");
     const gguf::Tensor& tup = T(pre + "_up.weight");
@@ -1764,7 +1841,7 @@ void Window::gr_read(std::vector<mtl::Dispatch>& ds, const std::string& pre, boo
     mtl::Dispatch d3;
     const bool use_up_mma = hc_mma > 0 && q8u && LR <= 320 && ntok >= 2;
     const char* up = use_up_mma ? ((hc_mma == 2) ? "gr_up_mma_q8f32" : "gr_up_mma_q8") : (q8u ? (hcld ? "gr_upp_q8" : "gr_up_q8") : "gr_up");
-    d3.p = P(lib_, up, x16c(mtl::Constants().i(1, ntok)), x16k(std::string(up) + "#" + std::to_string(ntok)));
+    d3.p = P(lib_, up, x16c(mtl::Constants().i(1, ntok), xmask), x16k(std::string(up) + "#" + std::to_string(ntok), xmask));
     GrArgs au = a;
     au.n_tok = MAXT;   // the plane stride of the prepared activation
     d3.args = {mtl::Arg::B(*bu, ou), mtl::Arg::B(lo_), mtl::Arg::B(xn_), mtl::Arg::B(out.b), mtl::Arg::V(au)};
@@ -1805,8 +1882,25 @@ void Window::had_rows_ind(std::vector<mtl::Dispatch>& ds, int lib, const std::st
 
 void Window::layer(std::vector<mtl::Dispatch>& ds, int l, int ntok, int64_t pos0) {
     const std::string b = "blk." + std::to_string(l) + ".";
+    const bool xp_opt = metal_xprep_opt() && !rot_ && !sx_on_ && !rows_ && f16_enc_;
+    const bool is_gdn = (l % G_QI != G_QI - 1);
+    uint32_t xa_mask = 0xFFu;
+    if (xp_opt) {
+        if (is_gdn) {
+            xa_mask = gemv_xmask(T(b + "attn_qkv.weight"), N, ntok) |
+                      gemv_xmask(T(b + "attn_gate.weight"), N, ntok) |
+                      gemv_xmask(T(b + "ssm_alpha.weight"), N, ntok) |
+                      gemv_xmask(T(b + "ssm_beta.weight"), N, ntok);
+        } else {
+            xa_mask = gemv_xmask(T(b + "attn_q.weight"), N, ntok) |
+                      gemv_xmask(T(b + "attn_k.weight"), N, ntok) |
+                      gemv_xmask(T(b + "attn_v.weight"), N, ntok) |
+                      gemv_xmask(T(b + "indexer.q_proj.weight"), N, ntok) |
+                      gemv_xmask(T(b + "indexer.k_proj.weight"), N, ntok);
+        }
+    }
     // ---- the mixer: layer 1's read after the PLE is not applied again (its pending write was applied before it)
-    gr_read(ds, b + "hc_attn", l > 0 && !(l == 1 && ple_on_) && !r_live_, XA_, false, ntok);
+    gr_read(ds, b + "hc_attn", l > 0 && !(l == 1 && ple_on_) && !r_live_, XA_, false, ntok, xa_mask);
     if (taps_on_ && tap_block_ && tap_slot_[l] >= 0 && loop_tap_here(l)) tap_copy_dispatch(ds, l, XA_.b, tap_dec_, ntok);   // DFlash2: --draft-tap block-input
     act_rot(ds, XA_, N, ntok);
     r_live_ = false;
@@ -1828,9 +1922,10 @@ void Window::layer(std::vector<mtl::Dispatch>& ds, int l, int ntok, int64_t pos0
         loop_lora(ds, l, kGdnZ, XA_.b, N, zL_, o_z, G_ZV, ntok);
         loop_lora(ds, l, kGdnA, XA_.b, N, alL_, o_ab, G_HV, ntok);
         loop_lora(ds, l, kGdnB, XA_.b, N, beL_, o_ab, G_HV, ntok);
+        const uint32_t xy_mask = xp_opt ? gemv_xmask(T(b + "ssm_out.weight"), G_ZV, ntok) : 0xFFu;
         GdnArgs a{G_HK, G_HV, G_CONV, cm, eps_, fuse_ ? (uint32_t) (MAXT * G_ZV) : 0u};
         mtl::Dispatch d;
-        d.p = P(lgdn_, "gdn_step", x16c(mtl::Constants().i(2, ntok)), x16k("gdn_step#" + std::to_string(ntok)));
+        d.p = P(lgdn_, "gdn_step", x16c(mtl::Constants().i(2, ntok), xy_mask), x16k("gdn_step#" + std::to_string(ntok), xy_mask));
         const int hp = hp_;
         if (rows_) {   // each row is a different sequence: its own state, parity and conv history (rinfo_), one grid row each
             d.p = P(lgdn_, "gdn_step", mtl::Constants().i(2, 1).b(31, true), "gdn_step#rows");
@@ -1953,8 +2048,9 @@ void Window::layer(std::vector<mtl::Dispatch>& ds, int l, int ntok, int64_t pos0
         at.tg[0] = 256;
         push(ds, at);
         if (rec_) rec_->push_back({(int) ds.size() - 1, 0});
+        const uint32_t xq_mask = xp_opt ? gemv_xmask(T(b + "attn_output.weight"), G_QOUT, ntok) : 0xFFu;
         mtl::Dispatch m;
-        m.p = rw ? P(lqsa_, "qsa_merge", rc, "qsa_merge#rows") : P(lqsa_, "qsa_merge", x16c(), x16k("qsa_merge"));
+        m.p = rw ? P(lqsa_, "qsa_merge", rc, "qsa_merge#rows") : P(lqsa_, "qsa_merge", x16c({}, xq_mask), x16k("qsa_merge", xq_mask));
         QsaArgs am = a;
         am.n_tok = MAXT;   // the plane stride
         m.args = {mtl::Arg::B(part_), mtl::Arg::B(qfull_), mtl::Arg::B(XQ_.b), mtl::Arg::V(am)};
@@ -1970,7 +2066,56 @@ void Window::layer(std::vector<mtl::Dispatch>& ds, int l, int ntok, int64_t pos0
         loop_lora(ds, l, kAttn, XA_.b, N, bo_, 0, N, ntok);
     }
     // ---- the MoE
-    gr_read(ds, b + "hc_ffn", true, XF_, false, ntok);
+    uint32_t xf_mask = 0xFFu;
+    const uint32_t xh_eff = gemv_xmask(T(b + "ffn_down_shexp.weight"), NFF, ntok);
+    const uint32_t xh_mask = xp_opt ? xh_eff : 0xFFu;
+    const gguf::Tensor &t_shg = T(b + "ffn_gate_shexp.weight"), &t_shu = T(b + "ffn_up_shexp.weight");
+    const bool fuse_shexp = metal_dense_opt() && !W_.chunks && f16_enc_ && !rot_ && !sx_on_ && !rows_ &&
+                            !loop_has(l, kShGate) && !loop_has(l, kShUp) &&
+                            t_shg.type == ref::Q8_0 && t_shu.type == ref::Q8_0 &&
+                            (int) t_shg.shape[0] == N && (int) t_shu.shape[0] == N &&
+                            (int) t_shg.shape[1] == NFF && (int) t_shu.shape[1] == NFF &&
+                            ((xh_eff & ~16u) == 0u) && ntok >= 1 && ntok <= MAXT;
+    auto push_shexp_fused = [&]() {
+        struct ShexpGuArgs { uint64_t wg_off, wu_off; uint32_t n_in, n_ff, row_bytes, x_stride, max_t, pad; };
+        ShexpGuArgs sa{t_shg.offset, t_shu.offset, (uint32_t) N, (uint32_t) NFF,
+                       (uint32_t) ref::row_bytes(ref::Q8_0, N), (uint32_t) N, (uint32_t) MAXT, 0u};
+        mtl::Dispatch d;
+        d.p = P(lib_, "shexp_gu_swiglu_q8_f16", x16c(mtl::Constants().i(4, ntok), xh_eff),
+                x16k("shexp_gu_swiglu_q8_f16#" + std::to_string(ntok), xh_eff));
+        d.args = {mtl::Arg::B(W_, 0), mtl::Arg::B(XF_.b, XF_.x16_bytes()), mtl::Arg::B(XH_.b), mtl::Arg::V(sa)};
+        d.grid[0] = (uint32_t) ((NFF + 7) / 8);
+        d.tg[0] = 128;
+        push(ds, d);
+    };
+    if (xp_opt) {
+        xf_mask = gemv_xmask(T(b + "ffn_gate_inp.weight"), N, ntok) |
+                  (fuse_shexp ? 16u : (gemv_xmask(t_shg, N, ntok) | gemv_xmask(t_shu, N, ntok))) |
+                  gemv_xmask(T(b + "ffn_gate_inp_shexp.weight"), N, ntok);
+        if (stream_ && st_pred_) {
+            const int nl_pred = loop_next_layer(l);
+            if (nl_pred >= 0 && nl_pred < G_NL)
+                xf_mask |= gemv_xmask(T("blk." + std::to_string(nl_pred) + ".ffn_gate_inp.weight"), N, ntok);
+            if (predL2_.ptr && !lp_ && l + 2 < G_NL)
+                xf_mask |= gemv_xmask(T("blk." + std::to_string(l + 2) + ".ffn_gate_inp.weight"), N, ntok);
+        }
+        const gguf::Tensor &tg_e = T(b + "ffn_gate_exps.weight"), &td_e = T(b + "ffn_down_exps.weight");
+        auto iq_f16_m = [](int ty) {
+            return ty == ref::IQ3_XXS || ty == ref::IQ3_S || ty == ref::IQ2_XXS ||
+                   ty == ref::IQ2_XS || ty == ref::IQ2_S || ty == ref::IQ1_M;
+        };
+        const bool m16_q2_m = f16_enc_ && !stream_ && tg_e.type == ref::Q2_0 && td_e.type == ref::Q2_0 && !had_gu(l) && !had_dn(l);
+        const bool m16_iq_m = f16_enc_ && metal_moe_f16() && iq_f16_m(tg_e.type) && iq_f16_m(td_e.type) && !had_gu(l) && !had_dn(l);
+        if (m16_q2_m) xf_mask |= 32u | 8u;
+        else if (m16_iq_m) xf_mask |= 16u;
+        else {
+            const int xk = xkind(tg_e.type);
+            if (xk == 1) xf_mask |= 1u | 8u;
+            else if (xk == 2) xf_mask |= 2u | 8u;
+            else if (xk == 3) xf_mask |= 4u | 8u;
+        }
+    }
+    gr_read(ds, b + "hc_ffn", true, XF_, false, ntok, xf_mask);
     act_rot(ds, XF_, N, ntok);
     const gguf::Tensor& trt = T(b + "ffn_gate_inp.weight");
     gemv(ds, trt, XF_, logits_, 512, ntok);
@@ -1997,13 +2142,19 @@ void Window::layer(std::vector<mtl::Dispatch>& ds, int l, int ntok, int64_t pos0
     // Skip cuts completely on layers whose size class is 100% permanently resident (Zero-Cut fast path).
     const bool sh_after_cut = stream_ && !layer_res && split_moe_ && cuts_ && cut_wait_ && cut_role_ && !sx_on_ && !had_dn(l);
     if (!sh_after_cut) {
-        gemv(ds, T(b + "ffn_gate_shexp.weight"), XF_, gsh_, NFF, ntok);
-        nb_ = true;
-        gemv(ds, T(b + "ffn_up_shexp.weight"), XF_, ush_, NFF, ntok);
-        nb_ = true;
-        gemv(ds, T(b + "ffn_gate_inp_shexp.weight"), XF_, sg_, 1, ntok);
-        loop_lora(ds, l, kShGate, XF_.b, N, gsh_, 0, NFF, ntok);
-        loop_lora(ds, l, kShUp, XF_.b, N, ush_, 0, NFF, ntok);
+        if (fuse_shexp) {
+            push_shexp_fused();
+            nb_ = true;
+            gemv(ds, T(b + "ffn_gate_inp_shexp.weight"), XF_, sg_, 1, ntok);
+        } else {
+            gemv(ds, t_shg, XF_, gsh_, NFF, ntok);
+            nb_ = true;
+            gemv(ds, t_shu, XF_, ush_, NFF, ntok);
+            nb_ = true;
+            gemv(ds, T(b + "ffn_gate_inp_shexp.weight"), XF_, sg_, 1, ntok);
+            loop_lora(ds, l, kShGate, XF_.b, N, gsh_, 0, NFF, ntok);
+            loop_lora(ds, l, kShUp, XF_.b, N, ush_, 0, NFF, ntok);
+        }
     } else {
         nb_ = false;   // moe_route must wait for ffn_gate_inp (logits_)
     }
@@ -2040,7 +2191,7 @@ void Window::layer(std::vector<mtl::Dispatch>& ds, int l, int ntok, int64_t pos0
                 d.grid[1] = ntok;
                 d.tg[0] = 128;
             } else {
-                d.p = P(lib_, "swiglu_prep", x16c(), x16k("swiglu_prep"));
+                d.p = P(lib_, "swiglu_prep", x16c({}, xh_mask), x16k("swiglu_prep", xh_mask));
                 d.args = {mtl::Arg::B(gsh_), mtl::Arg::B(ush_), mtl::Arg::B(XH_.b), mtl::Arg::V(ga)};
                 d.grid[0] = NFF / 16;
                 d.grid[1] = ntok;
@@ -2180,10 +2331,10 @@ void Window::layer(std::vector<mtl::Dispatch>& ds, int l, int ntok, int64_t pos0
         r.args = {mtl::Arg::B(logits_), mtl::Arg::B(ids_), mtl::Arg::B(wts_), mtl::Arg::B(plan_), mtl::Arg::V(a)};
         r.tg[0] = 512;
         push(ds, r);
-        if (!sh_after_cut) {
+        if (!sh_after_cut && !fuse_shexp) {
             GlueArgs ga{NFF, MAXT, N, TOPK};
             mtl::Dispatch d;
-            d.p = P(lib_, "swiglu_prep", x16c(), x16k("swiglu_prep"));
+            d.p = P(lib_, "swiglu_prep", x16c({}, xh_mask), x16k("swiglu_prep", xh_mask));
             d.args = {mtl::Arg::B(gsh_), mtl::Arg::B(ush_), mtl::Arg::B(XH_.b), mtl::Arg::V(ga)};
             d.grid[0] = NFF / 16;
             d.grid[1] = ntok;
@@ -2199,10 +2350,17 @@ void Window::layer(std::vector<mtl::Dispatch>& ds, int l, int ntok, int64_t pos0
         const mtl::Buffer& EW = stream_ ? st_->chunk(0) : W_;
         // function constant 23 (QUANT_CTAB): the i-quant grids from constant memory, no threadgroup copy (same values)
         const bool ct = metal_ctab();
+        const bool mopt = m16 && metal_moe_opt();
         mtl::Constants ac = stream_ ? mtl::Constants().b(20, true) : mtl::Constants();
         ac.b(23, ct);
-        const std::string ak = std::string(stream_ ? "#arena" : "") + (ct ? "#ct" : "");
-        g.p = m16_q2 ? P(lib_, gun, {}, gun) : P(lib_, gun, ac, gun + ak);
+        mtl::Constants ac_gu = ac, ac_dn = ac;
+        if (mopt) {
+            ac_gu.b(27, true).b(28, true);
+            ac_dn.b(28, true);
+        }
+        const std::string ak_gu = std::string(stream_ ? "#arena" : "") + (ct ? "#ct" : "") + (mopt ? "#mo" : "");
+        const std::string ak_dn = std::string(stream_ ? "#arena" : "") + (ct ? "#ct" : "") + (mopt ? "#mo" : "");
+        g.p = (m16_q2 && !mopt) ? P(lib_, gun, {}, gun) : P(lib_, gun, ac_gu, gun + ak_gu);
         const bool hg = had_gu(l), hd = had_dn(l);
         if (hg) had_rows(ds, lib_, "d:", XF_.b, 0, XR_, 0, ntok, N, hsx_.handle ? &hsx_ : nullptr, false);   // before the host's turn
         g.args = {mtl::Arg::B(EW, ebase), hg ? mtl::Arg::B(XR_) : mtl::Arg::B(XF_.b, XF_.plane_bytes() * xkind(tg_.type)), mtl::Arg::B(h_),
@@ -2218,7 +2376,7 @@ void Window::layer(std::vector<mtl::Dispatch>& ds, int l, int ntok, int64_t pos0
         g.indirect = &plan_;
         g.ind_off = P_IGU * 4;
         mtl::Dispatch dd;
-        dd.p = m16_q2 ? P(lib_, dnn, {}, dnn) : P(lib_, dnn, ac, dnn + ak);
+        dd.p = (m16_q2 && !mopt) ? P(lib_, dnn, {}, dnn) : P(lib_, dnn, ac_dn, dnn + ak_dn);
         dd.args = {mtl::Arg::B(EW, ebase), mtl::Arg::B(h_), mtl::Arg::B(ye_), mtl::Arg::B(plan_), mtl::Arg::V(a), mtl::Arg::B(h_)};
         if (m16) dd.args = {mtl::Arg::B(EW, ebase), mtl::Arg::B(h16_), mtl::Arg::B(ye_), mtl::Arg::B(plan_), mtl::Arg::V(a)};
         if (stream_)
@@ -2237,23 +2395,29 @@ void Window::layer(std::vector<mtl::Dispatch>& ds, int l, int ntok, int64_t pos0
             if (cut_l_) cut_l_->push_back(l);
             cut_role_->push_back(1);
             nb_ = false;
-            gemv(ds, T(b + "ffn_gate_shexp.weight"), XF_, gsh_, NFF, ntok);
-            nb_ = true;
-            gemv(ds, T(b + "ffn_up_shexp.weight"), XF_, ush_, NFF, ntok);
-            nb_ = true;
-            gemv(ds, T(b + "ffn_gate_inp_shexp.weight"), XF_, sg_, 1, ntok);
-            loop_lora(ds, l, kShGate, XF_.b, N, gsh_, 0, NFF, ntok);
-            loop_lora(ds, l, kShUp, XF_.b, N, ush_, 0, NFF, ntok);
-            {
-                GlueArgs ga{NFF, MAXT, N, TOPK};
-                mtl::Dispatch d;
-                d.p = P(lib_, "swiglu_prep", x16c(), x16k("swiglu_prep"));
-                d.args = {mtl::Arg::B(gsh_), mtl::Arg::B(ush_), mtl::Arg::B(XH_.b), mtl::Arg::V(ga)};
-                d.grid[0] = NFF / 16;
-                d.grid[1] = ntok;
-                d.tg[0] = 16;
-                nb_ = false;
-                push(ds, d);
+            if (fuse_shexp) {
+                push_shexp_fused();
+                nb_ = true;
+                gemv(ds, T(b + "ffn_gate_inp_shexp.weight"), XF_, sg_, 1, ntok);
+            } else {
+                gemv(ds, t_shg, XF_, gsh_, NFF, ntok);
+                nb_ = true;
+                gemv(ds, t_shu, XF_, ush_, NFF, ntok);
+                nb_ = true;
+                gemv(ds, T(b + "ffn_gate_inp_shexp.weight"), XF_, sg_, 1, ntok);
+                loop_lora(ds, l, kShGate, XF_.b, N, gsh_, 0, NFF, ntok);
+                loop_lora(ds, l, kShUp, XF_.b, N, ush_, 0, NFF, ntok);
+                {
+                    GlueArgs ga{NFF, MAXT, N, TOPK};
+                    mtl::Dispatch d;
+                    d.p = P(lib_, "swiglu_prep", x16c({}, xh_mask), x16k("swiglu_prep", xh_mask));
+                    d.args = {mtl::Arg::B(gsh_), mtl::Arg::B(ush_), mtl::Arg::B(XH_.b), mtl::Arg::V(ga)};
+                    d.grid[0] = NFF / 16;
+                    d.grid[1] = ntok;
+                    d.tg[0] = 16;
+                    nb_ = false;
+                    push(ds, d);
+                }
             }
             nb_ = false;
             gemv(ds, T(b + "ffn_down_shexp.weight"), XH_, ysh_, N, ntok);
@@ -2447,6 +2611,14 @@ bool Window::run(int Tn, const int32_t* tokens, int64_t pos0, bool head, int32_t
     if (hit != wcache_.end()) {
         // the same window shape: only the positions change (QSA's cells, the score grid)
         Cached& c = hit->second;
+        if (!c.flat.empty()) {
+            for (const auto& [fi, ai, kind] : c.flat_qsa) {
+                mtl::FlatDispatch& fd = c.flat[(size_t) fi];
+                QsaArgs a{(uint32_t) pos0, 0, (uint32_t) max_cells_, (uint32_t) (kind == 1 ? MAXT : Tn), eps_};
+                std::memcpy(fd.args[(size_t) ai].val, &a, sizeof a);
+                if (kind == 2) fd.grid[0] = (uint32_t) (((pos0 + Tn) / 4 + 1 + 7) / 8);
+            }
+        }
         for (const auto& [i, kind] : c.qsa) {
             mtl::Dispatch& d = c.ds[(size_t) i];
             QsaArgs a{(uint32_t) pos0, 0, (uint32_t) max_cells_, (uint32_t) (kind == 1 ? MAXT : Tn), eps_};
@@ -2557,7 +2729,10 @@ bool Window::run(int Tn, const int32_t* tokens, int64_t pos0, bool head, int32_t
     }
     loop_layers(ds, Tn, pos0);   // layers 1..NL-1 (the looped core visited T times when --loop-adapter)
     // ---- the final mixer and the head
-    gr_read(ds, "output_hc", !r_live_, XA_, true, Tn);
+    const uint32_t head_mask = (metal_xprep_opt() && !rot_ && !sx_on_ && !rows_ && f16_enc_)
+                                   ? (head ? gemv_xmask(T("output.weight"), N, Tn) : 0u)
+                                   : 0xFFu;
+    gr_read(ds, "output_hc", !r_live_, XA_, true, Tn, head_mask);
     r_live_ = false;
     if (head) gemv(ds, T("output.weight"), XA_, lm_, (size_t) n_vocab_, Tn);
     if (head) {
@@ -2582,6 +2757,7 @@ bool Window::run(int Tn, const int32_t* tokens, int64_t pos0, bool head, int32_t
     cut_role_ = nullptr;
     cut_l_ = nullptr;
     seg_T_ = Tn;
+    if (cw.cuts.empty() && metal_flat()) build_flat(cw);
     const double r0 = now_ms();
     last_gpu_ms_ = 1000.0 * run_ds(cw);
     tp_rg_ = now_ms() - r0;
@@ -2640,8 +2816,55 @@ bool Window::finish_rows(int Tn, const int32_t* tokens, int32_t* out, double t0)
     return true;
 }
 
+void Window::build_flat(Cached& c) {
+    c.flat.clear();
+    c.flat_qsa.clear();
+    c.flat.reserve(c.ds.size());
+    for (const auto& d : c.ds) {
+        if (d.args.size() > mtl::FlatDispatch::kMaxArgs) {
+            c.flat.clear();
+            c.flat_qsa.clear();
+            return;
+        }
+        mtl::require_fit(d, "flat-build");
+        mtl::FlatDispatch fd;
+        fd.p = d.p;
+        fd.grid[0] = d.grid[0]; fd.grid[1] = d.grid[1]; fd.grid[2] = d.grid[2];
+        fd.tg[0] = d.tg[0]; fd.tg[1] = d.tg[1]; fd.tg[2] = d.tg[2];
+        fd.tg_mem = d.tg_mem;
+        fd.indirect = d.indirect;
+        fd.ind_off = d.ind_off;
+        fd.barrier = d.barrier;
+        for (const auto& a : d.args) {
+            if (!a.buf && a.bytes.size() > sizeof(mtl::FlatArg::val)) {
+                c.flat.clear();
+                c.flat_qsa.clear();
+                return;
+            }
+            fd.push_arg(mtl::FlatArg::from_arg(a));
+        }
+        c.flat.push_back(fd);
+    }
+    c.flat_qsa.reserve(c.qsa.size());
+    for (const auto& [idx, kind] : c.qsa) {
+        const mtl::Dispatch& d = c.ds[(size_t) idx];
+        int ai = -1;
+        for (int j = 0; j < (int) d.args.size(); ++j)
+            if (!d.args[(size_t) j].bytes.empty()) ai = j;
+        if (ai < 0) {
+            c.flat.clear();
+            c.flat_qsa.clear();
+            return;
+        }
+        c.flat_qsa.emplace_back(idx, ai, kind);
+    }
+}
+
 double Window::run_ds(Cached& c) {
-    if (c.cuts.empty()) return cx_->run_graph(c.ds);
+    if (c.cuts.empty()) {
+        if (!c.flat.empty()) return cx_->run_graph_flat(c.flat.data(), c.flat.size());
+        return cx_->run_graph(c.ds);
+    }
     run_cut_l_ = c.cut_l.empty() ? nullptr : &c.cut_l;
     run_cut_role_ = c.cut_role.empty() ? nullptr : &c.cut_role;
     const double r = c.waits.empty()
@@ -2979,6 +3202,15 @@ void Window::stepprof(const std::vector<mtl::Dispatch>& ds_in, int Tn, Cached* s
         else if (c.rfind("ple_", 0) == 0) part = "ple";
         else if (c.rfind("argmax", 0) == 0) part = "lm head (argmax)";
         else if (c.rfind("swiglu_prep", 0) == 0) part = "shared";
+        else if (c.rfind("shexp_gu_swiglu", 0) == 0) {
+            part = "shared";
+            if (d.args.size() > 3 && d.args[3].bytes.size() >= 16) {
+                uint64_t offs[2];
+                std::memcpy(offs, d.args[3].bytes.data(), 16);
+                if (wt.count(offs[0])) wb += (double) wt[offs[0]]->bytes;
+                if (wt.count(offs[1])) wb += (double) wt[offs[1]]->bytes;
+            }
+        }
         else if (c.rfind("xprep", 0) == 0) part = "xprep";
         else if (c.rfind("gemv", 0) == 0 && t0) {
             wb = tsize(0);
