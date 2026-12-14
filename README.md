@@ -156,7 +156,7 @@ All new Metal kernels are verified against **double-precision (`fp64`) CPU refer
 Every version tag (`v*`) publishes a standalone `macos-arm64-metal4` archive on [GitHub Releases](https://github.com/RiccardoTOTI/strata-metal/releases) (includes `bin/strata`, relocatable `bin/metal/` MSL kernels & quant header, presets, and SHA-256):
 
 ```bash
-VERSION=v0.2.29-metal.1
+VERSION=v0.2.30-metal.1
 curl -fL "https://github.com/RiccardoTOTI/strata-metal/releases/download/${VERSION}/strata-metal-${VERSION}-macos-arm64-metal4.tar.gz" -o strata-metal.tar.gz
 tar -xzf strata-metal.tar.gz
 cd "strata-metal-${VERSION}-macos-arm64-metal4"
