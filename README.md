@@ -70,6 +70,11 @@ Every kernel-level optimization is **opt-in via environment variables**, keeping
 12. **Apple8 / M1–M2 Compatibility Guards & 32 GB+ Zero-Cut Auto-Sizing ([#1](https://github.com/RiccardoTOTI/strata-metal/issues/1))**
    - Automatically downgrades `STRATA_METAL_HC_MMA=2` and `STRATA_METAL_DENSE_MMA=2` (FP32 tiles) to mode `1` (FP16 tiles, FP32 accumulation) and disables `STRATA_METAL_SPLIT_MOE` on Apple8/older GPUs (`!has_family_apple(9)`, M1/M2), preventing `#879` non-finite logits while keeping M3/M4/M5 byte-identical.
    - Sizes the default `T=1` expert arena to `12.8 GB` on 32 GB+ Macs in `presets/qwen4-gsq-iq3xxs-metal/render_config.py` so all `10,240/10,240` experts fit resident (`40/40` Zero-Cut, `0` cuts, `STRATA_METAL_FLAT=1`).
+13. **M4-Calibrated Phase 4c/4d Kernels, `Cut-2` Bypass, Bit-Exact Split QSA Top-K & Cache Reliability (`v0.2.31-metal.1`, [#3](https://github.com/RiccardoTOTI/strata-metal/pull/3))**
+   - **Small-window Q8 HC (`gr_down_q8_4_2_r2` + `gr_up_q8_l1`, `STRATA_METAL_HC_FAST`):** beats `HC_MMA=2` across `N=2..5` (`-13%..-31.5%`, up to `292 GB/s`), crossing over to `HC_MMA` at `N>=6` (`-24.3%` at `N=8`). Pure FP32 scalar (safe on Apple8).
+   - **SROA `gemv16` unroll (`NTOK <= 4 || NR == 1`) + `BF16` on `gemv16` + M4 20-core `plan_gemv` calibration:** keeps `IQ4_XS`/`Q4_K`/`Q5_K` on `mma16`, moves `Q8_0 shexp_d` to `gemv16` and `Q6_K 4096→2048` to `mma16`; opt-in `STRATA_METAL_ROUTER_BF16=1` (default OFF on 24 GB Macs to save `40 MiB` VRAM and keep exact F32 router logits).
+   - **`Cut-2` zero-miss sync bypass (`STRATA_METAL_CUT_SKIP`, default ON):** pre-signals `ev_cpu` past Cut 2 on zero-miss Split-MoE layers (`-27.6%` host cuts in Balanced `9.5 GB`).
+   - **Bit-exact Split QSA Top-K & auto-gated `qsa_score_t` (`#9670`) + cache/watchdog fixes (`#9668`, `#9703`, `#9663`):** `-19.5%` prompt top-k (`523K`), `-16%..-42%` decode top-k (`T=1..4`), `-23%` decode `qsa_score_t` (`T=2`), transactional `ConversationCache::put()`, spill settle wait in `evict_for_ram()`, and bounded prompt watchdog `progress_allow(30 + T/8)`.
 
 ---
 
@@ -128,6 +133,19 @@ Measured by **[@leoperleo](https://github.com/leoperleo)** ([#1](https://github.
 
 > Zero `#879` non-finite errors, zero swap growth across `0K → 128K`, flat `~15.1–15.4 GB` RSS, and `GR_Q8=1 GR_MMA=2 ./build-q4-metal/gr_parity` **ALL PASS** on M2 Pro.
 
+### 5. `v0.2.31-metal.1` Interleaved Same-Day A/B — Apple M4 Pro 24 GB (20-Core GPU, macOS 27.2.1)
+
+Measured back-to-back with `bench/repro_metal.py` (`DFlash 2 --spec 8 --draft-conf 0.35`, `STRATA_METAL_PROFILE=1`) and `qsa_select_bench --f16`:
+
+| Workload | `v0.2.30-metal.1` | `v0.2.31-metal.1` ([#3](https://github.com/RiccardoTOTI/strata-metal/pull/3)) | Delta |
+|:---|---:|---:|---:|
+| **0K Resident (`12.7 GB`, `0` cuts)** | `156.8 tok/s` (`T8 GPU 35.66 ms`) | **`163.0 tok/s`** (`T8 GPU 34.71 ms`) | **`+4.0%`** (`-0.95 ms` GPU) |
+| **0K Balanced (`9.5 GB`, Split-MoE)** | `130.7 tok/s` (`8,040 cuts/100w`) | **`139.5 tok/s`** (`5,817 cuts/100w`) | **`+6.7%`** (`-27.6%` cuts) |
+| **32K Resident (`12.7 GB`) Decode** | `83.3 / 77.9 tok/s` (`3/3 NIAH`) | **`88.2 / 89.6 tok/s`** (`3/3 NIAH`) | **`+10.3%`** mean decode |
+| **523K Prompt QSA Top-K (`--f16`)** | `24.36 ms` | **`19.62 ms`** | **`-19.5%`** (bitwise) |
+| **523K Decode QSA Top-K (`T=1..4`)** | `0.151 ms` | **`0.087..0.129 ms`** | **`-16%` .. `-42%`** (bitwise) |
+| **523K Decode QSA Score (`T=2`)** | `0.397 ms` | **`0.306 ms`** | **`-23%`** (bitwise) |
+
 ---
 
 ## Quality & Numerical Parity
@@ -156,7 +174,7 @@ All new Metal kernels are verified against **double-precision (`fp64`) CPU refer
 Every version tag (`v*`) publishes a standalone `macos-arm64-metal4` archive on [GitHub Releases](https://github.com/RiccardoTOTI/strata-metal/releases) (includes `bin/strata`, relocatable `bin/metal/` MSL kernels & quant header, presets, and SHA-256):
 
 ```bash
-VERSION=v0.2.30-metal.1
+VERSION=v0.2.31-metal.1
 curl -fL "https://github.com/RiccardoTOTI/strata-metal/releases/download/${VERSION}/strata-metal-${VERSION}-macos-arm64-metal4.tar.gz" -o strata-metal.tar.gz
 tar -xzf strata-metal.tar.gz
 cd "strata-metal-${VERSION}-macos-arm64-metal4"
