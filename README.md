@@ -16,11 +16,12 @@
 </p>
 
 <p align="center">
+  <a href="#benchmarks-apple-m4-pro-24-gb-qwen4-35b-a3b-gsq-rco-iq3_xxs"><img alt="Supported M4 Pro 24 GB" src="https://img.shields.io/badge/supported-M4_Pro_24_GB-10B981?logo=apple&logoColor=white" /></a>
+  <a href="#4-community-benchmarks--apple-m2-pro-32-gb-200-gbs"><img alt="Supported M2 Pro 32 GB" src="https://img.shields.io/badge/supported-M2_Pro_32_GB-10B981?logo=apple&logoColor=white" /></a>
   <a href="#benchmarks-apple-m4-pro-24-gb-qwen4-35b-a3b-gsq-rco-iq3_xxs"><img alt="Model Qwen4-35B-A3B GSQ-RCO" src="https://img.shields.io/badge/model-Qwen4--35B--A3B_GSQ--RCO-7C3AED" /></a>
-  <a href="#benchmarks-apple-m4-pro-24-gb-qwen4-35b-a3b-gsq-rco-iq3_xxs"><img alt="Decode 135+ tok/s Lossless" src="https://img.shields.io/badge/decode-135%2B_tok%2Fs_%C2%B7_Lossless-10B981" /></a>
-  <a href="#what-this-fork-adds-over-qoder3strata"><img alt="Context 512K MFlashKV" src="https://img.shields.io/badge/context-512K_%C2%B7_MFlashKV-0EA5E9" /></a>
-  <a href="#what-this-fork-adds-over-qoder3strata"><img alt="Zero-Cut Flat Dispatch" src="https://img.shields.io/badge/cuts-0_%C2%B7_Flat_Dispatch-14B8A6" /></a>
-  <img alt="RAM 24 GB Unified" src="https://img.shields.io/badge/RAM-24_GB_Unified-6366F1" />
+  <a href="#benchmarks-apple-m4-pro-24-gb-qwen4-35b-a3b-gsq-rco-iq3_xxs"><img alt="Decode 163 tok/s Lossless" src="https://img.shields.io/badge/decode-163_tok%2Fs_%C2%B7_Lossless-0EA5E9" /></a>
+  <a href="#quality--numerical-parity"><img alt="Context 512K MFlashKV" src="https://img.shields.io/badge/context-512K_%C2%B7_MFlashKV-14B8A6" /></a>
+  <a href="#quality--numerical-parity"><img alt="Zero-Cut Flat Dispatch" src="https://img.shields.io/badge/cuts-0_%C2%B7_Flat_Dispatch-6366F1" /></a>
   <a href="https://github.com/RiccardoTOTI/QwenSpark"><img alt="Companion UI QwenSpark" src="https://img.shields.io/badge/menu_bar_UI-QwenSpark-EC4899" /></a>
 </p>
 
@@ -28,53 +29,7 @@
 
 Forked from **[qoder3/Strata](https://github.com/qoder3/Strata)** (itself an Apple Silicon Metal 4 fork of **[Niko1221/Strata](https://github.com/Niko1221/Strata)**; MIT License, upstream README preserved in [README.upstream.md](README.upstream.md), full credits in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)).
 
-> **Requirements:** Apple Silicon (`arm64`), **macOS 26+ (Metal 4)**, 24 GB+ Unified Memory (flagship measurements on **Apple M4 Pro 24 GB**, `273 GB/s` peak bandwidth, `Qwen4-35B-A3B GSQ-RCO-IQ3_XXS` + `DFlash 2 --spec 8`).
-
----
-
-## What This Fork Adds (over [`qoder3/Strata`](https://github.com/qoder3/Strata))
-
-Every kernel-level optimization is **opt-in via environment variables**, keeping the default path byte-identical to upstream unless enabled.
-
-1. **Zero-Cut Fast Path for Resident Expert Classes (`STRATA_METAL_ZERO_CUT`, default on when resident)**
-   - Marks any arena size class whose unmasked experts fit 100% in wired RAM as permanently resident (`pinned_cls_` in `ExpertStream::make_arena()`).
-   - Skips Split-MoE host synchronization cuts, empty `plan_b_` dispatches, and next-layer predictor GEMVs on pinned layers (`40/40` layers at `12.7 GB` lossless or `10.6 GB` REAP-16.5%). Disable with `STRATA_METAL_ZERO_CUT=0`.
-2. **MFlashKV Hot-Pool Zero-Cut (`STRATA_METAL_KV_HOT_NOCUT=1`, opt-in)**
-   - Tracks an `O(1)` contiguous identity invariant (`max_contig_blk >= n_blks`) inside `MFlashKv` proving `physical_slot == logical_cell` for every active cell while context stays inside the hot RAM pool (`pos0 + ntok <= hot_cells`, e.g. `65,536` tokens) with zero evictions.
-   - Eliminates all 10 QSA role-3 host cuts so the full 40-layer window runs in **0 cuts / 1 single Metal command buffer (`run_graph`)** (`resolve = 0.0 ms`), automatically falling back to segmented `resolve_qids` cuts if context overflows to NVMe SSD.
-3. **`simdgroup_matrix` Q8_0 Hyper-Connection Kernels (`STRATA_METAL_HC_MMA=1|2|3`, opt-in)**
-   - Replaces scalar `gr_down_q8` (`ntok >= 3`) and `gr_up_q8` (`ntok >= 2`) in `engine/metal/kernels/gr.metal` with split-K 8×8 `simdgroup_matrix` kernels (`simdgroup_float8x8` FP32 accumulation, zero threadgroup barriers inside `gr_down`'s K-loop, threadgroup-staged `lo_tg` in `gr_up`).
-   - Modes: `1` = FP16 tiles / FP32 accum (`KS=8`), `2` = FP32 tiles / FP32 accum (`KS=8`, near-FP32 parity), `3` = FP16 tiles (`KS=4`).
-   - Isolated `gr_parity --bench --ntok 8` on M4 Pro: `158.61 us` (`53.7 GB/s`) → **`48.99 us` (`173.9 GB/s`, `3.23×`)** in FP32 and **`44.62 us` (`191.0 GB/s`, `3.55×`)** in FP16.
-4. **Staged Dense `simdgroup_matrix` GEMV & M4 Tile Tuning (`STRATA_METAL_DENSE_MMA=1|2|3`, opt-in)**
-   - Adds bank-conflict-free `gemv_mma16` (FP16 tiles, FP32 accum) and `gemv_mma32` (FP32 tiles, FP32 accum) in `engine/metal/kernels/mma.metal` with threadgroup-staged activations (`XSTRIDE = 136/132`) and vectorized `vec<T, 4>` 4-lanes-per-row decoders for `F32`, `BF16`, `Q8_0`, `IQ4_XS`, `Q4_K`, `Q5_K`, and `Q6_K`.
-   - Dispatched on wide `T >= 6` projections (`+38%` to `+54%` on `gdn_qkv`, `+40%` on `shexp_down`, `+21%` on `Q6_K` LM head in `mma_parity --fast`), paired with M4-tuned `gemv16` `(L, R)` tiles (`L = 1, 2, 4, 8`) for `T = 3..5` (`+11%` to `+53%`).
-   - Modes: `1` = `gemv_mma16` + M4 `gemv16` tiles, `2` = `gemv_mma32` + M4 tiles, `3` = M4 tiles only.
-5. **FP16 Routed IQ MoE Experts with Arena Streaming (`STRATA_METAL_MOE_F16=1`, opt-in, requires `STRATA_METAL_F16=1`)**
-   - Extends `moe_gu16` and `moe_down16` (`engine/metal/kernels/moe.metal`) with `kArena` (`smap`, `W1..W3`) and `QUANT_CTAB` support across all six GSQ-RCO IQ formats (`IQ3_S`, `IQ3_XXS`, `IQ2_S`, `IQ2_XS`, `IQ2_XXS`, `IQ1_M`), using `8,2,4` down tiles.
-   - Uses $2^{-4}$-prescaled `Dec16` integer grid decoders (`engine/metal/kernels/units.metal`, multiplying the float block scale by `16.0f`) so `|q| <= 1.0`, adding `16×` FP16 accumulation headroom against SwiGLU outliers in `moe_down16`.
-6. **FP16 MoE Fast Path & Branchless Sign Decode (`STRATA_METAL_MOE_OPT`, default ON; `=0` to disable)**
-   - Adds `MOE_H16_ONLY` (`fc 27`, skips dead FP32 `h` write in `moe_gu16`) and `MOE_NE8` (`fc 28`, processes `ne = 5..8` in a single weight pass for `NR <= 2` in `moe_gu16`/`moe_down16`), vectorized branchless `put_signed4h` (`half4` IEEE-754 sign-bit XOR), and guards the startup threadgroup barrier on `!ctab`.
-7. **Consumer-Driven Activation Plane Masking (`STRATA_METAL_XPREP_OPT`, default ON; `=0` to disable)**
-   - Computes an exact per-producer bitmask (`XPREP_MASK`, `fc 29`) across `gr.metal`, `gdn.metal`, `qsa.metal`, `glue.metal`, and `quant.metal` from `plan_gemv` / `gemv_xmask`, eliminating dead prescaled float/half planes and unused `S16` reductions.
-8. **2×1 Multi-Tile `Q6_K` LM-Head MMA & Fused Shared-Expert SwiGLU (`STRATA_METAL_DENSE_OPT`, default `1`; `=0` to disable)**
-   - Dispatches `gemv_mma16_2r_14_2` (`16 rows/simdgroup`, `SG=2`, `ct` aliased onto `wt` TG memory) for `Q6_K` `lm_head` (**`2.940 → 2.597 ms`**, **`141.9 → 160.7 GB/s`**, **`+13.3%`** on M4 Pro).
-   - Fuses `ffn_gate_shexp` + `ffn_up_shexp` + `swiglu_prep` (`Q8_0`) into one barrier-free SIMT kernel (`shexp_gu_swiglu_q8_f16<16, 4>`), eliminating **80 dispatches** (`959 → 879`) and 40 global barriers with **0 B extra RAM**.
-9. **Flat Graph Dispatch & Persistent `MTLBinaryArchive` Pipeline Cache (`STRATA_METAL_FLAT` & `STRATA_METAL_CACHE`, default ON; `=0` to disable)**
-   - Flattens zero-cut decode graphs into `FlatDispatch` arrays (`val[128]`, `kMaxArgs=24`) with PSO + buffer/offset binding deduplication and `O(1)` QSA `pos0` patching (`run_graph_flat`).
-   - Persists compiled Metal pipelines in `~/Library/Caches/strata-metal` keyed by SHA-256 of `(GPU, macOS version, mathMode, full MSL source)` with atomic `.tmp`→`rename` flush and automatic recovery on corrupt/stale archives (`-2s` warm startup).
-10. **Streaming Profiling & Bandwidth Budget (`STRATA_METAL_PROFILE=1`, `STRATA_METAL_STEPPROF=T`)**
-   - Adds `seg_timing` / `seg_filler` counters to `Window::print_prof()` and unlocks safe streaming `stepprof` (non-mutating `GdnArgs.commit = 0`, `R_` save/restore, `run_ds` vs. `run_graph` cut overhead comparison, and per-stage `GB/s` / `GB/tok` budget).
-11. **Verification Hygiene Fix (`scripts/verify_metal.sh`)**
-   - Excludes `scripts/verify_metal.sh` itself from its own macOS home-path hygiene grep so `./scripts/verify_metal.sh` passes all 5/5 checks cleanly.
-12. **Apple8 / M1–M2 Compatibility Guards & 32 GB+ Zero-Cut Auto-Sizing ([#1](https://github.com/RiccardoTOTI/strata-metal/issues/1))**
-   - Automatically downgrades `STRATA_METAL_HC_MMA=2` and `STRATA_METAL_DENSE_MMA=2` (FP32 tiles) to mode `1` (FP16 tiles, FP32 accumulation) and disables `STRATA_METAL_SPLIT_MOE` on Apple8/older GPUs (`!has_family_apple(9)`, M1/M2), preventing `#879` non-finite logits while keeping M3/M4/M5 byte-identical.
-   - Sizes the default `T=1` expert arena to `12.8 GB` on 32 GB+ Macs in `presets/qwen4-gsq-iq3xxs-metal/render_config.py` so all `10,240/10,240` experts fit resident (`40/40` Zero-Cut, `0` cuts, `STRATA_METAL_FLAT=1`).
-13. **M4-Calibrated Phase 4c/4d Kernels, `Cut-2` Bypass, Bit-Exact Split QSA Top-K & Cache Reliability (`v0.2.31-metal.1`, [#3](https://github.com/RiccardoTOTI/strata-metal/pull/3))**
-   - **Small-window Q8 HC (`gr_down_q8_4_2_r2` + `gr_up_q8_l1`, `STRATA_METAL_HC_FAST`):** beats `HC_MMA=2` across `N=2..5` (`-13%..-31.5%`, up to `292 GB/s`), crossing over to `HC_MMA` at `N>=6` (`-24.3%` at `N=8`). Pure FP32 scalar (safe on Apple8).
-   - **SROA `gemv16` unroll (`NTOK <= 4 || NR == 1`) + `BF16` on `gemv16` + M4 20-core `plan_gemv` calibration:** keeps `IQ4_XS`/`Q4_K`/`Q5_K` on `mma16`, moves `Q8_0 shexp_d` to `gemv16` and `Q6_K 4096→2048` to `mma16`; opt-in `STRATA_METAL_ROUTER_BF16=1` (default OFF on 24 GB Macs to save `40 MiB` VRAM and keep exact F32 router logits).
-   - **`Cut-2` zero-miss sync bypass (`STRATA_METAL_CUT_SKIP`, default ON):** pre-signals `ev_cpu` past Cut 2 on zero-miss Split-MoE layers (`-27.6%` host cuts in Balanced `9.5 GB`).
-   - **Bit-exact Split QSA Top-K & auto-gated `qsa_score_t` (`#9670`) + cache/watchdog fixes (`#9668`, `#9703`, `#9663`):** `-19.5%` prompt top-k (`523K`), `-16%..-42%` decode top-k (`T=1..4`), `-23%` decode `qsa_score_t` (`T=2`), transactional `ConversationCache::put()`, spill settle wait in `evict_for_ram()`, and bounded prompt watchdog `progress_allow(30 + T/8)`.
+> **Requirements:** Apple Silicon (`arm64`), **macOS 26+ (Metal 4)**, 24 GB+ Unified Memory. Verified on **Apple M4 Pro 24 GB** (`273 GB/s`) and **Apple M2 Pro 32 GB** (`200 GB/s`) with `Qwen4-35B-A3B GSQ-RCO-IQ3_XXS` + `DFlash 2 --spec 8`.
 
 ---
 
