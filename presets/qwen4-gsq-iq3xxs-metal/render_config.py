@@ -238,7 +238,7 @@ def main() -> int:
         "STRATA_METAL_PROMPT_CHUNK": str(prompt_chunk),
         "STRATA_METAL_GDN_SCANF": "1",
         "STRATA_CACHE_MESSAGE_BOUNDARY": "1",
-        "STRATA_METAL_HC_MMA": "0" if is_pre_m3 else "2",
+        "STRATA_METAL_HC_MMA": "1" if is_pre_m3 else "2",
         "STRATA_METAL_DENSE_MMA": "1",
         "STRATA_METAL_MOE_F16": "1",
         "STRATA_METAL_MOE_OPT": "1",

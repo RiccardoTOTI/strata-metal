@@ -1654,7 +1654,20 @@ Window::GemvPlan Window::plan_gemv(const gguf::Tensor& t, int x_n, int ntok) con
     const int n_in = (int) t.shape[0], n_out = t.shape.size() > 1 ? (int) t.shape[1] : 1;
     const int ty = t.type;
     // Opt-in dense MMA + M4 tile tuning (STRATA_METAL_DENSE_MMA: 0=off, 1=mma16+tiles, 2=mma32+tiles, 3=tiles only)
-    static const int dmma = [] { const char* e = std::getenv("STRATA_METAL_DENSE_MMA"); return e ? std::atoi(e) : 0; }();
+    static const int dmma = [this] {
+        const char* e = std::getenv("STRATA_METAL_DENSE_MMA");
+        int v = e ? std::atoi(e) : 0;
+        if (v == 2 && !cx_->has_family_apple(9)) {
+            const char* force = std::getenv("STRATA_METAL_DENSE_MMA_FORCE");
+            if (!(force && *force && std::atoi(force) != 0)) {
+                std::fprintf(stderr,
+                             "strata metal: Apple8/older GPU (%s): downgrading DENSE_MMA=2 (f32 tiles) -> 1 (f16 tiles, f32 accum) (issue #1; set STRATA_METAL_DENSE_MMA_FORCE=1 to override)\n",
+                             cx_->device_name().c_str());
+                v = 1;
+            }
+        }
+        return v;
+    }();
     pl.dmma = dmma;
     if ((dmma == 1 || dmma == 2) && x_n == n_in && (n_in % 128 == 0) && ntok >= 6 && ntok <= MAXT) {
         pl.use_mma =
@@ -1832,9 +1845,9 @@ void Window::gr_read(std::vector<mtl::Dispatch>& ds, const std::string& pre, boo
             const char* force = std::getenv("STRATA_METAL_HC_MMA_FORCE");
             if (!(force && *force && std::atoi(force) != 0)) {
                 std::fprintf(stderr,
-                             "strata metal: Apple8/older GPU (%s): disabling HC_MMA=2 (issue #1; set STRATA_METAL_HC_MMA_FORCE=1 to override)\n",
+                             "strata metal: Apple8/older GPU (%s): downgrading HC_MMA=2 (f32 tiles) -> 1 (f16 tiles, f32 accum) (issue #1; set STRATA_METAL_HC_MMA_FORCE=1 to override)\n",
                              cx_->device_name().c_str());
-                v = 0;
+                v = 1;
             }
         }
         return v;
@@ -3033,11 +3046,15 @@ bool Window::stream_arena(std::string& err) {
     }
     {
         const int n_zc = st_ ? st_->pinned_resident_layers() : 0;
-        const int dmma = [] { const char* e = std::getenv("STRATA_METAL_DENSE_MMA"); return e ? std::atoi(e) : 0; }();
+        int dmma = [] { const char* e = std::getenv("STRATA_METAL_DENSE_MMA"); return e ? std::atoi(e) : 0; }();
+        if (dmma == 2 && !cx_->has_family_apple(9)) {
+            const char* force = std::getenv("STRATA_METAL_DENSE_MMA_FORCE");
+            if (!(force && *force && std::atoi(force) != 0)) dmma = 1;
+        }
         int hcmma = [] { const char* e = std::getenv("STRATA_METAL_HC_MMA"); return e ? std::atoi(e) : 0; }();
         if (hcmma == 2 && !cx_->has_family_apple(9)) {
             const char* force = std::getenv("STRATA_METAL_HC_MMA_FORCE");
-            if (!(force && *force && std::atoi(force) != 0)) hcmma = 0;
+            if (!(force && *force && std::atoi(force) != 0)) hcmma = 1;
         }
         const bool kvnocut = std::getenv("STRATA_METAL_KV_HOT_NOCUT") && std::atoi(std::getenv("STRATA_METAL_KV_HOT_NOCUT")) != 0;
         std::fprintf(stderr, "strata metal stream: Split-MoE overlap %s, Zero-Cut %d/%d layers, adaptive tail-skip %.3f (min_res=%.2f)%s%s%s%s%s\n",
@@ -3045,7 +3062,7 @@ bool Window::stream_arena(std::string& err) {
                      metal_f16() ? ", F16 dense GEMV ON" : "",
                      metal_moe_f16() ? ", MoE F16 ON" : "",
                      dmma ? ", Dense MMA ON" : "",
-                     hcmma ? ", HC MMA ON" : "",
+                     hcmma ? (hcmma == 2 ? ", HC MMA(f32) ON" : ", HC MMA(f16) ON") : "",
                      (kv_ssd_ && kvnocut) ? ", MFlashKV hot-nocut ON" : "");
     }
     g_stream_window = this;
