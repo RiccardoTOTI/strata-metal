@@ -27,8 +27,6 @@
 
 **Optimized Apple Silicon Metal 4 decode engine for `Qwen4-35B-A3B` on 24 GB Unified Memory — `135.3 tok/s` mean (`+67.9%` over upstream, 100% lossless, `0` cuts) on Apple M4 Pro.**
 
-Forked from **[qoder3/Strata](https://github.com/qoder3/Strata)** (itself an Apple Silicon Metal 4 fork of **[Niko1221/Strata](https://github.com/Niko1221/Strata)**; MIT License, upstream README preserved in [README.upstream.md](README.upstream.md), full credits in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)).
-
 > **Requirements:** Apple Silicon (`arm64`), **macOS 26+ (Metal 4)**, 24 GB+ Unified Memory. Verified on **Apple M4 Pro 24 GB** (`273 GB/s`) and **Apple M2 Pro 32 GB** (`200 GB/s`) with `Qwen4-35B-A3B GSQ-RCO-IQ3_XXS` + `DFlash 2 --spec 8`.
 
 ---
