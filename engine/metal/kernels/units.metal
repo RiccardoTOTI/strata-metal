@@ -772,4 +772,17 @@ template <> struct X16<T_NVFP4> {
         xsum[0] = xsum[1] = 0.0f;
     }
 };
+template <> struct Dec16<T_BF16> {
+    static inline void run(device const uchar* row, int u, thread half* q, thread float4& sc, threadgroup const uint*) {
+        device const ushort* p = (device const ushort*)(row + u * 32);
+        for (int j = 0; j < 16; ++j) q[j] = half(as_type<float>(uint(p[j]) << 16));
+        sc = float4(1.0f, 1.0f, 0.0f, 0.0f);
+    }
+};
+template <> struct X16<T_BF16> {
+    static inline void load(device const half* xp, device const float*, int u, thread half* xs, thread float* xsum) {
+        load16h(xp + 16 * u, xs);
+        xsum[0] = xsum[1] = 0.0f;
+    }
+};
 #endif   // STRATA_METAL_F16
