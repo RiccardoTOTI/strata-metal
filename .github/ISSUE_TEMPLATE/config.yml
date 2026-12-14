@@ -1,5 +1,8 @@
-blank_issues_enabled: true
+blank_issues_enabled: false
 contact_links:
-  - name: Troubleshooting and known issues
-    url: https://github.com/Niko1221/Strata/blob/main/docs/TROUBLESHOOTING.md
-    about: Symptom-to-fix table for crashes, out of memory, hangs, and port problems.
+  - name: Quick Install & Benchmarks (README)
+    url: https://github.com/RiccardoTOTI/strata-metal#quick-install--run-macos-26-apple-silicon
+    about: Prebuilt release setup, source build steps, env flags, and M4 Pro benchmarks.
+  - name: QwenSpark macOS Menu Bar App
+    url: https://github.com/RiccardoTOTI/QwenSpark
+    about: Native macOS menu bar launcher and Homebrew Cask for Strata-Metal.

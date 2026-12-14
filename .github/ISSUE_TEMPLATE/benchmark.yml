@@ -1,26 +1,64 @@
-name: Benchmark
-description: Share measurements from your machine, or report a problem with the benchmark tools
+name: Community benchmark
+description: Share measured tok/s, latency, and quality numbers on your Apple Silicon Mac (M1/M2/M3/M4/M5)
 title: "[Benchmark] "
 labels: ["benchmark"]
 body:
   - type: markdown
     value: |
-      The title must start with **[Benchmark]**. Keep it, and add the GPU and model after it.
+      Hardware reports from Apple Silicon Macs we don't have locally (M1/M2/M3/M4 Max/Ultra, M5, 32–192 GB) are super helpful!
 
-      To share a full report, follow the [community benchmark guide](https://github.com/Niko1221/Strata/blob/main/docs/COMMUNITY_BENCHMARKS.md) and open a results-only pull request. The standard protocol is a [draft](https://github.com/Niko1221/Strata/blob/main/docs/BENCHMARK_PROTOCOL.md); existing tools do not implement it yet. Include poor results and failed requests.
-  - type: textarea
-    id: what
+      Include the exact command, flags, and **both throughput and quality checks** (`bench/repro_metal.py` or `STRATA_METAL_NFCHECK=1`). Failed runs or regressions are just as valuable as wins.
+
+  - type: input
+    id: hardware
     attributes:
-      label: What did you measure, or what went wrong
-      description: Hardware (GPU and VRAM, CPU, RAM, OS), Strata version, model and quantization, the exact command, and the numbers. Paste the report or link the pull request.
+      label: Apple Silicon chip, Unified Memory & macOS version
+      placeholder: "Apple M2 Pro · 32 GB (200 GB/s) · macOS 26.x"
     validations:
       required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: Strata-Metal version / commit
+      placeholder: "v0.2.28-metal.1 / a069ea067"
+    validations:
+      required: true
+
+  - type: input
+    id: model
+    attributes:
+      label: Model, quantization & PLE table
+      placeholder: "Qwen4-35B-A3B GSQ-RCO-IQ3_XXS · PLE-Q4 · DFlash 2 --spec 8 · 512K MFlashKV"
+    validations:
+      required: true
+
+  - type: textarea
+    id: command
+    attributes:
+      label: Exact command & `STRATA_METAL_*` flags
+      description: Include baseline vs. optimized commands if comparing same-day runs.
+      render: bash
+    validations:
+      required: true
+
+  - type: textarea
+    id: results
+    attributes:
+      label: Measured results (tok/s, latency, footprint, quality)
+      description: Paste `repro_metal.py` summary, `STRATA_METAL_STEPPROF=8` output, RSS/wired footprint, and whether `PASS` / `EXEC_OK` / `0` NaN held.
+      placeholder: |
+        - Baseline: ... tok/s (3/3 PASS)
+        - Metal 4 Boost (Lossless, 12.7 GB arena): ... tok/s, 0 cuts, ~16.5 GB RSS (3/3 PASS)
+    validations:
+      required: true
+
   - type: dropdown
     id: reproduction-status
     attributes:
-      label: Reproduction status
+      label: Measurement status
       options:
-        - Measured locally
-        - Unconfirmed (I did not run it)
+        - Measured locally (same-day build)
+        - Partial / failed run (details above)
     validations:
       required: true

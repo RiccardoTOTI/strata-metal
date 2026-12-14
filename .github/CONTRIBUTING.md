@@ -1,145 +1,76 @@
-# Contributing to Strata
+# Contributing to Strata-Metal
 
-**AI assistance is welcome. The contributor is responsible for understanding the change and supplying real evidence.**
+Thanks for helping improve **Strata-Metal** — an Apple Silicon **Metal 4** fork of [`qoder3/Strata`](https://github.com/qoder3/Strata) (upstream [`Niko1221/Strata`](https://github.com/Niko1221/Strata)) focused on high-throughput, lossless `Qwen4-35B-A3B` inference on Apple Silicon Macs (macOS 26+).
 
-These rules apply to issues, pull requests, benchmark reports, and the agents helping prepare them.
-You should be able to explain every changed line and answer review questions about it.
+Whether you're reporting a bug on an M1/M2/M3/M4/M5 chip, sharing a benchmark, or submitting a kernel or preset PR, these guidelines keep changes fast to review and safe to merge.
 
-## Before starting
+---
 
-1. Search [issues](https://github.com/Niko1221/Strata/issues) and
-   [pull requests](https://github.com/Niko1221/Strata/pulls), including closed discussions. Add new evidence to an
-   existing thread when it covers your problem.
-2. Read [AGENTS.md](../AGENTS.md) and the documentation for the component you want to change.
-3. Get maintainer agreement on scope before substantial features, refactors, architecture changes, or changes to
-   defaults. Describe the user problem, proposed behavior, and tradeoffs in an issue first. Agreement on scope
-   does not guarantee a merge. Focused fixes and benchmark reports can go straight to a PR.
-4. Keep one problem per PR. Update that PR after feedback; do not open competing attempts for the same change.
+## Reporting Bugs & Hardware Issues
 
-Do not resubmit a declined proposal under a different title or through another agent. If new evidence changes
-the situation, bring it to the original discussion and let a maintainer decide whether to reopen it.
+1. **Search [existing issues](https://github.com/RiccardoTOTI/strata-metal/issues)** first and add your evidence to an existing thread if one already tracks the problem.
+2. **Use the [Bug report](https://github.com/RiccardoTOTI/strata-metal/issues/new?template=bug_report.yml) form** and include:
+   - Exact Apple Silicon chip, unified memory size, and macOS version (`sysctl -n machdep.cpu.brand_string hw.memsize && sw_vers -productVersion`).
+   - Exact release tag (`VERSION.txt`) or commit SHA (`git rev-parse --short HEAD`).
+   - Model quant, PLE table (`PLE-Q4` vs Unsloth `BF16`/`Q8_0`), and `"env"` block from `config-t1.json` / `config-t3.json`.
+   - Startup lines + the exact error from `models/qwen4-gsq-iq3xxs/logs/gsq-iq3xxs-*.log` (e.g., whether a `#879` non-finite error occurred in a `prompt` or `first decode` window).
+3. **Only report what you directly observed.** If a finding is from reading code rather than running it, label it as *unconfirmed static analysis*.
 
-## Report a problem people can investigate
+### Sharing Community Benchmarks
 
-Use the matching [issue form](https://github.com/Niko1221/Strata/issues/new/choose). A bug report should include:
+Reports from Apple Silicon hardware we don't own locally (M1/M2/M3/M4 Max/Ultra, M5, 16–192 GB) are very welcome! Use the **[Community benchmark](https://github.com/RiccardoTOTI/strata-metal/issues/new?template=benchmark.yml)** form and include:
+- Same-day baseline vs. optimized comparison (same commit/binary, greedy `--temp 0`).
+- Exact command and `STRATA_METAL_*` env vars.
+- Both speed (`tok/s`, `STRATA_METAL_STEPPROF=8`) and quality verification (`bench/repro_metal.py` `PASS` / `EXEC_OK`, `STRATA_METAL_NFCHECK=1`).
 
-- The smallest steps or command that reproduce the problem, and the expected and actual behavior.
-- Strata version or commit, OS, GPU and VRAM, and relevant model, quantization, and configuration.
-- The exact error and relevant logs, with credentials and private content removed.
-- Whether you reproduced it yourself. Label a finding based only on reading code or a scanner as
-  **unconfirmed static analysis**, and explain the suspected path without presenting it as an observed failure.
+---
 
-Do not invent reproduction steps, errors, affected hardware, or severity. If you cannot reproduce something,
-say what you inspected and what would verify the hypothesis. Feature requests should explain a concrete user
-need and the current workaround. Questions should say what you tried and where you got stuck.
+## Submitting a Pull Request
 
-Example structure, with placeholders to replace with actual observations:
+### 1. Title & Scope
+- Start every PR title with its area tag: `[Metal]`, `[Preset]`, `[Server]`, `[CI]`, `[Benchmark]`, or `[Docs]` (for example: `[Metal] guard gdn_scanf_8 threadgroup size on M2`).
+- **One problem per pull request.** Open an issue first to align on scope before a large refactor or default change.
+- **New kernel/runtime optimizations must be opt-in** behind a `STRATA_METAL_*` environment variable so the default path stays byte-identical unless a default change is explicitly agreed and measured faster across hardware.
 
-```text
-Problem: <one observed behavior>
-Environment: <commit, OS, GPU/VRAM, model/quant, relevant settings>
-Reproduce: <exact command or short sequence>
-Expected: <documented or intended behavior>
-Actual: <observed behavior and exact error>
-Evidence: <sanitized log attachment>
-Reproduction status: <reproduced locally OR unconfirmed static analysis>
+### 2. Local Build & Verification
+
+Run the host verification script before opening a PR (no GPU weights required):
+
+```bash
+./scripts/verify_metal.sh
 ```
 
-## Titles
+This checks:
+1. `moe_tile_grid_test` (C++ Metal host unit tests)
+2. Python HTTP & loop-control unit tests (`serve.test_loop_controls`)
+3. Preset shell syntax & `--dry-run` checks
+4. Path hygiene (no hardcoded `/Users/` paths in tracked files)
 
-Every issue and pull request title starts with its area in square brackets, then a short description: `[Engine]`, `[GUI]`, `[TUI]`,
-`[Benchmark]`, `[Docs]` or `[Other]`. For example `[Engine] fix decode stop on long prompts` or `[GUI] keep the model list after a tab
-switch`. The issue forms ask for the area and a check on the title fails when the prefix is missing.
+When modifying **Metal kernels** (`engine/metal/kernels/*.metal`, `engine/metal/src/engine/`), also build and run the relevant GPU parity tests against double-precision CPU references on your Apple Silicon Mac:
 
-## Prepare a focused pull request
+```bash
+cmake --build build-q4-metal \
+  --target strata moe_tile_grid_test gr_parity mma_parity expert_parity cvec_parity \
+  -j "$(sysctl -n hw.ncpu)"
 
-Lead with the problem and resulting behavior. Explain why the approach is needed, the important limits, and
-any compatibility effects. Link the issue and scope agreement when applicable. A file-by-file narration or
-an AI-generated summary of the diff is not a substitute for this explanation.
+# Hyper-Connection simdgroup_matrix parity
+GR_Q8=1 GR_MMA=4 ./build-q4-metal/gr_parity
 
-- Keep unrelated formatting, cleanup, dependency changes, and speculative abstractions out of the PR.
-- Add documentation where it changes what a user or developer needs to know. Avoid repeated summaries,
-  speculative roadmaps, and generated documentation with no actionable information.
-- Preserve existing behavior outside the intended change. New features are opt-in; follow the default-path
-  and performance requirements in [AGENTS.md](../AGENTS.md).
-- Read the complete diff, including generated files, before submitting. Remove debugging output, secrets,
-  private paths, and accidental files.
-- Prefer a small relevant regression check over tests that only restate the implementation. Documentation-only
-  changes need link, example, and consistency checks; they do not require GPU builds.
+# Dense simdgroup_matrix parity (standard + fast/wide)
+./build-q4-metal/mma_parity
+./build-q4-metal/mma_parity --fast
 
-## Run the whole check before you merge
-
-`python tools/check` runs what GitHub's **Checks** workflow runs (Linux, Windows and macOS), one step at a time, and prints one table of
-passed, failed, skipped and not run. Run the **whole** step set, or at least every step your change can reach, on the platforms that differ:
-
-| Step | What it runs |
-|---|---|
-| `py-tests` | `pytest terminal/tests` (without `snapshot`) |
-| `py-serve` | `pytest terminal/serve` |
-| `py-tools` | `pytest terminal/tools/test_*.py tools/test_*.py` |
-| `host-typecheck`, `host-test`, `host-build` | `npm run typecheck`, `npm test`, `npm run build` in `app/host` |
-| `cmake-cpu` | the CPU CMake preset (MSVC on Windows), build and CTest |
-| `snapshot`, `docs` | the config snapshot (needs Node 24) and the documentation checks |
-
-- Running only the test folder next to the code you changed is not enough. A switch, a default, a model table or a data file
-  (for example a model's release word) changes tests in `terminal/tools`, `terminal/serve` and `app/host` too. A red check on `main` that
-  nobody looks at is worse than none: when a push goes red, fix the cause or the wrong test in the next change.
-- A test that is wrong for one platform is fixed for that platform (a fixture that describes the Linux PC pins it, a Windows
-  checkout reads its files with CRLF line ends). Never delete or skip a test to get green, and say in the commit why a test changed.
-- Windows: use a checkout with `core.autocrlf=true` (GitHub's runner has it) and the MSVC compiler; `python tools/check --only py-tests --shard 1/4`
-  runs a third of the test files for a machine that only allows short jobs. macOS: `py-tools` and the host steps (Chrome or Edge installed).
-- Report what you ran: the command, the platform and the table it printed.
-
-## Show the validation you actually performed
-
-List exact commands, the revision and environment tested, and observed outcomes. Keep **passed**, **failed**,
-and **not run** separate. Include relevant output or a log attachment. A command you suggest running is not
-evidence that it passed; a CI run on a different revision is not validation of the submitted code.
-
-Build every backend a code change touches, including CUDA, HIP, and SYCL where applicable, before requesting
-review. For changes that need hardware execution, report that execution separately from compilation. A mock,
-static check, or successful build does not establish hardware correctness. If you lack a required environment,
-keep the PR as a draft, identify the missing checks, and ask for targeted help in the same thread. Do not claim
-compatibility you have not tested.
-
-Performance claims need before/after runs on the same hardware and workload, with every changed setting
-identified. Preserve the individual runs, failures, and variability. Follow the
-[community measurement guide](../docs/COMMUNITY_BENCHMARKS.md); standard submissions will use the
-[benchmark protocol](../docs/BENCHMARK_PROTOCOL.md) once it is activated. One fast run does not justify changing a
-default or claiming a speedup for other machines.
-
-Example PR body; placeholders are not test results:
-
-```text
-Problem and result: <trigger; behavior before and after the change>
-Related discussion: <issue URL and scope agreement, when required>
-Approach: <why this fix; relevant compatibility effects>
-Validation:
-  Passed: <exact command, revision/environment, observed result, log>
-  Failed: <exact command and failure, or none observed>
-  Not run: <check, reason, and what remains unverified>
-Limits: <known limitations or remaining work>
+# Routed IQ MoE FP16 parity (all 6 GSQ-RCO IQ formats)
+EXPERT_F16=1 QUANT_CTAB=1 ./build-q4-metal/expert_parity
 ```
 
-## Rules for AI-assisted work
+For end-to-end changes, verify with `STRATA_METAL_NFCHECK=1` (zero NaN/Inf across logits) and `bench/repro_metal.py` (3/3 `PASS` + `EXEC_OK`), and include before/after numbers with your hardware spec in the PR description.
 
-Use agents to help investigate, implement, and explain work that you can review. Before submitting, verify
-their claims against the source, actual command output, or a cited primary reference.
+### 3. CI Checks
 
-Never submit fabricated measurements, invented test results, fake logs, or copied claims you have not checked.
-Do not turn a repository scan into a batch of speculative issues or PRs. Consolidate related findings, establish
-their effect, and submit the useful evidence. Do not present an agent's confidence or another model's approval
-as validation. Keep review replies concise and address the requested change or evidence directly.
+Every PR targeting `main` automatically runs [`.github/workflows/metal-ci.yml`](workflows/metal-ci.yml) on GitHub's Apple Silicon `macos-26` runner (compiling `strata` + all parity targets, running host C++/Python/preset checks, and smoke-testing `scripts/package_release.sh`).
 
-Maintainers may request a smaller change, return a PR to draft, or close a submission that lacks evidence,
-duplicates existing work, or ignores agreed scope. A smaller, understandable contribution with honest limits
-is easier to review and maintain.
-
-## Share a benchmark
-
-A results-only PR should contain the human report, raw measurements, sanitized configuration, and supporting
-logs. Keep it separate from engine changes and include poor results and failed requests.
-
-The [current community benchmark guide](../docs/COMMUNITY_BENCHMARKS.md) remains available for measurements made
-with today's tools. The [new protocol](../docs/BENCHMARK_PROTOCOL.md) defines the draft standard and future approval
-workflow. Its draft status must remain visible: existing reports are not automatically standard or approved.
+### 4. Documentation & Licensing
+- Keep docs concise and backed by real measurements (always state the chip, RAM, quant, and flags).
+- Do not commit model weights, local logs, or machine-specific paths.
+- Contributions are licensed under the repository's [MIT License](../LICENSE).
