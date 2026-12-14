@@ -29,6 +29,7 @@
 
 #include "strata/artifact/gguf_reader.hpp"
 #include "strata/core/weights.hpp"
+#include "strata/core/progress.hpp"
 #include "strata/core/dflash2.hpp"
 #include "strata/core/dflash2_attention_mode.hpp"
 #include "strata/core/layer.hpp"
@@ -144,6 +145,7 @@ constexpr int G_NL = geo::NL, G_QI = geo::QI, G_NGDN = geo::NGDN, G_SS = geo::SS
               G_ZV = geo::ZV, G_GDNF = geo::GDN_FUSED, G_QH = geo::QH, G_QKV = geo::QKV, G_QD = geo::QD, G_IH = geo::IH, G_ID = geo::ID,
               G_BUD = geo::BUD, G_QCHUNKS = geo::QCHUNKS, G_QCHUNKS2 = geo::QCHUNKS2, G_QPREP = geo::QPREP, G_HCD = geo::HCD, G_QFULL = geo::QFULL, G_QOUT = geo::QOUT,
               G_KV = geo::KV, G_IQR = geo::IQR;
+constexpr int kTopkSplit = 32, kTopkSlot = (G_BUD + 3) / 4 + 8;   // qsa2.metal TOPK_SPLIT / TOPK_SLOT
 // bytes of the running state of one sequence, per layer
 constexpr size_t GST_B = (size_t) 4 * G_SS * G_HV * G_SS;                       // GDN recurrence
 constexpr size_t HIST_B = (size_t) 4 * G_CONV * 3;                              // GDN conv history
@@ -213,7 +215,7 @@ bool f16_auto_for(const std::string& path, bool streaming) {
 // the half plane a format reads: 0 raw, 1 x * 4^-(i % 4), 2 x * 2^-8 at odd i; -1 no fp16 decode
 int x16_kind(int ty) {
     switch (ty) {
-        case ref::IQ4_XS: case ref::Q8_0: case ref::IQ3_XXS: case ref::IQ3_S: case ref::NVFP4: return 0;
+        case ref::IQ4_XS: case ref::Q8_0: case ref::IQ3_XXS: case ref::IQ3_S: case ref::NVFP4: case ref::BF16: return 0;
         case ref::Q2_0: return 1;
         case ref::Q2_K: case ref::Q3_K: case ref::Q4_K: case ref::Q5_K: case ref::Q6_K: return 2;
         default: return -1;
@@ -278,6 +280,8 @@ struct PromptBufs {
         Wsg, Wshg, Wshu, Wshd, yf, Wcat, pemb, pembh, pkey, pval, keyn, qn, gated, normW, Wpk, Wpv, mixr, GU;
     // Buffer has no releasing destructor. Keep each allocation once for workspace growth.
     std::vector<mtl::Buffer> owned;
+    mtl::Buffer tkcand, tkcnt;      // qsa_topk_part_p / _merge_p: [C][tk_smax][slot] candidates, [C][tk_smax] counts
+    int tk_smax = 0;
 };
 
 // The vision path (--vision, GENI requests), from the shared host code: the image rows of the prompt being read
@@ -558,9 +562,10 @@ private:
     float eps_ = 1e-6f;
     // buffers
     mtl::Buffer R_, bo_, inj_[2], xn_, lo_, qkv_, z_, al_, be_, yg_, logits_, ids_, wts_, plan_, plan_b_, h_, ye_, gsh_, ush_,
-        ysh_, sg_, qfull_, kcur_, vcur_, iqr_, ikr_, qcur_, qidx_, scores_, qids_, part_, cs_, lm_, apv_, api_, tokout_,
+        ysh_, sg_, qfull_, kcur_, vcur_, iqr_, ikr_, qcur_, qidx_, scores_, qids_, tkcand_, tkcnt_, part_, cs_, lm_, apv_, api_, tokout_,
         emb_, pkey_, pval_, qkvL_, alL_, beL_, zL_, ydump_, keyn_, qn_, gated_, normW_, pleHist_;
     Act XA_, XF_, XY_, XQ_, XH_, XE_;
+    bool tk_split_now_ = false;   // decode QSA selection uses qsa_topk_part + qsa_topk_merge (keyed in wcache_)
     mtl::Buffer h16_;   // STRATA_METAL_F16: the routed gate/up's h as half, for the down
     int cur_inj_ = 0;
     // state
@@ -700,6 +705,9 @@ private:
     float tail_keep_min_ = 0.85f;          // STRATA_METAL_TAIL_KEEP_MIN: minimum resident weight sum to allow tail skip
     uint64_t tail_skipped_ = 0;            // cumulative missed tail experts skipped
     mtl::Buffer emask_, reap_buf_;         // STRATA_METAL_EXPERT_MASK (nl*512 u8) and STRATA_METAL_REAP_DUMP (nl*512*4 u32)
+    mtl::Buffer router_bf16_buf_;          // STRATA_METAL_ROUTER_BF16: narrowed BF16 copy of F32 blk.*.ffn_gate_inp (100% top-10 parity, 2x less BW)
+    std::vector<gguf::Tensor> router_bf16_t_;
+    bool cut_skip_ = true;                 // STRATA_METAL_CUT_SKIP: pre-signal Cut 2 on 0-miss Split-MoE layers (zero GPU stall)
     std::vector<uint8_t> emask_host_;
     std::string reap_path_;
     std::vector<int>* cuts_ = nullptr;
@@ -733,6 +741,9 @@ public:
         if (tail_skipped_ > 0)
             std::fprintf(f, "stream tail-skip        %llu missed tail experts skipped (tau=%.3f, min_res=%.2f)\n",
                          (unsigned long long) tail_skipped_, tail_skip_, tail_keep_min_);
+        if (cx_ && cx_->seg_timing().n_cut_skipped > 0)
+            std::fprintf(f, "stream cut-skip         %llu zero-miss Cut-2 syncs bypassed\n",
+                         (unsigned long long) cx_->seg_timing().n_cut_skipped);
         for (int t = 1; t <= MAXT; ++t)
             if (win_n_[t])
                 std::fprintf(f, "stream windows T=%d     %d (%s): %.2f ms each (GPU incl. the host's turns %.2f ms)\n", t, win_n_[t],
@@ -901,6 +912,13 @@ public:
             for (int t = 0; t < T; ++t)
                 for (int k = 0; k < K; ++k)
                     if (skipped[t * K + k]) pa[P_TOKENT + t * K + k] = pa[P_TOKENT + t * K + first_res_k[t]];
+        }
+        // Zero-miss Cut-2 bypass: when no expert is pending SSD I/O, finish_layer() is non-blocking, so complete it
+        // immediately and pre-signal ev_cpu past Cut 2 so the GPU never stalls between resident and empty pending MoE.
+        if (cut_skip_ && nb == 0 && !st_->has_pending() &&
+            run_cut_role_ && (size_t) s + 1 < run_cut_role_->size() && (*run_cut_role_)[(size_t) s + 1] == 2) {
+            st_->finish_layer();
+            cx_->seg_skip_next();
         }
     }
 private:
@@ -1303,6 +1321,7 @@ bool Window::init(const strata::core::ModelGeometry& g, strata::core::SessionSta
     sg_ = A(4 * MAXT * 4); qfull_ = A(4 * MAXT * G_QFULL); kcur_ = A(4 * MAXT * G_KV); vcur_ = A(4 * MAXT * G_KV);
     iqr_ = A(4 * MAXT * G_IQR); ikr_ = A(4 * MAXT * G_ID); qcur_ = A(4 * MAXT * G_QOUT); qidx_ = A(4 * MAXT * G_IH * G_ID);
     scores_ = A(4 * (size_t) MAXT * MB); qids_ = A(4 * MAXT * G_BUD); part_ = A(4 * (size_t) MAXT * G_QCHUNKS2 * G_QH * (G_QD + 2));
+    tkcand_ = A(4 * (size_t) MAXT * kTopkSplit * kTopkSlot); tkcnt_ = A(4 * (size_t) MAXT * kTopkSplit);
     cs_ = A(8 * (size_t) (MAXC + 16) * 32); lm_ = A(4 * (size_t) MAXT * n_vocab_); apv_ = A(4 * MAXT * 120);
     api_ = A(4 * MAXT * 120); tokout_ = A(4 * MAXT); emb_ = A(4 * MAXT * N); pkey_ = A(4 * MAXT * G_HCD);
     pval_ = A(4 * MAXT * N);
@@ -1641,6 +1660,49 @@ bool Window::init(const strata::core::ModelGeometry& g, strata::core::SessionSta
     }
     ple_hist_.assign((size_t) strata::kernels::NG_HIST * strata::kernels::NG_HC_DIM, 0.0f);
     last_norm_.assign((size_t) MAXT * strata::kernels::NG_HC_DIM, 0.0f);
+    {
+        const char* ecs = std::getenv("STRATA_METAL_CUT_SKIP");
+        cut_skip_ = !(ecs && std::strcmp(ecs, "0") == 0);
+        const char* erb = std::getenv("STRATA_METAL_ROUTER_BF16");
+        // Opt-in (default OFF): narrows F32 router weights to BF16 (2x less router BW, +40 MiB extra buffer).
+        // Measured on Apple M4 Pro 24 GB: F32 router stays slightly faster at T=8 (34.71 vs 34.94 ms) and saves 40 MiB VRAM.
+        const bool want_rbf16 = (erb && *erb && std::strcmp(erb, "0") != 0);
+        if (want_rbf16) {
+            size_t tot_bytes = 0;
+            router_bf16_t_.assign((size_t) G_NL, gguf::Tensor{});
+            for (int l = 0; l < G_NL; ++l) {
+                const gguf::Tensor* rt = f_.find("blk." + std::to_string(l) + ".ffn_gate_inp.weight");
+                if (!rt || rt->type != ref::F32 || rt->shape.size() < 2) continue;
+                const size_t ne = (size_t) rt->shape[0] * (size_t) rt->shape[1];
+                if (ne == 0 || rt->bytes < ne * 4) continue;
+                gguf::Tensor nt = *rt;
+                nt.type = ref::BF16;
+                nt.offset = tot_bytes;
+                nt.bytes = ne * 2;
+                router_bf16_t_[(size_t) l] = nt;
+                tot_bytes = (tot_bytes + nt.bytes + 255u) & ~size_t(255u);
+            }
+            if (tot_bytes > 0) {
+                router_bf16_buf_ = cx_->alloc((tot_bytes + 4095u) & ~size_t(4095u));
+                uint8_t* base = static_cast<uint8_t*>(router_bf16_buf_.ptr);
+                const uint8_t* wbase = static_cast<const uint8_t*>(W_.ptr);
+                for (int l = 0; l < G_NL; ++l) {
+                    const gguf::Tensor& nt = router_bf16_t_[(size_t) l];
+                    if (nt.bytes == 0) continue;
+                    const gguf::Tensor& orig = T("blk." + std::to_string(l) + ".ffn_gate_inp.weight");
+                    const size_t ne = nt.bytes / 2;
+                    const uint32_t* src = reinterpret_cast<const uint32_t*>(wbase + orig.offset);
+                    uint16_t* dst = reinterpret_cast<uint16_t*>(base + nt.offset);
+                    for (size_t i = 0; i < ne; ++i) {
+                        const uint32_t u = src[i];
+                        dst[i] = (uint16_t) ((u + 0x7FFFu + ((u >> 16) & 1u)) >> 16);
+                    }
+                }
+                std::fprintf(stderr, "strata metal: router F32->BF16 narrowed (%.1f MiB, 2x less router BW)\n",
+                             (double) tot_bytes / (1024.0 * 1024.0));
+            }
+        }
+    }
     std::fprintf(stderr, "strata metal: decode window on %s: %s %s (%.1f GB), %d cells, KV %s%s%s, PLE %s, cx_alloc=%.2f GiB, ready in %.0f ms\n",
                  cx_->device_name().c_str(), shard1.c_str(), stream_ ? "streamed from the SSD (experts)" : "wrapped",
                  f_.file_bytes / 1e9, MAXC, kv_k4_ ? "k4v4-fwht" : kv_v4_ ? "k8v4" : "int8",
@@ -1669,31 +1731,61 @@ Window::GemvPlan Window::plan_gemv(const gguf::Tensor& t, int x_n, int ntok) con
         return v;
     }();
     pl.dmma = dmma;
+    // M4 Pro calibrated crossover (mma_parity --fast): combines our IQ4_XS/Q4_K/Q5_K mma16 wins with
+    // qoder3's SROA gemv16 (Q8_0 shexp_d, BF16 projections) and Q6_K 4096x2048 mma16.
+    // Opt-out via STRATA_METAL_DENSE_MMA_V2=0 for A/B comparison.
+    static const bool dmma_v2 = !(std::getenv("STRATA_METAL_DENSE_MMA_V2") && std::string(std::getenv("STRATA_METAL_DENSE_MMA_V2")) == "0");
     if ((dmma == 1 || dmma == 2) && x_n == n_in && (n_in % 128 == 0) && ntok >= 6 && ntok <= MAXT) {
-        pl.use_mma =
-            (n_out >= 4096 && (ty == ref::IQ4_XS || ty == ref::Q4_K || ty == ref::Q5_K)) ||
-            (n_out >= 32768 && ty == ref::Q6_K) ||
-            (n_in == 512 && n_out >= 2048 && ty == ref::Q8_0);
-        if (pl.use_mma) {
-            const int dopt = metal_dense_opt();
-            if (dopt != 0) {
-                if (ty == ref::Q6_K && n_out >= 32768) {
-                    pl.use_mma_2r = true;
-                    pl.mma_sg = 2;
-                } else if (dopt >= 2 && (ty == ref::Q4_K || ty == ref::Q5_K) && n_out >= 4096) {
-                    pl.mma_sg = 2;
+        if (dmma_v2) {
+            pl.use_mma =
+                (n_out >= 4096 && (ty == ref::IQ4_XS || ty == ref::Q4_K || ty == ref::Q5_K)) ||
+                (n_out >= 32768 && ty == ref::Q6_K && ntok >= 7) ||
+                (n_in == 4096 && n_out == 2048 && ty == ref::Q6_K && ntok >= 8);
+            if (pl.use_mma) {
+                const int dopt = metal_dense_opt();
+                if (dopt != 0) {
+                    if (ty == ref::Q6_K && n_out >= 32768) {
+                        pl.use_mma_2r = true;
+                        pl.mma_sg = 2;
+                    } else if (dopt >= 2 && (ty == ref::Q4_K || ty == ref::Q5_K) && n_out >= 4096) {
+                        pl.mma_sg = 2;
+                    }
                 }
+                return pl;
             }
-            return pl;
+        } else {
+            pl.use_mma =
+                (n_out >= 4096 && (ty == ref::IQ4_XS || ty == ref::Q4_K || ty == ref::Q5_K)) ||
+                (n_out >= 32768 && ty == ref::Q6_K) ||
+                (n_in == 512 && n_out >= 2048 && ty == ref::Q8_0);
+            if (pl.use_mma) {
+                const int dopt = metal_dense_opt();
+                if (dopt != 0) {
+                    if (ty == ref::Q6_K && n_out >= 32768) {
+                        pl.use_mma_2r = true;
+                        pl.mma_sg = 2;
+                    } else if (dopt >= 2 && (ty == ref::Q4_K || ty == ref::Q5_K) && n_out >= 4096) {
+                        pl.mma_sg = 2;
+                    }
+                }
+                return pl;
+            }
         }
     }
     int L = 16, Rr = 1, S = 4, K = 1;
     if (n_in >= 6144) { L = 32; Rr = 1; S = 8; K = 2; }
     else if (n_in == 640) { L = 8; Rr = 1; S = 4; K = 1; }
     else if (n_out <= 640 || ty == ref::Q2_0 || ty == ref::BF16) { L = 32; Rr = 1; S = 4; K = 1; }
-    if (dmma != 0 && ntok >= 3 && !gyro_dense_) {
+    static const bool gyro_tiles = !(std::getenv("STRATA_METAL_GYRO_TILES") && std::string(std::getenv("STRATA_METAL_GYRO_TILES")) == "0");   // off: the A/B arm
+    static const bool dense_tiles = !(std::getenv("STRATA_METAL_DENSE_TILES") && std::string(std::getenv("STRATA_METAL_DENSE_TILES")) == "0");
+    if (gyro_dense_ && gyro_tiles && ntok >= 2) {
+        if (ty == ref::Q5_K && n_in == 2560 && n_out >= 6144) { L = 2; Rr = 1; S = 4; K = 1; }
+        else if (ty == ref::Q5_K && n_in == 6144) { L = 2; Rr = 1; S = 4; K = 1; }
+        else if (ty == ref::Q8_0 && n_in == 640) { L = 4; Rr = 2; S = 4; K = 1; }
+    } else if (dmma != 0 && ntok >= 3 && !gyro_dense_) {
         if (n_out >= 4096) {
-            if (ntok <= 5) {
+            if (dmma_v2 && ty == ref::IQ4_XS) { L = 1; Rr = 1; }
+            else if (ntok <= 5) {
                 if (ty == ref::Q4_K || ty == ref::Q5_K || ty == ref::Q6_K) { L = 2; Rr = 1; }
                 else if (ty == ref::IQ4_XS) { L = 1; Rr = 1; }
             } else {
@@ -1702,17 +1794,31 @@ Window::GemvPlan Window::plan_gemv(const gguf::Tensor& t, int x_n, int ntok) con
             }
         } else if (n_in == 4096 && n_out == 2048) {
             if (ty == ref::IQ4_XS || ty == ref::Q4_K || ty == ref::Q5_K) { L = 8; Rr = 2; }
-        } else if (n_out == 512 && ty == ref::Q8_0 && ntok >= 6) {
-            L = 16; Rr = 1;
-        } else if (n_in == 512 && n_out == 2048 && ty == ref::Q8_0 && ntok >= 6) {
+            else if (dmma_v2 && ty == ref::Q6_K) { L = 16; Rr = 2; }
+        } else if (n_in == 2048 && n_out == 512 && ty == ref::Q8_0) {
+            if (ntok >= 6) { L = 16; Rr = 1; }
+            else if (dmma_v2) { L = 32; Rr = 2; }
+        } else if (n_in == 512 && n_out >= 2048 && ty == ref::Q8_0 && (dmma_v2 || ntok >= 6)) {
             L = 8; Rr = 2;
         }
-    }
-    static const bool gyro_tiles = !(std::getenv("STRATA_METAL_GYRO_TILES") && std::string(std::getenv("STRATA_METAL_GYRO_TILES")) == "0");   // off: the A/B arm
-    if (gyro_dense_ && gyro_tiles && ntok >= 2) {
-        if (ty == ref::Q5_K && n_in == 2560 && n_out >= 6144) { L = 2; Rr = 1; S = 4; K = 1; }
-        else if (ty == ref::Q5_K && n_in == 6144) { L = 2; Rr = 1; S = 4; K = 1; }
-        else if (ty == ref::Q8_0 && n_in == 640) { L = 4; Rr = 2; S = 4; K = 1; }
+    } else if (dense_tiles && f16_enc_ && x_n == n_in && ntok >= 2) {
+        if (ty == ref::Q5_K || ty == ref::Q4_K) {
+            if (n_in <= 2560 && n_out >= 4096) { L = 4; Rr = 2; S = 4; K = 1; }
+            else if (n_in == 4096 && n_out >= 2048) { L = 8; Rr = 2; S = 4; K = 1; }
+        } else if (ty == ref::IQ4_XS) {
+            if (n_in <= 2560 && n_out >= 8192) {
+                if (ntok >= 5) { L = 1; Rr = 1; S = 4; K = 1; }
+                else if (ntok >= 3) { L = 32; Rr = 2; S = 4; K = 1; }
+                else { L = 16; Rr = 2; S = 4; K = 1; }
+            }
+            else if (n_in <= 2560 && n_out >= 4096) { L = 4; Rr = 2; S = 4; K = 1; }
+            else if (n_in == 4096 && n_out >= 2048) { L = 8; Rr = 2; S = 4; K = 1; }
+        } else if (ty == ref::Q6_K) {
+            if (n_in <= 4096 && n_out >= 2048) { L = 16; Rr = 2; S = 4; K = 1; }
+        } else if (ty == ref::Q8_0) {
+            if (n_in == 512 && n_out >= 2048) { L = 8; Rr = 2; S = 4; K = 1; }
+            else if (n_in == 2048 && n_out == 512) { L = 32; Rr = 2; S = 4; K = 1; }
+        }
     }
     {
         static const int nr_env = [] { const char* e = std::getenv("STRATA_METAL_GEMV_NR"); return e ? std::atoi(e) : 1; }();
@@ -1854,7 +1960,10 @@ void Window::gr_read(std::vector<mtl::Dispatch>& ds, const std::string& pre, boo
     }();
     mtl::Dispatch d2;
     static const bool hcld = std::getenv("STRATA_METAL_HCLD") && std::string(std::getenv("STRATA_METAL_HCLD")) == "1";   // OFF (measured -10.9%, 4 of 4 rounds, M5 Max UD-Q4_K_XL): the HC kernels' units loaded two or three at a time, bitwise the same; registers and occupancy, as the earlier gemvu / moeu unrolls
-    const bool use_down_mma = hc_mma > 0 && q8 && !injf && ntok >= 3;
+    static const bool hc_fast = !(std::getenv("STRATA_METAL_HC_FAST") && std::string(std::getenv("STRATA_METAL_HC_FAST")) == "0");
+    // M4 Pro crossover (gr_parity --bench): gr_down_q8_4_2_r2 + gr_up_q8_l1 win at N=2..5 (-2%..-31.5%);
+    // at N>=6 both cross over to HC_MMA (-6%..-24.3% at N=6..8).
+    const bool use_down_mma = hc_mma > 0 && q8 && !injf && (hc_fast ? ntok >= 6 : ntok >= 3);
     if (use_down_mma) {
         const bool ks8 = (hc_mma != 3);
         const char* dn = (hc_mma == 2) ? "gr_down_mma_q8f32_8" : (ks8 ? "gr_down_mma_q8_8" : "gr_down_mma_q8_4");
@@ -1864,24 +1973,28 @@ void Window::gr_read(std::vector<mtl::Dispatch>& ds, const std::string& pre, boo
         d2.grid[0] = (LR + HC + 7) / 8;
         d2.tg[0] = (ks8 ? 8 : 4) * 32;
     } else {
-        const char* dn = q8 ? (injf ? (hcld ? "gr_downp_q8f_8_8" : "gr_down_q8f_8_8") : (hcld ? "gr_downp_q8_8_8" : "gr_down_q8_8_8"))
-                            : (injf ? (hcld ? "gr_downp_bf16f_8_8" : "gr_down_bf16f_8_8") : "gr_down_8_8");
+        const bool q8_dn_fast = q8 && hc_fast && !hcld && ntok >= 2;
+        const char* dn = q8_dn_fast ? (injf ? "gr_down_q8f_4_2_r2" : "gr_down_q8_4_2_r2")
+                         : q8 ? (injf ? (hcld ? "gr_downp_q8f_8_8" : "gr_down_q8f_8_8") : (hcld ? "gr_downp_q8_8_8" : "gr_down_q8_8_8"))
+                              : (injf ? (hcld ? "gr_downp_bf16f_8_8" : "gr_down_bf16f_8_8") : "gr_down_8_8");
         d2.p = P(lib_, dn, mtl::Constants().i(1, ntok), std::string(dn) + "#" + std::to_string(ntok));
         d2.args = {mtl::Arg::B(*bd, od), mtl::Arg::B(*bi, oi), mtl::Arg::B(xn_), mtl::Arg::B(lo_),
                    mtl::Arg::B(inj_[1 - cur_inj_]), mtl::Arg::V(a)};
-        d2.grid[0] = LR + HC;
-        d2.tg[0] = 256;
+        d2.grid[0] = q8_dn_fast ? (LR + HC + 3) / 4 : LR + HC;
+        d2.tg[0] = q8_dn_fast ? 128 : 256;
     }
     push(ds, d2);
     mtl::Dispatch d3;
-    const bool use_up_mma = hc_mma > 0 && q8u && LR <= 320 && ntok >= 2;
-    const char* up = use_up_mma ? ((hc_mma == 2) ? "gr_up_mma_q8f32" : "gr_up_mma_q8") : (q8u ? (hcld ? "gr_upp_q8" : "gr_up_q8") : "gr_up");
+    const bool use_up_mma = hc_mma > 0 && q8u && LR <= 320 && (hc_fast ? ntok >= 6 : ntok >= 2);
+    const bool q8_up_fast = !use_up_mma && q8u && hc_fast && !hcld && ntok >= 2 && HC == 4;
+    const char* up = use_up_mma ? ((hc_mma == 2) ? "gr_up_mma_q8f32" : "gr_up_mma_q8")
+                                : (q8_up_fast ? "gr_up_q8_l1" : (q8u ? (hcld ? "gr_upp_q8" : "gr_up_q8") : "gr_up"));
     d3.p = P(lib_, up, x16c(mtl::Constants().i(1, ntok), xmask), x16k(std::string(up) + "#" + std::to_string(ntok), xmask));
     GrArgs au = a;
     au.n_tok = MAXT;   // the plane stride of the prepared activation
     d3.args = {mtl::Arg::B(*bu, ou), mtl::Arg::B(lo_), mtl::Arg::B(xn_), mtl::Arg::B(out.b), mtl::Arg::V(au)};
     d3.grid[0] = N / 16;
-    d3.tg[0] = 256;
+    d3.tg[0] = q8_up_fast ? 64 : 256;
     push(ds, d3);
     cur_inj_ = 1 - cur_inj_;
 }
@@ -2043,12 +2156,23 @@ void Window::layer(std::vector<mtl::Dispatch>& ds, int l, int ntok, int64_t pos0
         push(ds, d);
         if (rec_) rec_->push_back({(int) ds.size() - 1, 0});
         mtl::Dispatch s;
-        s.p = rw ? P(lqsa_, "qsa_score", rc, "qsa_score#rows") : P(lqsa_, "qsa_score", {}, "qsa_score");
+        // PR #9670: qsa_score_t reads each pooled key once for all window rows (bitwise equal to qsa_score).
+        // Measured on Apple M4 Pro (qsa_select_bench): wins by -22%..-24% at T=2, while T>=3 loses +5%..+17%
+        // because 2D qsa_score hides latency better with L2/SLC pooled-key reuse.
+        // STRATA_METAL_QSA_SCORE_T: 0=off, 1=auto (T==2, default), 2=force all T>=2.
+        static const int score_t = [] {
+            const char* e = std::getenv("STRATA_METAL_QSA_SCORE_T");
+            return (e && *e) ? std::atoi(e) : 1;
+        }();
+        const bool st1 = !rw && ((score_t == 1 && ntok == 2) || (score_t >= 2 && ntok >= 2));
+        s.p = rw ? P(lqsa_, "qsa_score", rc, "qsa_score#rows")
+                 : st1 ? P(lqsa_, "qsa_score_t", {}, "qsa_score_t")
+                       : P(lqsa_, "qsa_score", {}, "qsa_score");
         s.args = {mtl::Arg::B(qidx_), mtl::Arg::B(PL), mtl::Arg::B(DD), mtl::Arg::B(scores_),
                   mtl::Arg::V(a)};
         if (rw) s.args.push_back(mtl::Arg::B(rinfo_));
         s.grid[0] = (uint32_t) (((pos0 + ntok) / 4 + 1 + 7) / 8);
-        s.grid[1] = ntok;
+        s.grid[1] = st1 ? 1 : ntok;
         s.tg[0] = 256;
         const bool sel = !(fuse_ && pos0 + ntok <= G_BUD);
         if (sel) {
@@ -2061,7 +2185,24 @@ void Window::layer(std::vector<mtl::Dispatch>& ds, int l, int ntok, int64_t pos0
         if (rw) k.args.push_back(mtl::Arg::B(rinfo_));
         k.grid[0] = ntok;
         k.tg[0] = 1024;
-        if (sel) {
+        // PR #9670: decode QSA top-k split over context (bitwise equal to qsa_topk2);
+        // STRATA_METAL_TOPK_SPLIT=0 keeps single-TG qsa_topk2.
+        if (sel && tk_split_now_ && !rw) {
+            mtl::Dispatch k1, k2;
+            k1.p = P(lqsa_, "qsa_topk_part", {}, "qsa_topk_part");
+            k1.args = {mtl::Arg::B(scores_), mtl::Arg::B(tkcand_), mtl::Arg::B(tkcnt_), mtl::Arg::V(a)};
+            k1.grid[0] = kTopkSplit;
+            k1.grid[1] = ntok;
+            k1.tg[0] = 1024;
+            push(ds, k1);
+            if (rec_) rec_->push_back({(int) ds.size() - 1, 0});
+            k2.p = P(lqsa_, "qsa_topk_merge", {}, "qsa_topk_merge");
+            k2.args = {mtl::Arg::B(scores_), mtl::Arg::B(tkcand_), mtl::Arg::B(tkcnt_), mtl::Arg::B(qids_), mtl::Arg::V(a)};
+            k2.grid[0] = ntok;
+            k2.tg[0] = 1024;
+            push(ds, k2);
+            if (rec_) rec_->push_back({(int) ds.size() - 1, 0});
+        } else if (sel) {
             push(ds, k);
             if (rec_) rec_->push_back({(int) ds.size() - 1, 0});
         }
@@ -2101,6 +2242,11 @@ void Window::layer(std::vector<mtl::Dispatch>& ds, int l, int ntok, int64_t pos0
         loop_lora(ds, l, kAttn, XA_.b, N, bo_, 0, N, ntok);
     }
     // ---- the MoE
+    auto router_tensor = [&](int rl) -> std::pair<const gguf::Tensor*, const mtl::Buffer*> {
+        const bool use_r16 = router_bf16_buf_.handle && (size_t) rl < router_bf16_t_.size() && router_bf16_t_[(size_t) rl].bytes > 0;
+        const gguf::Tensor& rt = use_r16 ? router_bf16_t_[(size_t) rl] : T("blk." + std::to_string(rl) + ".ffn_gate_inp.weight");
+        return {&rt, use_r16 ? &router_bf16_buf_ : nullptr};
+    };
     uint32_t xf_mask = 0xFFu;
     const uint32_t xh_eff = gemv_xmask(T(b + "ffn_down_shexp.weight"), NFF, ntok);
     const uint32_t xh_mask = xp_opt ? xh_eff : 0xFFu;
@@ -2124,15 +2270,15 @@ void Window::layer(std::vector<mtl::Dispatch>& ds, int l, int ntok, int64_t pos0
         push(ds, d);
     };
     if (xp_opt) {
-        xf_mask = gemv_xmask(T(b + "ffn_gate_inp.weight"), N, ntok) |
+        xf_mask = gemv_xmask(*router_tensor(l).first, N, ntok) |
                   (fuse_shexp ? 16u : (gemv_xmask(t_shg, N, ntok) | gemv_xmask(t_shu, N, ntok))) |
                   gemv_xmask(T(b + "ffn_gate_inp_shexp.weight"), N, ntok);
         if (stream_ && st_pred_) {
             const int nl_pred = loop_next_layer(l);
             if (nl_pred >= 0 && nl_pred < G_NL)
-                xf_mask |= gemv_xmask(T("blk." + std::to_string(nl_pred) + ".ffn_gate_inp.weight"), N, ntok);
+                xf_mask |= gemv_xmask(*router_tensor(nl_pred).first, N, ntok);
             if (predL2_.ptr && !lp_ && l + 2 < G_NL)
-                xf_mask |= gemv_xmask(T("blk." + std::to_string(l + 2) + ".ffn_gate_inp.weight"), N, ntok);
+                xf_mask |= gemv_xmask(*router_tensor(l + 2).first, N, ntok);
         }
         const gguf::Tensor &tg_e = T(b + "ffn_gate_exps.weight"), &td_e = T(b + "ffn_down_exps.weight");
         auto iq_f16_m = [](int ty) {
@@ -2152,8 +2298,11 @@ void Window::layer(std::vector<mtl::Dispatch>& ds, int l, int ntok, int64_t pos0
     }
     gr_read(ds, b + "hc_ffn", true, XF_, false, ntok, xf_mask);
     act_rot(ds, XF_, N, ntok);
-    const gguf::Tensor& trt = T(b + "ffn_gate_inp.weight");
-    gemv(ds, trt, XF_, logits_, 512, ntok);
+    auto router_gemv = [&](int rl, const mtl::Buffer& dst_b, size_t dst_off) {
+        const auto [rt, rbuf] = router_tensor(rl);
+        gemv(ds, *rt, XF_, dst_b, 512, ntok, dst_off, rbuf);
+    };
+    router_gemv(l, logits_, 0);
     nb_ = true;
     if (loop_has(l, kMoeGate)) loop_lora(ds, l, kMoeGate, XF_.b, N, logits_, 0, 512, ntok);   // before the top-k reads the logits
     static const bool zero_cut_on = !(std::getenv("STRATA_METAL_ZERO_CUT") && std::string(std::getenv("STRATA_METAL_ZERO_CUT")) == "0");
@@ -2162,12 +2311,10 @@ void Window::layer(std::vector<mtl::Dispatch>& ds, int l, int ntok, int64_t pos0
         const int nl_pred = loop_next_layer(l);
         if (nl_pred >= 0 && nl_pred < G_NL && !(zero_cut_on && st_ && st_->layer_pinned_resident(nl_pred))) {
             nb_ = true;   // beside the router GEMV
-            gemv(ds, T("blk." + std::to_string(nl_pred) + ".ffn_gate_inp.weight"), XF_, predL_, 512, ntok,
-                 (size_t) l * MAXT * 512 * 4);
+            router_gemv(nl_pred, predL_, (size_t) l * MAXT * 512 * 4);
             if (predL2_.ptr && !lp_ && l + 2 < G_NL) {
                 nb_ = true;
-                gemv(ds, T("blk." + std::to_string(l + 2) + ".ffn_gate_inp.weight"), XF_, predL2_, 512, ntok,
-                     (size_t) l * MAXT * 512 * 4);
+                router_gemv(l + 2, predL2_, (size_t) l * MAXT * 512 * 4);
             }
             nb_ = true;
         }
@@ -2615,6 +2762,14 @@ bool Window::run(int Tn, const int32_t* tokens, int64_t pos0, bool head, int32_t
     }
     tp_pre_ = now_ms();
     const bool sel = !(fuse_ && pos0 + Tn <= G_BUD);
+    {
+        // M4 Pro (16 GPU cores) calibration via qsa_select_bench --f16:
+        // narrow windows (Tn<=3) starve cores past ~384K cells, while wide DFlash2 windows (Tn>=5) saturate 16 cores up to ~640K.
+        static const bool on = !(std::getenv("STRATA_METAL_TOPK_SPLIT") && std::string(std::getenv("STRATA_METAL_TOPK_SPLIT")) == "0");
+        static const int64_t min_env = std::getenv("STRATA_METAL_TOPK_SPLIT_MIN") ? std::atoll(std::getenv("STRATA_METAL_TOPK_SPLIT_MIN")) : 0;
+        const int64_t min_cells = min_env > 0 ? min_env : (Tn <= 3 ? 393216 : (Tn <= 4 ? 524288 : 655360));
+        tk_split_now_ = on && sel && !rows_ && pos0 + Tn > min_cells;
+    }
     kv_pos0_ = pos0;
     kv_sel_ = sel;
     kv_hot_nocut_ = false;
@@ -2636,7 +2791,7 @@ bool Window::run(int Tn, const int32_t* tokens, int64_t pos0, bool head, int32_t
                                : (((((Tn * 2 + (head ? 1 : 0)) * 2 + hp_) * (MAXT + 1)) + pend_fold_) * 2 + (sel ? 1 : 0)) * 2 +
                                      (mrope_on() ? 1 : 0);
     const int64_t key = rows_ ? (int64_t) base_key
-                              : (((((int64_t) base_key * 16 + eff_passes) * 16 + fold_passes) * 2 + (cd_active ? 1 : 0)) * 2 + (kv_hot_nocut_ ? 1 : 0));
+                              : ((((((int64_t) base_key * 16 + eff_passes) * 16 + fold_passes) * 2 + (cd_active ? 1 : 0)) * 2 + (kv_hot_nocut_ ? 1 : 0)) * 2 + (tk_split_now_ ? 1 : 0));
     mrope_sync(pos0, Tn);
     const int fold_n = pend_fold_;
     pend_fold_ = 0;
@@ -4238,20 +4393,23 @@ void Window::gr_read_m(std::vector<mtl::Dispatch>& ds, const std::string& pre, m
                mtl::Arg::B(xn_), mtl::Arg::V(a)};
     d1.grid[0] = HC; d1.grid[1] = ntok; d1.tg[0] = 256;
     push(ds, d1);
+    static const bool hc_fast = !(std::getenv("STRATA_METAL_HC_FAST") && std::string(std::getenv("STRATA_METAL_HC_FAST")) == "0");
+    const bool q8_fast = q8 && hc_fast && ntok >= 2;
     mtl::Dispatch d2;
-    const char* dn = q8 ? "gr_down_q8_8_8" : "gr_down_8_8";
+    const char* dn = q8_fast ? "gr_down_q8_4_2_r2" : (q8 ? "gr_down_q8_8_8" : "gr_down_8_8");
     d2.p = P(lib_, dn, mtl::Constants().i(1, ntok), std::string(dn) + "#" + std::to_string(ntok));
     d2.args = {mtl::Arg::B(WB, tdn.offset), mtl::Arg::B(WB, tin.offset), mtl::Arg::B(xn_), mtl::Arg::B(lo_),
                mtl::Arg::B(inj_out), mtl::Arg::V(a)};
-    d2.grid[0] = LR + HC; d2.tg[0] = 256;
+    d2.grid[0] = q8_fast ? (LR + HC + 3) / 4 : LR + HC; d2.tg[0] = q8_fast ? 128 : 256;
     push(ds, d2);
     mtl::Dispatch d3;
-    const char* up = q8 ? "gr_up_q8" : "gr_up";
+    const bool q8_up_fast = q8_fast && HC == 4;
+    const char* up = q8_up_fast ? "gr_up_q8_l1" : (q8 ? "gr_up_q8" : "gr_up");
     d3.p = P(lib_, up, mtl::Constants().i(1, ntok), std::string(up) + "#" + std::to_string(ntok));
     GrArgs au = a;
     au.n_tok = MAXT;
     d3.args = {mtl::Arg::B(WB, tup.offset), mtl::Arg::B(lo_), mtl::Arg::B(xn_), mtl::Arg::B(out.b), mtl::Arg::V(au)};
-    d3.grid[0] = N / 16; d3.tg[0] = 256;
+    d3.grid[0] = N / 16; d3.tg[0] = q8_up_fast ? 64 : 256;
     push(ds, d3);
 }
 
@@ -4635,6 +4793,8 @@ struct Window::PromptGemm {
         XS, HS, YE, yr, gsh, ush, hh, ys, sgv, emb, embh, pkey, pval, keyn, qn, gated, normW, gU, gW, glgo, gMo;
     mtl::Buffer WD, WU, Wqkv, Wz, Wal, Wbe, Wout, Wq, Wk, Wv, Wiq, Wik, Wr, Wsg, Wshg, Wshu, Wshd, Wpk, Wpv;
     mtl::Buffer mixr;   // Gyro: the rotated gate/up input rows [MT][N]
+    mtl::Buffer tkcand, tkcnt;   // qsa_topk_part_p / _merge_p scratch
+    int tk_smax = 0;
 };
 
 int Window::prompt_chunk_rows() const { return pg_ ? pg_->MT : 0; }
@@ -4743,6 +4903,9 @@ bool Window::prompt_gemm_init(std::string& err) {
         p.qfull = F32(MT * G_QFULL); p.kcur = F32(MT * G_KV); p.vcur = F32(MT * G_KV); p.iqr = F32(MT * G_IQR); p.ikr = F32(MT * G_ID);
         p.qcur = F32(MT * G_QOUT); p.qcurh = F16(MT * G_QOUT); p.qidx = F32(MT * G_IH * G_ID); p.scores = F32(MT * (size_t) MB);
         p.qids = AB(4 * MT * G_BUD);
+        p.tk_smax = std::max(1, (MB + 4095) / 4096);
+        p.tkcand = AB(4 * MT * (size_t) p.tk_smax * kTopkSlot);
+        p.tkcnt = AB(4 * MT * (size_t) p.tk_smax);
         p.part = p.flash ? F32(16) : F32((size_t) p.QS * G_QCHUNKS * G_QH * (G_QD + 2));
         p.XQ = F32(4 * MT * G_QOUT + 3 * (size_t) p.QS * G_QOUT + MT * G_QOUT / 16); p.xqh = F16(MT * G_QOUT);
         p.logits = F32(MT * nexp_); p.ids = AB(4 * MT * TOPK); p.wts = F32(MT * TOPK);
@@ -4922,6 +5085,7 @@ bool Window::prompt_chunk(const int32_t* tokens, int Tn, int64_t pos0, std::stri
     const double t0 = now_ms();
     auto flush_pg_ds = [&]() {
         if (ds.empty()) return;
+        strata::core::progress_allow(30 + T / 8);
         if (stream_) {
             seg_T_ = T;
             cut_ids_ = p.ids.as<int32_t>();
@@ -4935,6 +5099,7 @@ bool Window::prompt_chunk(const int32_t* tokens, int Tn, int64_t pos0, std::stri
         } else {
             cx_->run_graph(ds);
         }
+        strata::core::progress_allow(0);
         ds.clear();
         cuts.clear();
         waits.clear();
@@ -5043,7 +5208,19 @@ bool Window::prompt_chunk(const int32_t* tokens, int Tn, int64_t pos0, std::stri
                                                mtl::Arg::B(p.scores), mtl::Arg::V(a)},
                   (uint32_t) (((pos0 + T) / 4 + 1 + 63) / 64), (T + 15) / 16, 128);
             }
-            D(PP(p.lqsa, "qsa_topk"), {mtl::Arg::B(p.scores), mtl::Arg::B(p.qids), mtl::Arg::V(a)}, T, 1, 1024);
+            static const bool tsplit = !(std::getenv("STRATA_PROMPT_TOPK_SPLIT") && std::string(std::getenv("STRATA_PROMPT_TOPK_SPLIT")) == "0");
+            if (tsplit && pos0 + T > G_BUD) {
+                struct { uint32_t nsplit, stride; } sp{(uint32_t) std::max(1, (int) (((pos0 + T) / 4 + 1 + 4095) / 4096)),
+                                                       (uint32_t) (p.tk_smax * kTopkSlot)};
+                D(PP(p.lqsa, "qsa_topk_part_p"),
+                  {mtl::Arg::B(p.scores), mtl::Arg::B(p.tkcand), mtl::Arg::B(p.tkcnt), mtl::Arg::V(a), mtl::Arg::V(sp)},
+                  sp.nsplit, T, 1024);
+                D(PP(p.lqsa, "qsa_topk_merge_p"),
+                  {mtl::Arg::B(p.scores), mtl::Arg::B(p.tkcand), mtl::Arg::B(p.tkcnt), mtl::Arg::B(p.qids), mtl::Arg::V(a), mtl::Arg::V(sp)},
+                  T, 1, 1024);
+            } else {
+                D(PP(p.lqsa, "qsa_topk"), {mtl::Arg::B(p.scores), mtl::Arg::B(p.qids), mtl::Arg::V(a)}, T, 1, 1024);
+            }
             if (kv_ssd_) {
                 if (p.flash) {
                     const uint32_t nq = (uint32_t) T * G_QOUT;
@@ -5341,14 +5518,20 @@ bool Window::prompt_chunk(const int32_t* tokens, int Tn, int64_t pos0, std::stri
             for (const auto& [ms, k] : v)
                 std::fprintf(stderr, "PG-KPROF %8.2f ms %5.1f%% n=%-4d %s\n", ms, 100.0 * ms / std::max(gpu_sum, 1e-6), acc[k].second, k.c_str());
         } else if (waits.empty()) {
+            strata::core::progress_allow(30 + T / 8);
             cx_->run_graph_seg(ds, cuts, [](void* u, int s) { ((Window*) u)->at_cut(s); }, this);
+            strata::core::progress_allow(0);
         } else {
+            strata::core::progress_allow(30 + T / 8);
             cx_->run_graph_seg(ds, cuts, waits, [](void* u, int s) { ((Window*) u)->at_cut(s); }, this);
+            strata::core::progress_allow(0);
         }
         run_cut_l_ = nullptr;
         cut_ids_ = nullptr;
     } else {
+        strata::core::progress_allow(30 + T / 8);
         cx_->run_graph(ds);
+        strata::core::progress_allow(0);
     }
     pg_ms_ += now_ms() - t0;
     pg_tok_ += T;

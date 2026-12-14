@@ -204,27 +204,64 @@ kernel void gemv16(device const uchar* W [[buffer(0)]], device const half* xp [[
     device const uchar* rp[NR];
     for (int r = 0; r < NR; ++r) rp[r] = W + (ulong)min(row0 + r, int(a.n_out) - 1) * a.row_bytes;
     const int s16n = int(a.n_in) / 16;
-    for (int u = u0 + li; u < u1; u += LPR) {
-        half q[NR][UNIT];
-        float4 sc[NR];
-        for (int r = 0; r < NR; ++r) Dec16<F>::run(rp[r], u, q[r], sc[r], tab);
-        half xs[UNIT];
-        float xsum[2];
-        for (int t = 0; t < NTOK; ++t) {
-            X16<F>::load(xp + t * int(a.x_stride), s16 + t * s16n, u, xs, xsum);
-            for (int r = 0; r < NR; ++r) acc[r][t] += unit_combine16<UNIT>(q[r], sc[r], xs, xsum);
+    // Explicit compile-time token indices for NTOK <= 4 or NR == 1 keep acc in scalar registers via Metal SROA
+    // (cuts IQ4_XS 1,1,4,1 at NTOK=8 by 4.5x!) while avoiding NR==2 register spilling on K-quants at NTOK=5..8.
+    if (NTOK <= 4 || NR == 1) {
+        for (int u = u0 + li; u < u1; u += LPR) {
+            half q[NR][UNIT];
+            float4 sc[NR];
+            for (int r = 0; r < NR; ++r) Dec16<F>::run(rp[r], u, q[r], sc[r], tab);
+            half xs[UNIT];
+            float xsum[2];
+            #define GV16_TOK(T) \
+                if (T < NTOK) { \
+                    X16<F>::load(xp + T * int(a.x_stride), s16 + T * s16n, u, xs, xsum); \
+                    for (int r = 0; r < NR; ++r) acc[r][T] += unit_combine16<UNIT>(q[r], sc[r], xs, xsum); \
+                }
+            GV16_TOK(0) GV16_TOK(1) GV16_TOK(2) GV16_TOK(3)
+            GV16_TOK(4) GV16_TOK(5) GV16_TOK(6) GV16_TOK(7)
+            #undef GV16_TOK
+        }
+    } else {
+        for (int u = u0 + li; u < u1; u += LPR) {
+            half q[NR][UNIT];
+            float4 sc[NR];
+            for (int r = 0; r < NR; ++r) Dec16<F>::run(rp[r], u, q[r], sc[r], tab);
+            half xs[UNIT];
+            float xsum[2];
+            for (int t = 0; t < NTOK; ++t) {
+                X16<F>::load(xp + t * int(a.x_stride), s16 + t * s16n, u, xs, xsum);
+                for (int r = 0; r < NR; ++r) acc[r][t] += unit_combine16<UNIT>(q[r], sc[r], xs, xsum);
+            }
         }
     }
     constexpr int RPT = RS * RG * NR;
-    for (int r = 0; r < NR; ++r)
-        for (int t = 0; t < NTOK; ++t) {
-            const float v = lane_sum<LPR>(acc[r][t]);
-            if (KS == 1) {
-                if (li == 0 && row0 + r < int(a.n_out)) y[t * int(a.y_stride) + row0 + r] = v;
-            } else if (li == 0) {
-                red[(ks * RPT + lrow0 + r) * 8 + t] = v;
-            }
+    if (NTOK <= 4 || NR == 1) {
+        for (int r = 0; r < NR; ++r) {
+            #define GV16_RED(T) \
+                if (T < NTOK) { \
+                    const float v = lane_sum<LPR>(acc[r][T]); \
+                    if (KS == 1) { \
+                        if (li == 0 && row0 + r < int(a.n_out)) y[T * int(a.y_stride) + row0 + r] = v; \
+                    } else if (li == 0) { \
+                        red[(ks * RPT + lrow0 + r) * 8 + T] = v; \
+                    } \
+                }
+            GV16_RED(0) GV16_RED(1) GV16_RED(2) GV16_RED(3)
+            GV16_RED(4) GV16_RED(5) GV16_RED(6) GV16_RED(7)
+            #undef GV16_RED
         }
+    } else {
+        for (int r = 0; r < NR; ++r)
+            for (int t = 0; t < NTOK; ++t) {
+                const float v = lane_sum<LPR>(acc[r][t]);
+                if (KS == 1) {
+                    if (li == 0 && row0 + r < int(a.n_out)) y[t * int(a.y_stride) + row0 + r] = v;
+                } else if (li == 0) {
+                    red[(ks * RPT + lrow0 + r) * 8 + t] = v;
+                }
+            }
+    }
     if (KS > 1) {
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (ks == 0 && li == 0)
@@ -241,7 +278,7 @@ kernel void gemv16(device const uchar* W [[buffer(0)]], device const half* xp [[
                     GV16(F, 8, 2, 4, 1) GV16(F, 4, 2, 4, 1) GV16(F, 4, 1, 4, 1) GV16(F, 32, 1, 8, 2) GV16(F, 16, 1, 8, 4) \
                     GV16(F, 2, 1, 4, 1) GV16(F, 2, 2, 4, 1) GV16(F, 1, 1, 4, 1)
 GV16_SET(T_Q2_K) GV16_SET(T_Q3_K) GV16_SET(T_Q4_K) GV16_SET(T_Q5_K) GV16_SET(T_Q6_K) GV16_SET(T_Q8_0)
-GV16_SET(T_IQ4_XS) GV16_SET(T_IQ3_XXS) GV16_SET(T_IQ3_S) GV16_SET(T_Q2_0) GV16_SET(T_NVFP4)
+GV16_SET(T_IQ4_XS) GV16_SET(T_IQ3_XXS) GV16_SET(T_IQ3_S) GV16_SET(T_Q2_0) GV16_SET(T_NVFP4) GV16_SET(T_BF16)
 #endif   // STRATA_METAL_F16
 
 // gemv_cat: two matrices of the same format and n_in over the same x in one dispatch - rows [0, n_split) are W's

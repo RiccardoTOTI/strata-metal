@@ -7,7 +7,10 @@ This project is a specialized Apple Silicon (Metal 4) fork of **[Strata](https:/
 - **Strata** (`https://github.com/Niko1221/Strata`)
   - Copyright (c) 2026 Niko1221 and the Strata contributors
   - License: MIT License
-  - Base engine, GDN/QSA/MoE Metal foundations, conversation cache/spill infrastructure, OpenAI/Anthropic HTTP server.
+  - Base engine, GDN/QSA/MoE Metal foundations, conversation cache/spill infrastructure (including PRs `#9663`, `#9668`, `#9670`, `#9703`), OpenAI/Anthropic HTTP server.
+- **qoder3/Strata** (`https://github.com/qoder3/Strata`)
+  - License: MIT License
+  - Apple Silicon Metal fork contributions ported and calibrated here (`gr_down_q8_4_2_r2`, `gr_up_q8_l1`, SROA `gemv16` unroll, `BF16` `gemv16`, `STRATA_METAL_ROUTER_BF16`, `STRATA_METAL_CUT_SKIP`, and Phase 4d QSA split top-k / `qsa_score_t` adaptations).
 - **ggml / llama.cpp quant layouts** (`third_party/ggml`, `third_party/strata-ggml`)
   - Copyright (c) The ggml authors
   - License: MIT License
