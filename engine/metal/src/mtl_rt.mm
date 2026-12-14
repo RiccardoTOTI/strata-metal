@@ -1131,8 +1131,12 @@ double Context::run_graph_seg(const std::vector<Dispatch>& ds, const std::vector
         id<MTLSharedEvent> ev_cpu = impl_->ev_cpu;
         const uint64_t base = impl_->ev_v;
         // Split very long cut sequences (e.g. 72 looped layers x 2 Split-MoE cuts = 144 cuts) across back-to-back
-        // command buffers (<= 48 cuts each) committed up front on the same serial queue.
-        constexpr size_t kMaxCutsPerCb = 48;
+        // command buffers (<= 48 cuts each by default; overridable via STRATA_METAL_SEG_MAX_CUTS for diagnosis).
+        const size_t max_cuts_per_cb = [] {
+            const char* e = std::getenv("STRATA_METAL_SEG_MAX_CUTS");
+            const int v = e ? std::atoi(e) : 48;
+            return (size_t) (v > 0 ? v : 48);
+        }();
         NSMutableArray<id<MTLCommandBuffer>>* cbs = [NSMutableArray array];
         std::vector<size_t> cut_cb(cuts.size(), 0);
         id<MTLCommandBuffer> cb = [impl_->q commandBufferWithUnretainedReferences];
@@ -1158,7 +1162,7 @@ double Context::run_graph_seg(const std::vector<Dispatch>& ds, const std::vector
                 [cb encodeWaitForEvent:ev_cpu value:base + s + 1];
                 ++cb_cuts;
                 const bool pair_done = waits.empty() || s + 1 >= cuts.size() || cuts[s + 1] > waits[s];
-                if (cb_cuts >= kMaxCutsPerCb && s + 1 < cuts.size() && pair_done) {
+                if (cb_cuts >= max_cuts_per_cb && s + 1 < cuts.size() && pair_done) {
                     [cbs addObject:cb];
                     cb = [impl_->q commandBufferWithUnretainedReferences];
                     cb_cuts = 0;

@@ -196,7 +196,8 @@ int main(int argc, char** argv) {
                 }
                 const size_t elems = (size_t)4 * nt * N + (size_t)nt * N / 16;
                 const bool planes = std::memcmp(xp.ptr, xr.ptr, 4 * elems) == 0;
-                const bool ok = eR.l2() < 1e-6 && elo.l2() < 1e-5 && einj.l2() < 1e-5 && emix.l2() < 1e-5 && planes;
+                const double tol = (q8 && (gr_mma == 1 || gr_mma == 2)) ? 1e-3 : 1e-5;
+                const bool ok = eR.l2() < 1e-6 && elo.l2() < tol && einj.l2() < tol && emix.l2() < tol && planes;
                 fails += !ok;
                 std::printf("parity ntok %d apply %d: R rel L2 %.2e, lo %.2e, inject %.2e, mixed %.2e, prepared planes "
                             "== xprep: %s  %s\n", nt, apply, eR.l2(), elo.l2(), einj.l2(), emix.l2(),

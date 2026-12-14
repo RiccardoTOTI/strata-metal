@@ -1513,6 +1513,15 @@ bool Window::init(const strata::core::ModelGeometry& g, strata::core::SessionSta
         if (!st_->load_dense(f_, *cx_, skip, W_, err)) return false;
         const char* esm = std::getenv("STRATA_METAL_SPLIT_MOE");
         split_moe_ = !sx_on_ && !(esm && *esm && std::atoi(esm) == 0);
+        if (split_moe_ && !cx_->has_family_apple(9)) {
+            const char* force = std::getenv("STRATA_METAL_SPLIT_MOE_FORCE");
+            if (!(force && *force && std::atoi(force) != 0)) {
+                split_moe_ = false;
+                std::fprintf(stderr,
+                             "strata metal: Apple8/older GPU (%s): disabling Split-MoE overlap (issue #1; set STRATA_METAL_SPLIT_MOE_FORCE=1 to override)\n",
+                             cx_->device_name().c_str());
+            }
+        }
         if (const char* ets = std::getenv("STRATA_METAL_TAIL_SKIP"); ets && *ets) {
             tail_skip_ = std::max(0.0f, std::min(0.25f, (float) std::atof(ets)));
             if (tail_skip_ > 0.0f) split_moe_ = true;   // tail-skip runs inside the role-1 plan builder
@@ -1645,7 +1654,20 @@ Window::GemvPlan Window::plan_gemv(const gguf::Tensor& t, int x_n, int ntok) con
     const int n_in = (int) t.shape[0], n_out = t.shape.size() > 1 ? (int) t.shape[1] : 1;
     const int ty = t.type;
     // Opt-in dense MMA + M4 tile tuning (STRATA_METAL_DENSE_MMA: 0=off, 1=mma16+tiles, 2=mma32+tiles, 3=tiles only)
-    static const int dmma = [] { const char* e = std::getenv("STRATA_METAL_DENSE_MMA"); return e ? std::atoi(e) : 0; }();
+    static const int dmma = [this] {
+        const char* e = std::getenv("STRATA_METAL_DENSE_MMA");
+        int v = e ? std::atoi(e) : 0;
+        if (v == 2 && !cx_->has_family_apple(9)) {
+            const char* force = std::getenv("STRATA_METAL_DENSE_MMA_FORCE");
+            if (!(force && *force && std::atoi(force) != 0)) {
+                std::fprintf(stderr,
+                             "strata metal: Apple8/older GPU (%s): downgrading DENSE_MMA=2 (f32 tiles) -> 1 (f16 tiles, f32 accum) (issue #1; set STRATA_METAL_DENSE_MMA_FORCE=1 to override)\n",
+                             cx_->device_name().c_str());
+                v = 1;
+            }
+        }
+        return v;
+    }();
     pl.dmma = dmma;
     if ((dmma == 1 || dmma == 2) && x_n == n_in && (n_in % 128 == 0) && ntok >= 6 && ntok <= MAXT) {
         pl.use_mma =
@@ -1816,7 +1838,20 @@ void Window::gr_read(std::vector<mtl::Dispatch>& ds, const std::string& pre, boo
     // STRATA_METAL_HC_MMA: 0=off (default), 1=half KS=8 (fastest), 2=f32 KS=8 (strict FP32 parity, 3.4x faster at T=8), 3=half KS=4
     // Measured on M4 Pro via gr_parity --bench: gr_down_q8_8_8 saturates 264 GB/s at T<=2, while MMA wins by 3.5-3.8x at T>=3;
     // gr_up_mma wins from T>=2 (272 GB/s at T=2, 234 GB/s at T=8).
-    static const int hc_mma = [] { const char* e = std::getenv("STRATA_METAL_HC_MMA"); return e ? std::atoi(e) : 0; }();
+    static const int hc_mma = [this] {
+        const char* e = std::getenv("STRATA_METAL_HC_MMA");
+        int v = e ? std::atoi(e) : 0;
+        if (v == 2 && !cx_->has_family_apple(9)) {
+            const char* force = std::getenv("STRATA_METAL_HC_MMA_FORCE");
+            if (!(force && *force && std::atoi(force) != 0)) {
+                std::fprintf(stderr,
+                             "strata metal: Apple8/older GPU (%s): downgrading HC_MMA=2 (f32 tiles) -> 1 (f16 tiles, f32 accum) (issue #1; set STRATA_METAL_HC_MMA_FORCE=1 to override)\n",
+                             cx_->device_name().c_str());
+                v = 1;
+            }
+        }
+        return v;
+    }();
     mtl::Dispatch d2;
     static const bool hcld = std::getenv("STRATA_METAL_HCLD") && std::string(std::getenv("STRATA_METAL_HCLD")) == "1";   // OFF (measured -10.9%, 4 of 4 rounds, M5 Max UD-Q4_K_XL): the HC kernels' units loaded two or three at a time, bitwise the same; registers and occupancy, as the earlier gemvu / moeu unrolls
     const bool use_down_mma = hc_mma > 0 && q8 && !injf && ntok >= 3;
@@ -3009,17 +3044,25 @@ bool Window::stream_arena(std::string& err) {
                          ferr.empty() ? "" : (" (failed: " + ferr + ")").c_str());
         }
     }
-    if (split_moe_ || tail_skip_ > 0.0f) {
+    {
         const int n_zc = st_ ? st_->pinned_resident_layers() : 0;
-        const int dmma = [] { const char* e = std::getenv("STRATA_METAL_DENSE_MMA"); return e ? std::atoi(e) : 0; }();
-        const int hcmma = [] { const char* e = std::getenv("STRATA_METAL_HC_MMA"); return e ? std::atoi(e) : 0; }();
+        int dmma = [] { const char* e = std::getenv("STRATA_METAL_DENSE_MMA"); return e ? std::atoi(e) : 0; }();
+        if (dmma == 2 && !cx_->has_family_apple(9)) {
+            const char* force = std::getenv("STRATA_METAL_DENSE_MMA_FORCE");
+            if (!(force && *force && std::atoi(force) != 0)) dmma = 1;
+        }
+        int hcmma = [] { const char* e = std::getenv("STRATA_METAL_HC_MMA"); return e ? std::atoi(e) : 0; }();
+        if (hcmma == 2 && !cx_->has_family_apple(9)) {
+            const char* force = std::getenv("STRATA_METAL_HC_MMA_FORCE");
+            if (!(force && *force && std::atoi(force) != 0)) hcmma = 1;
+        }
         const bool kvnocut = std::getenv("STRATA_METAL_KV_HOT_NOCUT") && std::atoi(std::getenv("STRATA_METAL_KV_HOT_NOCUT")) != 0;
         std::fprintf(stderr, "strata metal stream: Split-MoE overlap %s, Zero-Cut %d/%d layers, adaptive tail-skip %.3f (min_res=%.2f)%s%s%s%s%s\n",
                      split_moe_ ? "ON" : "off", n_zc, G_NL, tail_skip_, tail_keep_min_,
                      metal_f16() ? ", F16 dense GEMV ON" : "",
                      metal_moe_f16() ? ", MoE F16 ON" : "",
                      dmma ? ", Dense MMA ON" : "",
-                     hcmma ? ", HC MMA ON" : "",
+                     hcmma ? (hcmma == 2 ? ", HC MMA(f32) ON" : ", HC MMA(f16) ON") : "",
                      (kv_ssd_ && kvnocut) ? ", MFlashKV hot-nocut ON" : "");
     }
     g_stream_window = this;

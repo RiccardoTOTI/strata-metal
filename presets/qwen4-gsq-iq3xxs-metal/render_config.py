@@ -16,14 +16,27 @@ def detect_ram_gib() -> float:
         return 24.0
 
 
+def detect_apple_gen() -> int:
+    """Return Apple Silicon M-series generation (1 for M1, 2 for M2, 4 for M4, etc.), or 0 if unknown."""
+    try:
+        brand = subprocess.check_output(["sysctl", "-n", "machdep.cpu.brand_string"], text=True).strip()
+        for tok in brand.split():
+            if len(tok) >= 2 and tok[0] == "M" and tok[1:].isdigit():
+                return int(tok[1:])
+    except Exception:
+        pass
+    return 0
+
+
 def default_arena_gb(ram_gib: float, mode: str, max_context: int, kv_ssd: bool) -> str:
-    # GSQ-RCO-IQ3_XXS total experts file is ~11.0 GB; FWHT K4V4 + FP16 indexer + MFlashKV keeps KV constant in RAM.
+    # GSQ-RCO-IQ3_XXS total experts file is ~11.0 GB raw (~12.7 GB padded across 4 arena size classes for 10,240/10,240 Zero-Cut);
+    # FWHT K4V4 + FP16 indexer + MFlashKV keeps KV constant in RAM (~360 MiB hot pool).
     if ram_gib >= 44:
-        return "11.5"  # 100% resident on 48+ GB Macs
+        return "12.8"  # 100% resident (40/40 Zero-Cut) on 48+ GB Macs
     if ram_gib >= 30:
         if max_context >= 1048576:
-            return {"t1": "11.5", "t2": "11.0", "t3": "10.5"}[mode]
-        return "11.5" if mode == "t1" else "11.0"
+            return {"t1": "12.8", "t2": "11.5", "t3": "10.5"}[mode]
+        return "12.8" if mode == "t1" else "11.0"
     if ram_gib >= 22:
         if kv_ssd:
             if max_context >= 1048576:
@@ -134,6 +147,8 @@ def main() -> int:
             mask_path = Path(args.reap_mask).resolve()
 
     ram_gib = detect_ram_gib()
+    apple_gen = detect_apple_gen()
+    is_pre_m3 = 0 < apple_gen <= 2  # M1/M2 (Apple7/Apple8): issue #1 guard for HC_MMA=2 & SPLIT_MOE=1
     use_kv_ssd = (args.kv_ssd or args.max_context > 262144) and (not args.no_kv_ssd)
     use_idx_fp16 = not args.no_idx_fp16
     arena_gb = args.arena_gb or default_arena_gb(ram_gib, args.mode, args.max_context, use_kv_ssd)
@@ -216,14 +231,14 @@ def main() -> int:
         "STRATA_METAL_ARENA_GB": str(arena_gb),
         "STRATA_METAL_WIRE_ARENA": "1",
         "STRATA_METAL_PREFETCH": "0",
-        "STRATA_METAL_SPLIT_MOE": "1",
+        "STRATA_METAL_SPLIT_MOE": "0" if is_pre_m3 else "1",
         "STRATA_METAL_F16": "1",
         "STRATA_METAL_SEG_FILL": "cut",
         "STRATA_METAL_PROMPT_STANDALONE": "1",
         "STRATA_METAL_PROMPT_CHUNK": str(prompt_chunk),
         "STRATA_METAL_GDN_SCANF": "1",
         "STRATA_CACHE_MESSAGE_BOUNDARY": "1",
-        "STRATA_METAL_HC_MMA": "2",
+        "STRATA_METAL_HC_MMA": "1" if is_pre_m3 else "2",
         "STRATA_METAL_DENSE_MMA": "1",
         "STRATA_METAL_MOE_F16": "1",
         "STRATA_METAL_MOE_OPT": "1",

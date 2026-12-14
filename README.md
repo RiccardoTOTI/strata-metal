@@ -67,6 +67,9 @@ Every kernel-level optimization is **opt-in via environment variables**, keeping
    - Adds `seg_timing` / `seg_filler` counters to `Window::print_prof()` and unlocks safe streaming `stepprof` (non-mutating `GdnArgs.commit = 0`, `R_` save/restore, `run_ds` vs. `run_graph` cut overhead comparison, and per-stage `GB/s` / `GB/tok` budget).
 11. **Verification Hygiene Fix (`scripts/verify_metal.sh`)**
    - Excludes `scripts/verify_metal.sh` itself from its own macOS home-path hygiene grep so `./scripts/verify_metal.sh` passes all 5/5 checks cleanly.
+12. **Apple8 / M1–M2 Compatibility Guards & 32 GB+ Zero-Cut Auto-Sizing ([#1](https://github.com/RiccardoTOTI/strata-metal/issues/1))**
+   - Automatically downgrades `STRATA_METAL_HC_MMA=2` and `STRATA_METAL_DENSE_MMA=2` (FP32 tiles) to mode `1` (FP16 tiles, FP32 accumulation) and disables `STRATA_METAL_SPLIT_MOE` on Apple8/older GPUs (`!has_family_apple(9)`, M1/M2), preventing `#879` non-finite logits while keeping M3/M4/M5 byte-identical.
+   - Sizes the default `T=1` expert arena to `12.8 GB` on 32 GB+ Macs in `presets/qwen4-gsq-iq3xxs-metal/render_config.py` so all `10,240/10,240` experts fit resident (`40/40` Zero-Cut, `0` cuts, `STRATA_METAL_FLAT=1`).
 
 ---
 
@@ -110,6 +113,21 @@ Each task is verified with `repro_metal.py` checks **plus live Python `exec()` u
 | `qsa dense` | `2.64 ms` (`83.9 GB/s`) | **`2.28 ms`** | **`97.0 GB/s`** |
 | **Whole `T=8` GPU** | `39.44 ms` (`80.3 GB/s`, `29.4%`) | **`32.53 ms`** | **`101.5 GB/s`** (`37.2%` of `273 GB/s`) |
 
+### 4. Community Benchmarks — Apple M2 Pro 32 GB (`200 GB/s`)
+
+Measured by **[@leoperleo](https://github.com/leoperleo)** ([#1](https://github.com/RiccardoTOTI/strata-metal/issues/1)) on **Mac mini M2 Pro 32 GB (macOS 27.2)** using `bench/repro_metal.py --contexts 0,32768,131072` with the default `setup.sh` config rendered for M2 (`ARENA_GB=12.8`, Zero-Cut `40/40` with all `10,240/10,240` experts resident, `HC_MMA=1` FP16 tiles, `SPLIT_MOE=0`, `DFlash 2 --spec 8 --draft-conf 0.35`):
+
+| 0K Mode | Pass | Think Decode (`tok/s`) | Direct Decode (`tok/s`) | Mean (`tok/s`) | RSS (`GB`) |
+|:---|:---:|---:|---:|---:|---:|
+| **Default M2 Pro 32 GB** (`ARENA_GB=12.8`, `HC_MMA=1`, `0` cuts) | **3/3** | **`91.2`** | **`81.2`** | **`87.8`** | `15.07` |
+
+| Context | Actual Tokens | Cold Prefill (`tok/s`) | Decode (`tok/s`) | Warm Reuse (`cached` / `TTFT`) | 3-Needle NIAH | RSS (`GB`) |
+|:---|---:|---:|---:|:---|:---:|---:|
+| **32K** | `32,682` | `417.7` (`78.2s`) | `50.6 / 42.4` | `32,841 tok` in **`0.65s`** | **3/3 (`OK`)** | `15.38` |
+| **128K** | `130,984` | `399.1` (`328.2s`) | `43.8 / 46.3` | `131,143 tok` in **`0.73s`** | **3/3 (`OK`)** | `15.27` |
+
+> Zero `#879` non-finite errors, zero swap growth across `0K → 128K`, flat `~15.1–15.4 GB` RSS, and `GR_Q8=1 GR_MMA=2 ./build-q4-metal/gr_parity` **ALL PASS** on M2 Pro.
+
 ---
 
 ## Quality & Numerical Parity
@@ -120,7 +138,7 @@ All new Metal kernels are verified against **double-precision (`fp64`) CPU refer
 |:---|:---|:---|
 | **Zero-Cut Fast Path** (`STRATA_METAL_ZERO_CUT`) | **Bit-exact** (skips empty `plan_b_` and unused predictor GEMVs only) | `40/40` resident layers |
 | **MFlashKV Hot-Pool Zero-Cut** (`STRATA_METAL_KV_HOT_NOCUT=1`) | **Bit-exact** (`physical_slot == logical_cell` proved by `O(1)` `max_contig_blk >= n_blks`; auto-fallback above `hot_cells`) | `resolve=0.0 ms`, `0` misses/evicts |
-| **HC `simdgroup_matrix`** (`HC_MMA=2`, FP32 tiles + FP32 accum) | `R rel L2 <= 3.4e-8`, `lo <= 6.6e-7`, `inject <= 6.7e-7`, `mixed <= 1.0e-7`; prepared `xprep` planes **bitwise identical** | `GR_Q8=1 GR_MMA=4 ./build-q4-metal/gr_parity` (**ALL PASS**) |
+| **HC `simdgroup_matrix`** (`HC_MMA=2` FP32 / `HC_MMA=1` FP16) | FP32 (`M3+`): `R rel L2 <= 3.4e-8`, `lo <= 6.6e-7`, `inject <= 6.7e-7`, `mixed <= 1.0e-7`; FP16 (`M1/M2` default): `lo <= 3.2e-4`, `inject <= 4.4e-4`; prepared `xprep` planes **bitwise identical** | `GR_Q8=1 GR_MMA=4` & `GR_MMA=2 ./build-q4-metal/gr_parity` (**ALL PASS** on M4 Pro & M2 Pro) |
 | **Dense `simdgroup_matrix`** (`gemv_mma32` / `gemv_mma16`) | `mma32 rel L2 <= 9.6e-7`; `mma16 rel L2 <= 5.0e-4` (FP16 inputs, FP32 accum — higher precision than FP16-accum `gemv16`); **window == 1 token: bitwise** | `./build-q4-metal/mma_parity` & `--fast` (**ALL PASS**) |
 | **FP16 Routed IQ MoE** (`STRATA_METAL_MOE_F16=1`) | `h rel L2 ~6.2e-4`, `y rel L2 ~4.3e-4` across all 6 GSQ-RCO IQ formats (`IQ3_S`, `IQ3_XXS`, `IQ2_S`, `IQ2_XS`, `IQ2_XXS`, `IQ1_M`); $2^{-4}$ prescaling prevents FP16 SwiGLU overflow | `EXPERT_F16=1 QUANT_CTAB=1 ./build-q4-metal/expert_parity` (**ALL PASS**) |
 | **End-to-End Stability & Functional Quality** | Zero NaN/Inf (`STRATA_METAL_NFCHECK=1`) across all modes (`F16=0`, `DENSE_MMA=0`, `MOE_F16=0`, `HC_MMA=1`, `ARENA_GB=9.5` with cuts, corrupt-cache recovery); **240/240** exact greedy token parity between Phase 2 baseline and Sprint 1+2 default stack (`+4.67%` median A/B decode `128.56 → 134.57 tok/s`, `3/3` pairs won, `16.9 GB` footprint, `0 B` extra RAM); **3/3 PASS + `EXEC_OK`** on `LRUCache`, `merge_intervals`, and `(17^25) mod 100 = 57` (`111.93 → 127.64 tok/s`, `+14.0%` pre-EOS mean) | End-to-end suite + `./scripts/verify_metal.sh` (**5/5 PASS**) |
@@ -138,7 +156,7 @@ All new Metal kernels are verified against **double-precision (`fp64`) CPU refer
 Every version tag (`v*`) publishes a standalone `macos-arm64-metal4` archive on [GitHub Releases](https://github.com/RiccardoTOTI/strata-metal/releases) (includes `bin/strata`, relocatable `bin/metal/` MSL kernels & quant header, presets, and SHA-256):
 
 ```bash
-VERSION=v0.2.29-metal.1
+VERSION=v0.2.30-metal.1
 curl -fL "https://github.com/RiccardoTOTI/strata-metal/releases/download/${VERSION}/strata-metal-${VERSION}-macos-arm64-metal4.tar.gz" -o strata-metal.tar.gz
 tar -xzf strata-metal.tar.gz
 cd "strata-metal-${VERSION}-macos-arm64-metal4"
