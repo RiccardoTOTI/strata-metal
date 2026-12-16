@@ -124,6 +124,11 @@ jobs:
           VER: ${{ steps.ver.outputs.version }}
         run: ./scripts/package_release.sh "$VER"
 
+      - name: Package OMK-ready macOS arm64 Python wheel
+        env:
+          VER: ${{ steps.ver.outputs.version }}
+        run: python3 scripts/package_wheel.py --version "$VER" --build-dir build-q4-metal --vision-bin build-vision/bin/strata-vision --out-dir dist
+
       - name: Upload workflow artifact
         uses: actions/upload-artifact@v4
         with:
@@ -131,6 +136,8 @@ jobs:
           path: |
             dist/strata-metal-${{ steps.ver.outputs.version }}-macos-arm64-metal4.tar.gz
             dist/strata-metal-${{ steps.ver.outputs.version }}-macos-arm64-metal4.sha256
+            dist/strata_metal-*.whl
+            dist/strata_metal-*.whl.sha256
 
       - name: Publish GitHub Release
         env:
@@ -142,6 +149,8 @@ jobs:
         run: |
           TAR="dist/strata-metal-${VER}-macos-arm64-metal4.tar.gz"
           SHA="dist/strata-metal-${VER}-macos-arm64-metal4.sha256"
+          WHL=(dist/strata_metal-*.whl)
+          WHL_SHA=(dist/strata_metal-*.whl.sha256)
           CHECKSUM="$(awk '{print $1}' "$SHA")"
           NOTES_FILE="$(mktemp)"
           {
@@ -157,10 +166,10 @@ jobs:
           } > "$NOTES_FILE"
 
           if gh release view "$VER" >/dev/null 2>&1; then
-            gh release upload "$VER" "$TAR" "$SHA" --clobber
+            gh release upload "$VER" "$TAR" "$SHA" "${WHL[@]}" "${WHL_SHA[@]}" --clobber
           else
             FLAGS=(--title "Strata-Metal ${VER}" --notes-file "$NOTES_FILE" --generate-notes)
             if [[ "$IS_PRE" == "true" ]]; then FLAGS+=(--prerelease); fi
             if [[ "$IS_DRAFT" == "true" ]]; then FLAGS+=(--draft); fi
-            gh release create "$VER" "$TAR" "$SHA" "${FLAGS[@]}"
+            gh release create "$VER" "$TAR" "$SHA" "${WHL[@]}" "${WHL_SHA[@]}" "${FLAGS[@]}"
           fi
