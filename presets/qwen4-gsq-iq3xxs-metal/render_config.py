@@ -99,7 +99,7 @@ def main() -> int:
     ap.add_argument("--uncensored", action="store_true", help="Enable optional runtime control vector (cvec-nht.gguf, weights untouched)")
     ap.add_argument("--no-cvec", action="store_true", help="Explicitly disable control vector (default)")
     ap.add_argument("--loop-cd-omega", type=float, default=0.0, help="Optional LoopCD-Hidden weight inside <think> for t2/t3 (e.g. 0.15)")
-    ap.add_argument("--gdn-ckpt-f16", action="store_true", help="Opt-in FP16 GDN checkpoint packing (-47.8% checkpoint RAM/SSD)")
+    ap.add_argument("--gdn-ckpt-f16", action="store_true", help="Opt-in FP16 GDN checkpoint packing (-47.8%% checkpoint RAM/SSD)")
     ap.add_argument("--no-vision", action="store_true", help="Disable elastic CPU Vision sidecar")
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=10101)
