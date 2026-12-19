@@ -79,16 +79,18 @@ bool ExpertStream::open(const gguf::File& f, const std::vector<std::string>& blo
     nl_ = (int) block_prefix.size();
     if (!open_file(f.path, err)) return false;
     lay_.resize((size_t) nl_);
-    if (const gguf::Tensor* g0 = f.find(block_prefix[0] + "ffn_gate_exps.weight");
-        g0 && g0->shape.size() >= 3 && g0->shape[2] > 0 && g0->shape[2] <= NE)
-        ne_ = (int) g0->shape[2];
+    const gguf::Tensor* g0 = f.find(block_prefix[0] + "ffn_gate_exps.weight");
+    const gguf::Tensor* u0 = f.find(block_prefix[0] + "ffn_up_exps.weight");
+    if (const gguf::Tensor* ref_e = g0 ? g0 : u0;
+        ref_e && ref_e->shape.size() >= 3 && ref_e->shape[2] > 0 && ref_e->shape[2] <= NE)
+        ne_ = (int) ref_e->shape[2];
     for (int l = 0; l < nl_; ++l) {
         const std::string& b = block_prefix[(size_t) l];
         const gguf::Tensor* g = f.find(b + "ffn_gate_exps.weight");
         const gguf::Tensor* u = f.find(b + "ffn_up_exps.weight");
         const gguf::Tensor* d = f.find(b + "ffn_down_exps.weight");
-        if (!g || !u || !d) { err = "metal stream: " + b + " has no routed experts"; return false; }
-        lay_[(size_t) l] = {g->offset, g->bytes / ne_, u->offset, u->bytes / ne_, d->offset, d->bytes / ne_, -1};
+        if (!u || !d) { err = "metal stream: " + b + " has no routed experts"; return false; }
+        lay_[(size_t) l] = {g ? g->offset : 0, g ? g->bytes / ne_ : 0, u->offset, u->bytes / ne_, d->offset, d->bytes / ne_, -1};
     }
     // the expert-contiguous copy beside the GGUF, when it is this GGUF's (sizes in its header) and its first and
     // last experts match the GGUF's bytes
@@ -119,7 +121,7 @@ bool ExpertStream::open(const gguf::File& f, const std::vector<std::string>& blo
                     const int e = l == 0 ? 0 : ne_ - 1;
                     std::vector<uint8_t> a(x.gs + x.us + x.ds), b(a.size());
                     ok = ok && ::pread(cfd, a.data(), a.size(), (off_t) (off[(size_t) l] + (uint64_t) e * a.size())) == (ssize_t) a.size() &&
-                         ::pread(fd_, b.data(), x.gs, (off_t) (x.g + (uint64_t) e * x.gs)) == (ssize_t) x.gs &&
+                         (x.gs == 0 || ::pread(fd_, b.data(), x.gs, (off_t) (x.g + (uint64_t) e * x.gs)) == (ssize_t) x.gs) &&
                          ::pread(fd_, b.data() + x.gs, x.us, (off_t) (x.u + (uint64_t) e * x.us)) == (ssize_t) x.us &&
                          ::pread(fd_, b.data() + x.gs + x.us, x.ds, (off_t) (x.d + (uint64_t) e * x.ds)) == (ssize_t) x.ds &&
                          a == b;
@@ -437,7 +439,7 @@ void ExpertStream::read_part(int s, int l, int e, int part) {
     const uint64_t dst = k == 0 ? 0 : (k == 1 ? x.gs : x.gs + x.us);
     const uint64_t a = len * (uint64_t) p / (uint64_t) split_ / 4096 * 4096;
     const uint64_t b = p + 1 == split_ ? len : len * (uint64_t) (p + 1) / (uint64_t) split_ / 4096 * 4096;
-    if (b > a && !read(host_[(size_t) s] + dst + a, b - a, src + a)) {
+    if (b > a && len > 0 && !read(host_[(size_t) s] + dst + a, b - a, src + a)) {
         std::fprintf(stderr, "strata metal stream: reading expert %d of layer %d failed\n", e, l);
         std::exit(6);
     }
@@ -696,8 +698,11 @@ bool ExpertStream::make_arena(mtl::Context& cx, uint64_t budget, const std::stri
         if (grow && !grow(sb)) { stopped = true; break; }
         std::vector<std::pair<int, int>> order(fill.begin() + (long) done, fill.begin() + (long) j);
         std::sort(order.begin(), order.end(), [&](const auto& a, const auto& b) {
-            return lay_[(size_t) a.first].g + (uint64_t) a.second * lay_[(size_t) a.first].gs <
-                   lay_[(size_t) b.first].g + (uint64_t) b.second * lay_[(size_t) b.first].gs;
+            const uint64_t oa = lay_[(size_t) a.first].gs ? (lay_[(size_t) a.first].g + (uint64_t) a.second * lay_[(size_t) a.first].gs)
+                                                          : (lay_[(size_t) a.first].u + (uint64_t) a.second * lay_[(size_t) a.first].us);
+            const uint64_t ob = lay_[(size_t) b.first].gs ? (lay_[(size_t) b.first].g + (uint64_t) b.second * lay_[(size_t) b.first].gs)
+                                                          : (lay_[(size_t) b.first].u + (uint64_t) b.second * lay_[(size_t) b.first].us);
+            return oa < ob;
         });
         const std::vector<int> first_free = next_free;
         {

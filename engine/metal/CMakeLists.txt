@@ -205,3 +205,17 @@ target_link_libraries(window_probe PRIVATE strata_metal_kernels strata_metal_hos
 # teacher-forced scoring of token lists on the decode window (the Qwen4 exactness gate: tests/qwen4/q4_drift.py reads its .tf.bin files)
 add_executable(q4_tf_probe probe/q4_tf_probe.cpp)
 target_link_libraries(q4_tf_probe PRIVATE strata_metal_kernels strata_metal_host strata_metal_kernels)
+
+# Standalone Mistral 5 NemoChonk-Nano-95B Metal engine (opt-in; never alters Qwen4 `strata` target)
+option(STRATA_BUILD_NEMOCHONK_METAL "Build standalone NemoChonk-Nano-95B Metal engine (strata-nemochonk)" ON)
+if(STRATA_BUILD_NEMOCHONK_METAL)
+  add_executable(strata-nemochonk
+    src/nemochonk/nc_engine.cpp
+    src/nemochonk/nc_main.cpp
+    src/engine/stream.cpp)
+  target_include_directories(strata-nemochonk PRIVATE src src/nemochonk ${STRATA_ROOT}/include)
+  target_compile_definitions(strata-nemochonk PRIVATE
+    STRATA_GGML_COMMON_DEFAULT="${GGML_COMMON}"
+    STRATA_METAL_KERNELS_DEFAULT="${CMAKE_CURRENT_SOURCE_DIR}/kernels")
+  target_link_libraries(strata-nemochonk PRIVATE mtl_rt)
+endif()

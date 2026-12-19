@@ -91,6 +91,9 @@ def collect_entries(
         add_file(f"strata_metal/{py}", pkg_dir / py)
 
     add_file("strata_metal/bin/strata", strata_exe, mode=0o100755)
+    nc_exe = build_dir / "strata-nemochonk"
+    if nc_exe.is_file():
+        add_file("strata_metal/bin/strata-nemochonk", nc_exe, mode=0o100755)
     if vision_bin is not None and vision_bin.is_file():
         add_file("strata_metal/bin/strata-vision", vision_bin, mode=0o100755)
 

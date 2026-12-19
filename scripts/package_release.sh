@@ -20,6 +20,9 @@ mkdir -p "$STAGE_DIR/$PKG_NAME/bin/metal/kernels" \
          "$STAGE_DIR/$PKG_NAME/bench" \
          "$STAGE_DIR/$PKG_NAME/scripts"
 cp -p "$BUILD_DIR/strata" "$STAGE_DIR/$PKG_NAME/bin/strata"
+if [[ -x "$BUILD_DIR/strata-nemochonk" ]]; then
+  cp -p "$BUILD_DIR/strata-nemochonk" "$STAGE_DIR/$PKG_NAME/bin/strata-nemochonk"
+fi
 if [[ -x "$VISION_BIN" ]]; then
   cp -p "$VISION_BIN" "$STAGE_DIR/$PKG_NAME/bin/strata-vision"
 fi
