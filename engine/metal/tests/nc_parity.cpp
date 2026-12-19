@@ -6,6 +6,7 @@
 //        nc_moe_up_relu2 + nc_moe_down_sum (IQ1_S, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, MXFP4).
 
 #include "mtl_rt.h"
+#include "nemochonk/nc_draft.h"
 #include "ref_quant.h"
 
 #include <algorithm>
@@ -609,7 +610,8 @@ int main() {
         };
         const uint32_t D_LAT = 256, FF = 256, NE = 16, K = 4, T_GRP = 16;
         const uint32_t max_ent = T_GRP * K;
-        auto b_plan = cx.alloc((1026 + 3 * max_ent) * 4);
+        const uint32_t up_gx = (FF + 63) / 64, dn_gx = (D_LAT + 63) / 64;
+        auto b_plan = cx.alloc((1026 + 3 * max_ent + 7 + 3 * (max_ent / 16 + 512 + 16)) * 4);
         auto b_ids = cx.alloc(max_ent * 4), b_w = cx.alloc(max_ent * 4);
         auto b_x = cx.alloc(T_GRP * D_LAT * 4);
         auto b_h = cx.alloc(max_ent * FF * 4);
@@ -629,7 +631,8 @@ int main() {
         uint32_t n_exp_plan = 512;
         mtl::Dispatch dpl; dpl.p = &p_plan; dpl.grid[0] = 1; dpl.tg[0] = 512;
         dpl.args = {mtl::Arg::B(b_ids), mtl::Arg::B(b_w), mtl::Arg::B(b_plan),
-                    mtl::Arg::V(T_GRP), mtl::Arg::V(K), mtl::Arg::V(n_exp_plan), mtl::Arg::V(max_ent)};
+                    mtl::Arg::V(T_GRP), mtl::Arg::V(K), mtl::Arg::V(n_exp_plan), mtl::Arg::V(max_ent),
+                    mtl::Arg::V(up_gx), mtl::Arg::V(dn_gx)};
         cx.run({dpl});
 
         struct NcMoeGrpArgs {
@@ -1010,6 +1013,225 @@ int main() {
                 }
                 all_ok &= check_rel((std::string("reuse_gemv16_") + dt.sfx).c_str(), {by.as<float>(), by.as<float>() + M}, r1, 2e-3);
             }
+        }
+    }
+
+    // 10. Round 3 parity: Matrix-Unit grouped MoE (up_mm + down_mm + indirect dispatch),
+    //     multi-token gemv16 (NTOK=4, 7 with NR=1), GDP verify/prefix-fold, and SuffixDrafter.
+    {
+        struct NcMoeGrpArgs {
+            uint32_t n_in, n_out, row_bytes, mat_off, top_k, layer_ord, n_exp, use_smap, max_ent, pad;
+            uint64_t mat_stride;
+            float relu_limit;
+        };
+        const struct { int t; const char* sfx; } moe_types[] = {
+            {ref::IQ1_S, "iq1s"}, {ref::IQ2_XXS, "iq2xxs"}, {ref::IQ2_XS, "iq2xs"},
+            {ref::IQ2_S, "iq2s"}, {ref::IQ3_XXS, "iq3xxs"}, {ref::MXFP4, "mxfp4"},
+        };
+        const uint32_t D_LAT = 256, FF = 256, NE = 8, K = 4, T_MM = 32;
+        const uint32_t max_ent = T_MM * K;
+        const uint32_t up_gx = (FF + 63) / 64, dn_gx = (D_LAT + 63) / 64;
+        const size_t tile_base = 1026 + 3 * max_ent;
+        auto b_plan = cx.alloc((tile_base + 7 + 3 * (max_ent / 16 + 512 + 16)) * 4);
+        auto b_ids = cx.alloc(max_ent * 4), b_w = cx.alloc(max_ent * 4);
+        auto b_x = cx.alloc(T_MM * D_LAT * 4);
+        auto b_h = cx.alloc(max_ent * FF * 4);
+        auto b_yp = cx.alloc(max_ent * D_LAT * 4);
+        auto b_y = cx.alloc(T_MM * D_LAT * 4);
+        auto b_dummy = cx.alloc(64);
+        for (uint32_t i = 0; i < T_MM * D_LAT; ++i) b_x.as<float>()[i] = rng.sym() * 0.5f;
+        for (uint32_t t = 0; t < T_MM; ++t) {
+            for (uint32_t k = 0; k < K; ++k) {
+                // Force > 16 entries on expert 0/1 and < 16 on others to test multi-tile + tail!
+                b_ids.as<int>()[t * K + k] = (k == 0) ? 0 : (int)((t * 3 + k * 5) % NE);
+                b_w.as<float>()[t * K + k] = 0.2f + 0.1f * (float)k;
+            }
+        }
+        auto p_plan = cx.pipeline(lib, "nc_moe_plan");
+        auto p_comb = cx.pipeline(lib, "nc_moe_combine_grouped");
+        uint32_t n_exp_plan = 512;
+        mtl::Dispatch dpl; dpl.p = &p_plan; dpl.grid[0] = 1; dpl.tg[0] = 512;
+        dpl.args = {mtl::Arg::B(b_ids), mtl::Arg::B(b_w), mtl::Arg::B(b_plan),
+                    mtl::Arg::V(T_MM), mtl::Arg::V(K), mtl::Arg::V(n_exp_plan), mtl::Arg::V(max_ent),
+                    mtl::Arg::V(up_gx), mtl::Arg::V(dn_gx)};
+        cx.run({dpl});
+
+        for (auto mt : moe_types) {
+            const uint32_t rb_up = (uint32_t)ref::row_bytes(mt.t, D_LAT);
+            const uint32_t rb_dn = (uint32_t)ref::row_bytes(mt.t, FF);
+            const uint64_t up_sz = (uint64_t)FF * rb_up;
+            const uint64_t dn_sz = (uint64_t)D_LAT * rb_dn;
+            auto b_up = cx.alloc(NE * up_sz), b_dn = cx.alloc(NE * dn_sz);
+            ref::random_blocks(mt.t, b_up.as<uint8_t>(), NE * FF, D_LAT, 701 + mt.t * 17, 0.05f);
+            ref::random_blocks(mt.t, b_dn.as<uint8_t>(), NE * D_LAT, FF, 907 + mt.t * 23, 0.05f);
+
+            auto pu = cx.pipeline(lib, std::string("nc_moe_up_mm_") + mt.sfx);
+            auto pd = cx.pipeline(lib, std::string("nc_moe_down_mm_") + mt.sfx);
+            NcMoeGrpArgs gau{D_LAT, FF, rb_up, 0, K, 0, NE, 0, max_ent, 0, up_sz, 16.0f};
+            NcMoeGrpArgs gad{FF, D_LAT, rb_dn, 0, K, 0, NE, 0, max_ent, 0, dn_sz, 16.0f};
+            mtl::Dispatch du; du.p = &pu; du.indirect = &b_plan; du.ind_off = tile_base * 4; du.tg[0] = 128;
+            du.args = {mtl::Arg::B(b_up), mtl::Arg::B(b_dummy), mtl::Arg::B(b_dummy), mtl::Arg::B(b_dummy),
+                       mtl::Arg::B(b_dummy), mtl::Arg::B(b_plan), mtl::Arg::B(b_x), mtl::Arg::B(b_h), mtl::Arg::V(gau)};
+            mtl::Dispatch dd; dd.p = &pd; dd.indirect = &b_plan; dd.ind_off = (tile_base + 3) * 4; dd.tg[0] = 128;
+            dd.args = {mtl::Arg::B(b_dn), mtl::Arg::B(b_dummy), mtl::Arg::B(b_dummy), mtl::Arg::B(b_dummy),
+                       mtl::Arg::B(b_dummy), mtl::Arg::B(b_plan), mtl::Arg::B(b_h), mtl::Arg::B(b_yp), mtl::Arg::V(gad)};
+            mtl::Dispatch dc; dc.p = &p_comb; dc.grid[0] = (D_LAT + 255) / 256; dc.grid[1] = T_MM; dc.tg[0] = 256;
+            dc.args = {mtl::Arg::B(b_plan), mtl::Arg::B(b_yp), mtl::Arg::B(b_y),
+                       mtl::Arg::V(D_LAT), mtl::Arg::V(K), mtl::Arg::V(max_ent)};
+            cx.run({du, dd, dc});
+
+            std::vector<double> yref(T_MM * D_LAT, 0.0);
+            std::vector<float> wf_u(D_LAT), wf_d(FF);
+            for (uint32_t t = 0; t < T_MM; ++t) {
+                for (uint32_t k = 0; k < K; ++k) {
+                    const int e = b_ids.as<int>()[t * K + k];
+                    std::vector<double> h(FF);
+                    for (uint32_t r = 0; r < FF; ++r) {
+                        ref::dequant(mt.t, b_up.as<uint8_t>() + e * up_sz + r * rb_up, wf_u.data(), D_LAT);
+                        double s = 0.0;
+                        for (uint32_t j = 0; j < D_LAT; ++j) s += (double)wf_u[j] * b_x.as<float>()[t * D_LAT + j];
+                        h[r] = relu2_clamp_d(s, 16.0);
+                    }
+                    for (uint32_t r = 0; r < D_LAT; ++r) {
+                        ref::dequant(mt.t, b_dn.as<uint8_t>() + e * dn_sz + r * rb_dn, wf_d.data(), FF);
+                        double s = 0.0;
+                        for (uint32_t j = 0; j < FF; ++j) s += (double)wf_d[j] * h[j];
+                        yref[t * D_LAT + r] += (double)b_w.as<float>()[t * K + k] * s;
+                    }
+                }
+            }
+            all_ok &= check_rel((std::string("nc_moe_mm_") + mt.sfx).c_str(),
+                                {b_y.as<float>(), b_y.as<float>() + T_MM * D_LAT}, yref, 2e-3);
+        }
+
+        // Multi-token gemv16 (NTOK=4 and NTOK=7, NR=1)
+        {
+            const int lib16 = cx.compile({"quant.metal", "units.metal", "mma.metal", "dense_mm.metal", "gemv.metal"}, "#define STRATA_METAL_F16 1\n");
+            auto pxp = cx.pipeline(lib16, "xprep", mtl::Constants().b(25, true));
+            struct GemvArgs { uint32_t n_in, n_out, n_tok, row_bytes, x_stride, y_stride; };
+            const struct { int t; int k16; const char* sfx; } g16[] = {
+                {ref::BF16, 0, "bf16"}, {ref::Q8_0, 0, "q80"}, {ref::IQ4_XS, 0, "iq4xs"},
+                {ref::Q4_K, 2, "q4k"}, {ref::Q5_K, 2, "q5k"}, {ref::Q6_K, 2, "q6k"},
+            };
+            const uint32_t M = 64, K = 512;
+            const uint32_t ntoks[] = {4u, 7u};
+            for (uint32_t NT : ntoks) {
+                const uint64_t plane = (uint64_t)NT * K;
+                auto bx = cx.alloc(plane * 4), bxp = cx.alloc((4 * plane + plane / 16 + (3 * plane + 1) / 2) * 4), by = cx.alloc(NT * M * 4);
+                for (uint64_t i = 0; i < plane; ++i) bx.as<float>()[i] = rng.sym();
+                mtl::Dispatch dxp; dxp.p = &pxp; dxp.grid[0] = (uint32_t)((NT * (K / 16) + 63) / 64); dxp.tg[0] = 64;
+                dxp.args = {mtl::Arg::B(bx), mtl::Arg::B(bxp), mtl::Arg::V(K), mtl::Arg::V(NT)};
+                cx.run({dxp});
+                for (auto dt : g16) {
+                    const uint32_t rb = (uint32_t)ref::row_bytes(dt.t, K);
+                    auto bw = cx.alloc(M * rb);
+                    ref::random_blocks(dt.t, bw.as<uint8_t>(), M, K, 2345 + dt.t * 13 + NT, 0.05f);
+                    auto pg = cx.pipeline(lib16, "gemv16_" + std::to_string(dt.t) + "_8_1_4_1", mtl::Constants().i(0, (int)NT));
+                    const uint64_t xh_off = (4 * plane + plane / 16) * 4 + (uint64_t)dt.k16 * plane * 2;
+                    GemvArgs ga{K, M, NT, rb, K, M};
+                    mtl::Dispatch dg; dg.p = &pg; dg.grid[0] = (M + 15) / 16; dg.tg[0] = 128;
+                    dg.args = {mtl::Arg::B(bw), mtl::Arg::B(bxp, xh_off), mtl::Arg::B(bxp, 4 * plane * 4),
+                               mtl::Arg::B(by), mtl::Arg::V(ga)};
+                    cx.run({dg});
+                    std::vector<double> rref(NT * M, 0.0);
+                    std::vector<float> wf(K);
+                    for (uint32_t r = 0; r < M; ++r) {
+                        ref::dequant(dt.t, bw.as<uint8_t>() + r * rb, wf.data(), K);
+                        for (uint32_t t = 0; t < NT; ++t) {
+                            double s = 0.0;
+                            for (uint32_t j = 0; j < K; ++j) s += (double)wf[j] * bx.as<float>()[t * K + j];
+                            rref[t * M + r] = s;
+                        }
+                    }
+                    std::string label = "gemv16_t" + std::to_string(NT) + "_" + dt.sfx;
+                    all_ok &= check_rel(label.c_str(), {by.as<float>(), by.as<float>() + NT * M}, rref, 2e-3);
+                }
+            }
+        }
+
+        // GDP verify (commit=0) + prefix fold (m=3 of T=6) vs sequential T=1
+        {
+            const uint32_t H = 24, D = 128, V = 64, R = 3;
+            const uint32_t dq = H * D, dk = R * dq, dv = R * H * V, C = dq + dk + dv;
+            const uint32_t T_V = 6, M_ACC = 3;
+            auto bq = cx.alloc(T_V * dq * 4), bk = cx.alloc(T_V * dk * 4), bv = cx.alloc(T_V * dv * 4);
+            auto bcw = cx.alloc(C * 4 * 4), bm = cx.alloc(T_V * C * 4);
+            auto ba = cx.alloc(T_V * H * 4), bb = cx.alloc(T_V * R * H * 4);
+            auto bsa = cx.alloc(H * 4), bsdt = cx.alloc(H * 4);
+            auto bc_seq = cx.alloc(3 * C * 4), bs_seq = cx.alloc(H * V * D * 4);
+            auto bc_vrf = cx.alloc(3 * C * 4), bs_vrf = cx.alloc(H * V * D * 4);
+            auto bo = cx.alloc(T_V * H * V * 4);
+            for (uint32_t i = 0; i < T_V * dq; ++i) bq.as<float>()[i] = rng.sym() * 0.4f;
+            for (uint32_t i = 0; i < T_V * dk; ++i) bk.as<float>()[i] = rng.sym() * 0.4f;
+            for (uint32_t i = 0; i < T_V * dv; ++i) bv.as<float>()[i] = rng.sym() * 0.4f;
+            for (uint32_t i = 0; i < C * 4; ++i) bcw.as<float>()[i] = rng.sym() * 0.3f;
+            for (uint32_t i = 0; i < T_V * H; ++i) ba.as<float>()[i] = rng.sym();
+            for (uint32_t i = 0; i < T_V * R * H; ++i) bb.as<float>()[i] = rng.sym();
+            for (uint32_t i = 0; i < H; ++i) { bsa.as<float>()[i] = -0.5f - rng.uni(); bsdt.as<float>()[i] = rng.sym() * 0.2f; }
+            for (uint32_t i = 0; i < 3 * C; ++i) { float v = rng.sym() * 0.2f; bc_seq.as<float>()[i] = v; bc_vrf.as<float>()[i] = v; }
+            for (uint32_t i = 0; i < H * V * D; ++i) { float v = rng.sym() * 0.1f; bs_seq.as<float>()[i] = v; bs_vrf.as<float>()[i] = v; }
+
+            auto p_conv = cx.pipeline(lib, "nc_gdp_conv_silu");
+            auto p_step = cx.pipeline(lib, "nc_gdp_step");
+
+            // 1) Sequential T=1 reference for first M_ACC tokens
+            for (uint32_t t = 0; t < M_ACC; ++t) {
+                uint32_t one = 1u;
+                mtl::Dispatch dc; dc.p = &p_conv; dc.grid[0] = (C + 255) / 256; dc.tg[0] = 256;
+                dc.args = {mtl::Arg::B(bq, t * dq * 4), mtl::Arg::B(bk, t * dk * 4), mtl::Arg::B(bv, t * dv * 4),
+                           mtl::Arg::B(bcw), mtl::Arg::B(bc_seq), mtl::Arg::B(bm),
+                           mtl::Arg::V(C), mtl::Arg::V(one), mtl::Arg::V(dq), mtl::Arg::V(dk), mtl::Arg::V(dv), mtl::Arg::V(one)};
+                GdpStepArgs ga{H, D, V, R, C, one, 1u, 0.0f, 1e-6f, 1.0f / std::sqrt((float)D)};
+                mtl::Dispatch ds; ds.p = &p_step; ds.grid[0] = H; ds.tg[0] = 128;
+                ds.args = {mtl::Arg::B(bm), mtl::Arg::B(ba, t * H * 4), mtl::Arg::B(bb, t * R * H * 4),
+                           mtl::Arg::B(bsa), mtl::Arg::B(bsdt), mtl::Arg::B(bs_seq), mtl::Arg::B(bo), mtl::Arg::V(ga)};
+                cx.run({dc, ds});
+            }
+            // 2) Verify T=6 (commit=0) then fold prefix M_ACC=3 (commit=1)
+            {
+                uint32_t zero = 0u, tv = T_V;
+                mtl::Dispatch dc; dc.p = &p_conv; dc.grid[0] = (C + 255) / 256; dc.tg[0] = 256;
+                dc.args = {mtl::Arg::B(bq), mtl::Arg::B(bk), mtl::Arg::B(bv),
+                           mtl::Arg::B(bcw), mtl::Arg::B(bc_vrf), mtl::Arg::B(bm),
+                           mtl::Arg::V(C), mtl::Arg::V(tv), mtl::Arg::V(dq), mtl::Arg::V(dk), mtl::Arg::V(dv), mtl::Arg::V(zero)};
+                GdpStepArgs ga{H, D, V, R, C, tv, 0u, 0.0f, 1e-6f, 1.0f / std::sqrt((float)D)};
+                mtl::Dispatch ds; ds.p = &p_step; ds.grid[0] = H; ds.tg[0] = 128;
+                ds.args = {mtl::Arg::B(bm), mtl::Arg::B(ba), mtl::Arg::B(bb),
+                           mtl::Arg::B(bsa), mtl::Arg::B(bsdt), mtl::Arg::B(bs_vrf), mtl::Arg::B(bo), mtl::Arg::V(ga)};
+                cx.run({dc, ds});
+            }
+            {
+                uint32_t one = 1u, ma = M_ACC;
+                mtl::Dispatch dc; dc.p = &p_conv; dc.grid[0] = (C + 255) / 256; dc.tg[0] = 256;
+                dc.args = {mtl::Arg::B(bq), mtl::Arg::B(bk), mtl::Arg::B(bv),
+                           mtl::Arg::B(bcw), mtl::Arg::B(bc_vrf), mtl::Arg::B(bm),
+                           mtl::Arg::V(C), mtl::Arg::V(ma), mtl::Arg::V(dq), mtl::Arg::V(dk), mtl::Arg::V(dv), mtl::Arg::V(one)};
+                GdpStepArgs ga{H, D, V, R, C, ma, 1u, 0.0f, 1e-6f, 1.0f / std::sqrt((float)D)};
+                mtl::Dispatch ds; ds.p = &p_step; ds.grid[0] = H; ds.tg[0] = 128;
+                ds.args = {mtl::Arg::B(bm), mtl::Arg::B(ba), mtl::Arg::B(bb),
+                           mtl::Arg::B(bsa), mtl::Arg::B(bsdt), mtl::Arg::B(bs_vrf), mtl::Arg::B(bo), mtl::Arg::V(ga)};
+                cx.run({dc, ds});
+            }
+            std::vector<double> cref(bc_seq.as<float>(), bc_seq.as<float>() + 3 * C);
+            std::vector<double> sref(bs_seq.as<float>(), bs_seq.as<float>() + H * V * D);
+            all_ok &= check_rel("nc_gdp_fold_conv_state", {bc_vrf.as<float>(), bc_vrf.as<float>() + 3 * C}, cref, 1e-6);
+            all_ok &= check_rel("nc_gdp_fold_ssm_state", {bs_vrf.as<float>(), bs_vrf.as<float>() + H * V * D}, sref, 1e-6);
+        }
+
+        // SuffixDrafter unit test
+        {
+            nc::SuffixDrafter dr;
+            std::vector<int32_t> hist = {10, 20, 30, 40, 50, 60, 70, 99, 10, 20, 30};
+            std::vector<int32_t> out;
+            const size_t n1 = dr.propose(hist, 4, 2, out);
+            const bool ok1 = (n1 == 4 && out[0] == 40 && out[1] == 50 && out[2] == 60 && out[3] == 70);
+            std::printf("[%s] %-34s n=%zu\n", ok1 ? "PASS" : "FAIL", "nc_suffix_drafter_exact", n1);
+            all_ok &= ok1;
+            dr.reset();
+            const size_t n2 = dr.propose({1, 2, 3, 4}, 4, 2, out);
+            const bool ok2 = (n2 == 0);
+            std::printf("[%s] %-34s n=%zu\n", ok2 ? "PASS" : "FAIL", "nc_suffix_drafter_miss", n2);
+            all_ok &= ok2;
         }
     }
 

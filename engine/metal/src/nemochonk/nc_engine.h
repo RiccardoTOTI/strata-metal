@@ -6,6 +6,7 @@
 #include "gguf_lite.h"
 #include "mtl_rt.h"
 #include "nc_config.h"
+#include "nc_draft.h"
 #include "nc_tekken.h"
 
 #include <cstdint>
@@ -21,6 +22,7 @@ struct EngineOpts {
     uint32_t max_ctx = 131072;
     double arena_gb = -1.0;    // <0: auto from arena_budget.h (safe 24 GB cap)
     uint32_t prompt_chunk = 1024; // prefill chunk size (override via STRATA_METAL_PROMPT_CHUNK)
+    int spec_k = 0;               // max suffix-draft tokens per step (opt-in, 0 = off, max 7; --spec / STRATA_METAL_SPEC)
     bool profile = false;
     bool nfcheck = false;
     std::string mask_path;     // optional REAP expert mask (28 x 512 bytes)
@@ -48,6 +50,9 @@ struct StageProfile {
     double lm_head_ms = 0.0;
     uint64_t decode_steps = 0;
     uint64_t prefill_tokens = 0;
+    uint64_t spec_rounds = 0;
+    uint64_t spec_drafted = 0;
+    uint64_t spec_accepted = 0;
 };
 
 class Engine {
@@ -107,8 +112,8 @@ private:
 
     WeightRef wref(const std::string& name, bool required = true) const;
     const mtl::Pipeline& mv_pipe(int ggml_type);
-    const mtl::Pipeline& gemv_pipe(int ggml_type, bool wide);
-    const mtl::Pipeline& gemv16_pipe(int ggml_type, int lpr, int nr, int sg, int ks);
+    const mtl::Pipeline& gemv_pipe(int ggml_type, bool wide, int ntok = 1);
+    const mtl::Pipeline& gemv16_pipe(int ggml_type, int lpr, int nr, int sg, int ks, int ntok = 1);
     const mtl::Pipeline& dq_f16_pipe(int ggml_type);
     const mtl::Pipeline& moe_up_pipe(int ggml_type);
     const mtl::Pipeline& moe_dn_pipe(int ggml_type);
@@ -116,12 +121,16 @@ private:
     const mtl::Pipeline& moe_dn_part_pipe(int ggml_type);
     const mtl::Pipeline& moe_up_grp_pipe(int ggml_type);
     const mtl::Pipeline& moe_dn_grp_pipe(int ggml_type);
+    const mtl::Pipeline& moe_up_mm_pipe(int ggml_type);
+    const mtl::Pipeline& moe_dn_mm_pipe(int ggml_type);
     const mtl::Pipeline& emb_pipe(int ggml_type);
     void ensure_scratch(uint32_t T);
     void save_gdp_snapshot();
     void restore_gdp_snapshot();
     bool has_nonfinite(const float* p, size_t n) const;
-    void run_forward_chunk(const int32_t* tokens, uint32_t T, uint32_t pos0, bool compute_logits);
+    void run_forward_chunk(const int32_t* tokens, uint32_t T, uint32_t pos0, bool compute_logits,
+                           bool commit_gdp = true, bool all_logits = false);
+    void fold_gdp(uint32_t n_accept);
 
     EngineOpts opts_;
     gguf::File gguf_;
@@ -136,6 +145,7 @@ private:
     bool f16_decode_ = true;
     bool use_ctab_ = false;
     bool use_split_moe_ = true;
+    bool use_moe_mm_ = true;
     int gemv16_wide_lpr_ = 16;
 
     int lib_ = -1;
@@ -148,9 +158,9 @@ private:
     mtl::Pipeline p_router_, p_router_pred_;
     mtl::Pipeline p_moe_reduce_, p_moe_plan_, p_moe_combine_;
     mtl::Pipeline p_xprep_, p_act_f16_, p_gemm_f16_;
-    std::map<int, mtl::Pipeline> p_mv_, p_gemv_w_, p_gemv_n_, p_dq_f16_;
-    std::map<std::string, mtl::Pipeline> p_gemv16_;
-    std::map<int, mtl::Pipeline> p_moe_up_, p_moe_dn_, p_moe_up_d1_, p_moe_dn_part_, p_moe_up_grp_, p_moe_dn_grp_, p_emb_;
+    std::map<int, mtl::Pipeline> p_mv_, p_dq_f16_;
+    std::map<std::string, mtl::Pipeline> p_gemv_, p_gemv16_;
+    std::map<int, mtl::Pipeline> p_moe_up_, p_moe_dn_, p_moe_up_d1_, p_moe_dn_part_, p_moe_up_grp_, p_moe_dn_grp_, p_moe_up_mm_, p_moe_dn_mm_, p_emb_;
 
     WeightRef w_tok_embd_, w_output_, w_output_norm_, w_hc_head_read_;
     std::vector<LayerWeights> lw_;
@@ -159,6 +169,10 @@ private:
     // Persistent state
     std::vector<mtl::Buffer> gdp_conv_;   // [32] each [3, 16896] F32
     std::vector<mtl::Buffer> gdp_state_;  // [32] each [24, 64, 128] F32
+    // Verify buffers for speculative prefix-fold (allocated when spec_k > 0)
+    std::vector<mtl::Buffer> v_q_, v_k_, v_v_, v_alpha_, v_beta_;
+    SuffixDrafter drafter_;
+    std::vector<int32_t> draft_buf_;
     std::vector<mtl::Buffer> dsa_k_;      // [8] each [max_ctx, 256] F16
     std::vector<mtl::Buffer> dsa_v_;      // [8] each [max_ctx, 256] F16
     std::vector<mtl::Buffer> dsa_kidx_;   // [8] each [max_ctx, 128] F16

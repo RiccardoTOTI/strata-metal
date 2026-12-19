@@ -13,6 +13,7 @@
 //     sigmoid router + score-space bias, unbiased probs normalized * 3.16)
 
 // Expects quant.metal compiled ahead of it in cx.compile({"quant.metal", "nemochonk.metal"}).
+#include <metal_simdgroup_matrix>
 
 constant uint NC_D_MODEL = 3072u;
 constant uint NC_STREAMS = 3u;
@@ -1905,14 +1906,20 @@ kernel void nc_moe_reduce(device const float* y_part [[buffer(0)]],
     y_out[ulong(t) * ulong(n_out) + d] = sum;
 }
 
-// Grouped Prefill MoE Plan: deterministic grouping of (T * top_k) assignments by expert id (0..511).
+// Grouped Prefill MoE Plan: deterministic grouping of (T * top_k) assignments by expert id (0..511),
+// plus load-balanced TM=16 tile list & Metal indirect dispatch grids for Matrix-Unit MoE prefill.
 // Plan layout (int32):
-//   [0]                     = g_count
-//   [1..512]                = g_exp[512]
-//   [513..1025]             = g_start[513]
-//   [1026..1026+max_ent)    = e_tok
-//   [1026+max_ent..+2*M)    = e_w (float bits)
-//   [1026+2*M..+3*M)        = tok_ent (indexed by t * top_k + k)
+//   [0]                         = g_count
+//   [1..512]                    = g_exp[512]
+//   [513..1025]                 = g_start[513]
+//   [1026..1026+max_ent)        = e_tok
+//   [1026+max_ent..+2*M)        = e_w (float bits)
+//   [1026+2*M..+3*M)            = tok_ent (indexed by t * top_k + k)
+//   [tile_base+0..2]            = indirect grid for nc_moe_up_mm   {up_gx, total_tiles, 1}
+//   [tile_base+3..5]            = indirect grid for nc_moe_down_mm {dn_gx, total_tiles, 1}
+//   [tile_base+6]               = total_tiles
+//   [tile_base+7 + 3*ti + 0..2] = tile_info[ti] = {e, s0, valid_m}
+//   where tile_base = 1026 + 3 * max_ent.
 // grid: (1, 1, 1), tg: (512, 1, 1)
 kernel void nc_moe_plan(device const int* ids [[buffer(0)]],
                         device const float* w [[buffer(1)]],
@@ -1921,6 +1928,8 @@ kernel void nc_moe_plan(device const int* ids [[buffer(0)]],
                         constant uint& top_k [[buffer(4)]],
                         constant uint& n_exp [[buffer(5)]],
                         constant uint& max_ent [[buffer(6)]],
+                        constant uint& up_gx [[buffer(7)]],
+                        constant uint& dn_gx [[buffer(8)]],
                         uint tid [[thread_index_in_threadgroup]],
                         uint sg [[simdgroup_index_in_threadgroup]],
                         uint lane [[thread_index_in_simdgroup]]) {
@@ -1931,25 +1940,40 @@ kernel void nc_moe_plan(device const int* ids [[buffer(0)]],
         for (int i = 0; i < ne; ++i) cnt += (ids[i] == e);
     }
     const int has = (cnt > 0) ? 1 : 0;
+    const int n_tiles = (cnt + 15) >> 4;
     const int pg = simd_prefix_exclusive_sum(has);
     const int pe = simd_prefix_exclusive_sum(cnt);
-    threadgroup int s_grp[16], s_ent[16];
-    if (lane == 31u) { s_grp[sg] = pg + has; s_ent[sg] = pe + cnt; }
+    const int pt = simd_prefix_exclusive_sum(n_tiles);
+    threadgroup int s_grp[16], s_ent[16], s_tile[16];
+    if (lane == 31u) {
+        s_grp[sg] = pg + has;
+        s_ent[sg] = pe + cnt;
+        s_tile[sg] = pt + n_tiles;
+    }
     threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint tile_base = 1026u + 3u * max_ent;
     if (tid == 0u) {
-        int og = 0, oe = 0;
+        int og = 0, oe = 0, ot = 0;
         for (uint i = 0; i < 16u; ++i) {
-            const int g = s_grp[i], n = s_ent[i];
-            s_grp[i] = og; s_ent[i] = oe;
-            og += g; oe += n;
+            const int g = s_grp[i], n = s_ent[i], t = s_tile[i];
+            s_grp[i] = og; s_ent[i] = oe; s_tile[i] = ot;
+            og += g; oe += n; ot += t;
         }
         plan[0] = og;
         plan[513 + og] = oe;
+        plan[tile_base + 0u] = int(up_gx);
+        plan[tile_base + 1u] = ot;
+        plan[tile_base + 2u] = 1;
+        plan[tile_base + 3u] = int(dn_gx);
+        plan[tile_base + 4u] = ot;
+        plan[tile_base + 5u] = 1;
+        plan[tile_base + 6u] = ot;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (has) {
         const int gi = s_grp[sg] + pg;
         const int off = s_ent[sg] + pe;
+        const int t0 = s_tile[sg] + pt;
         plan[1 + gi] = e;
         plan[513 + gi] = off;
         const uint e_tok_off = 1026u;
@@ -1963,6 +1987,14 @@ kernel void nc_moe_plan(device const int* ids [[buffer(0)]],
                 plan[tok_ent_off + uint(i)] = off + j;
                 ++j;
             }
+        }
+        const uint ti_base = tile_base + 7u;
+        for (int tb = 0; tb < n_tiles; ++tb) {
+            const int s_start = off + (tb << 4);
+            const int valid_m = min(16, cnt - (tb << 4));
+            plan[ti_base + uint(t0 + tb) * 3u + 0u] = e;
+            plan[ti_base + uint(t0 + tb) * 3u + 1u] = s_start;
+            plan[ti_base + uint(t0 + tb) * 3u + 2u] = valid_m;
         }
     }
 }
@@ -2171,3 +2203,203 @@ INST_MOE2(q6k, T_Q6_K);
 INST_MOE2(q80, T_Q8_0);
 INST_MOE2(mxfp4, T_MXFP4);
 #undef INST_MOE2
+
+// ---- 16. Round 3 Matrix-Unit Grouped MoE Prefill (simdgroup_matrix<half, 8, 8>) ---------------
+// Load-balanced TM=16, TN=64, TK=32, SG=4 (tg=128) launched via Metal indirect dispatch from nc_moe_plan.
+// Cooperative A_sh[16*32] (half) + B_sh[64*32] (half, N x K transposed on load), FP32 accumulators,
+// epilogue through C_sh[16*64] (float) applying nc_relu2_clamp_f (up) or * e_w (down).
+template <int F, bool IS_UP>
+static inline void nc_moe_mm_impl(device const uchar* c0,
+                                  device const uchar* c1,
+                                  device const uchar* c2,
+                                  device const uchar* c3,
+                                  device const uint* smap,
+                                  device const int* plan,
+                                  device const float* x_in,
+                                  device float* y_out,
+                                  constant NcMoeGrpArgs& a,
+                                  threadgroup uint* tab,
+                                  threadgroup half* A_sh,
+                                  threadgroup half* B_sh,
+                                  threadgroup float* C_sh,
+                                  threadgroup int* toks_sh,
+                                  threadgroup float* w_sh,
+                                  uint2 tg_id,
+                                  uint tid,
+                                  uint sg) {
+    const uint tile_base = 1026u + 3u * a.max_ent;
+    const uint ti_base = tile_base + 7u;
+    const int e = plan[ti_base + tg_id.y * 3u + 0u];
+    const int s0 = plan[ti_base + tg_id.y * 3u + 1u];
+    const int valid_m = plan[ti_base + tg_id.y * 3u + 2u];
+    const uint n0 = tg_id.x * 64u;
+
+    device const uchar* ep = nc_exp_ptr_grp(c0, c1, c2, c3, smap, e, a);
+    if (!ep) {
+        for (uint i = tid; i < 1024u; i += 128u) {
+            const uint m = i >> 6u;
+            const uint nl = i & 63u;
+            if (int(m) < valid_m && (n0 + nl) < a.n_out) {
+                y_out[ulong(s0 + int(m)) * ulong(a.n_out) + n0 + nl] = 0.0f;
+            }
+        }
+        return;
+    }
+
+    load_tab<F>(tab, ushort(tid), 128u);
+    if (tid < 16u) {
+        if (int(tid) < valid_m) {
+            if (IS_UP) toks_sh[tid] = plan[1026u + uint(s0) + tid];
+            else       w_sh[tid] = as_type<float>(plan[1026u + a.max_ent + uint(s0) + tid]);
+        } else {
+            toks_sh[tid] = 0;
+            w_sh[tid] = 0.0f;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    simdgroup_float8x8 c00(0.0f), c01(0.0f), c10(0.0f), c11(0.0f);
+    const uint n_sg = sg * 16u;
+    constexpr uint UNIT = uint(fmt<F>::UNIT);
+
+    for (uint k0 = 0u; k0 < a.n_in; k0 += 32u) {
+        // 1. Load A_sh[16 * 32] (half)
+        for (uint i = tid; i < 512u; i += 128u) {
+            const uint m = i >> 5u;
+            const uint kk = i & 31u;
+            if (int(m) < valid_m && (k0 + kk) < a.n_in) {
+                const uint src_row = IS_UP ? uint(toks_sh[m]) : uint(s0 + int(m));
+                A_sh[i] = half(x_in[ulong(src_row) * ulong(a.n_in) + k0 + kk]);
+            } else {
+                A_sh[i] = 0.0h;
+            }
+        }
+        // 2. Dequantize B_sh[64 * 32] (half) using nc_deq_row_unit<F>
+        if (UNIT == 16u) {
+            // 128 threads -> 1 unit per thread (64 rows * 2 units/row)
+            const uint n_loc = tid >> 1u;
+            const uint u_loc = tid & 1u;
+            const uint row = n0 + n_loc;
+            const uint k_off = k0 + u_loc * 16u;
+            threadgroup half* bdst = B_sh + n_loc * 32u + u_loc * 16u;
+            if (row < a.n_out && k_off < a.n_in) {
+                float q[16];
+                const float d = nc_deq_row_unit<F>(ep + ulong(row) * ulong(a.row_bytes), k_off >> 4u, q, tab);
+                for (uint j = 0u; j < 16u; ++j) bdst[j] = half(d * q[j]);
+            } else {
+                for (uint j = 0u; j < 16u; ++j) bdst[j] = 0.0h;
+            }
+        } else {
+            // UNIT == 32: first 64 threads -> 1 unit per row
+            if (tid < 64u) {
+                const uint n_loc = tid;
+                const uint row = n0 + n_loc;
+                threadgroup half* bdst = B_sh + n_loc * 32u;
+                if (row < a.n_out && k0 < a.n_in) {
+                    float q[32];
+                    const float d = nc_deq_row_unit<F>(ep + ulong(row) * ulong(a.row_bytes), k0 >> 5u, q, tab);
+                    for (uint j = 0u; j < 32u; ++j) bdst[j] = half(d * q[j]);
+                } else {
+                    for (uint j = 0u; j < 32u; ++j) bdst[j] = 0.0h;
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        // 3. Matrix-unit accumulate: 4x simdgroup_multiply_accumulate per k-slice
+        for (uint kk = 0u; kk < 32u; kk += 8u) {
+            simdgroup_half8x8 a0, a1, b0, b1;
+            simdgroup_load(a0, A_sh + kk, 32ul);
+            simdgroup_load(a1, A_sh + 8u * 32u + kk, 32ul);
+            simdgroup_load(b0, B_sh + n_sg * 32u + kk, 32ul, ulong2(0, 0), true);
+            simdgroup_load(b1, B_sh + (n_sg + 8u) * 32u + kk, 32ul, ulong2(0, 0), true);
+            simdgroup_multiply_accumulate(c00, a0, b0, c00);
+            simdgroup_multiply_accumulate(c01, a0, b1, c01);
+            simdgroup_multiply_accumulate(c10, a1, b0, c10);
+            simdgroup_multiply_accumulate(c11, a1, b1, c11);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    // 4. Store C tile through shared memory & apply epilogue
+    simdgroup_store(c00, C_sh + n_sg, 64ul);
+    simdgroup_store(c01, C_sh + n_sg + 8u, 64ul);
+    simdgroup_store(c10, C_sh + 8u * 64u + n_sg, 64ul);
+    simdgroup_store(c11, C_sh + 8u * 64u + n_sg + 8u, 64ul);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint i = tid; i < 1024u; i += 128u) {
+        const uint m = i >> 6u;
+        const uint nl = i & 63u;
+        if (int(m) < valid_m && (n0 + nl) < a.n_out) {
+            const float val = C_sh[i];
+            y_out[ulong(s0 + int(m)) * ulong(a.n_out) + n0 + nl] =
+                IS_UP ? nc_relu2_clamp_f(val, a.relu_limit) : (w_sh[m] * val);
+        }
+    }
+}
+
+template <int F>
+kernel void nc_moe_up_mm(device const uchar* c0 [[buffer(0)]],
+                         device const uchar* c1 [[buffer(1)]],
+                         device const uchar* c2 [[buffer(2)]],
+                         device const uchar* c3 [[buffer(3)]],
+                         device const uint* smap [[buffer(4)]],
+                         device const int* plan [[buffer(5)]],
+                         device const float* x_lat [[buffer(6)]],
+                         device float* h_grp [[buffer(7)]],
+                         constant NcMoeGrpArgs& a [[buffer(8)]],
+                         uint2 tg_id [[threadgroup_position_in_grid]],
+                         uint tid [[thread_index_in_threadgroup]],
+                         uint sg [[simdgroup_index_in_threadgroup]]) {
+    threadgroup uint tab[fmt<F>::TAB];
+    threadgroup half A_sh[16u * 32u];
+    threadgroup half B_sh[64u * 32u];
+    threadgroup float C_sh[16u * 64u];
+    threadgroup int toks_sh[16];
+    threadgroup float w_sh[16];
+    nc_moe_mm_impl<F, true>(c0, c1, c2, c3, smap, plan, x_lat, h_grp, a,
+                            tab, A_sh, B_sh, C_sh, toks_sh, w_sh, tg_id, tid, sg);
+}
+
+template <int F>
+kernel void nc_moe_down_mm(device const uchar* c0 [[buffer(0)]],
+                           device const uchar* c1 [[buffer(1)]],
+                           device const uchar* c2 [[buffer(2)]],
+                           device const uchar* c3 [[buffer(3)]],
+                           device const uint* smap [[buffer(4)]],
+                           device const int* plan [[buffer(5)]],
+                           device const float* h_grp [[buffer(6)]],
+                           device float* y_grp [[buffer(7)]],
+                           constant NcMoeGrpArgs& a [[buffer(8)]],
+                           uint2 tg_id [[threadgroup_position_in_grid]],
+                           uint tid [[thread_index_in_threadgroup]],
+                           uint sg [[simdgroup_index_in_threadgroup]]) {
+    threadgroup uint tab[fmt<F>::TAB];
+    threadgroup half A_sh[16u * 32u];
+    threadgroup half B_sh[64u * 32u];
+    threadgroup float C_sh[16u * 64u];
+    threadgroup int toks_sh[16];
+    threadgroup float w_sh[16];
+    nc_moe_mm_impl<F, false>(c0, c1, c2, c3, smap, plan, h_grp, y_grp, a,
+                             tab, A_sh, B_sh, C_sh, toks_sh, w_sh, tg_id, tid, sg);
+}
+
+#define INST_MOE_MM(name, F) \
+    template [[host_name("nc_moe_up_mm_" #name)]]   kernel decltype(nc_moe_up_mm<F>)   nc_moe_up_mm<F>; \
+    template [[host_name("nc_moe_down_mm_" #name)]] kernel decltype(nc_moe_down_mm<F>) nc_moe_down_mm<F>
+
+INST_MOE_MM(iq1s, T_IQ1_S);
+INST_MOE_MM(iq1m, T_IQ1_M);
+INST_MOE_MM(iq2xxs, T_IQ2_XXS);
+INST_MOE_MM(iq2xs, T_IQ2_XS);
+INST_MOE_MM(iq2s, T_IQ2_S);
+INST_MOE_MM(iq3xxs, T_IQ3_XXS);
+INST_MOE_MM(iq3s, T_IQ3_S);
+INST_MOE_MM(q3k, T_Q3_K);
+INST_MOE_MM(q4k, T_Q4_K);
+INST_MOE_MM(q5k, T_Q5_K);
+INST_MOE_MM(q6k, T_Q6_K);
+INST_MOE_MM(q80, T_Q8_0);
+INST_MOE_MM(mxfp4, T_MXFP4);
+#undef INST_MOE_MM

@@ -18,6 +18,7 @@ void usage() {
         "  --context N          Max KV/Indexer context length (default: 131072)\n"
         "  --arena-gb X         SSD-streaming expert arena cap in GB (default: auto)\n"
         "  --prompt-chunk N     Prefill chunk size (default: 1024)\n"
+        "  --spec N             Max suffix-draft tokens for lossless speculative verify (default: 0, max: 7)\n"
         "  --expert-mask PATH   Optional REAP mask file (28 x 512 bytes)\n"
         "  --expert-profile P   Load STRP expert profile for cold-start arena ranking\n"
         "  --dump-profile P     Dump cumulative STRP expert profile on exit/request\n"
@@ -63,6 +64,7 @@ int main(int argc, char** argv) {
         else if (!std::strcmp(a, "-c") || !std::strcmp(a, "--context")) opts.max_ctx = (uint32_t)std::atoi(next());
         else if (!std::strcmp(a, "--arena-gb")) opts.arena_gb = std::atof(next());
         else if (!std::strcmp(a, "--prompt-chunk")) opts.prompt_chunk = (uint32_t)std::atoi(next());
+        else if (!std::strcmp(a, "--spec")) opts.spec_k = std::atoi(next());
         else if (!std::strcmp(a, "--expert-mask")) opts.mask_path = next();
         else if (!std::strcmp(a, "--expert-profile")) opts.profile_path = next();
         else if (!std::strcmp(a, "--dump-profile")) opts.dump_profile_path = next();
