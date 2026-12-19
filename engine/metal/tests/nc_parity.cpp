@@ -7,6 +7,7 @@
 
 #include "mtl_rt.h"
 #include "nemochonk/nc_draft.h"
+#include "nemochonk/nc_http.h"
 #include "ref_quant.h"
 
 #include <algorithm>
@@ -1233,6 +1234,88 @@ int main() {
             std::printf("[%s] %-34s n=%zu\n", ok2 ? "PASS" : "FAIL", "nc_suffix_drafter_miss", n2);
             all_ok &= ok2;
         }
+    }
+
+    // 11. OpenAI/pi HTTP JSON parser (content arrays, developer role, tools, tool_calls, tool results)
+    {
+        const std::string payload = R"({
+            "model": "NemoChonk-Nano-95B-Metal",
+            "stream": true,
+            "max_completion_tokens": 2048,
+            "reasoning_effort": "high",
+            "tools": [
+                {
+                    "type": "function",
+                    "function": {
+                        "name": "bash",
+                        "description": "Run a shell command",
+                        "parameters": {"type": "object", "properties": {"command": {"type": "string"}}, "required": ["command"]}
+                    }
+                }
+            ],
+            "messages": [
+                {"role": "developer", "content": [{"type": "text", "text": "You are concise."}]},
+                {"role": "user", "content": [{"type": "text", "text": "inspect "}, {"type": "text", "text": "the project"}]},
+                {
+                    "role": "assistant",
+                    "reasoning_content": "Let me check files.",
+                    "content": null,
+                    "tool_calls": [
+                        {"id": "call_1", "type": "function", "function": {"name": "bash", "arguments": "{\"command\":\"ls\"}"}}
+                    ]
+                },
+                {"role": "tool", "tool_call_id": "call_1", "content": [{"type": "text", "text": "README.md"}]}
+            ]
+        })";
+        nc::http_detail::ChatRequest creq;
+        std::string perr;
+        const bool ok_parse = nc::http_detail::parse_chat_request(payload, creq, perr);
+        const bool ok_fields = ok_parse &&
+            creq.stream == true &&
+            creq.max_tokens == 2048 &&
+            creq.reasoning_effort == "high" &&
+            creq.tools_json.find("\"name\": \"bash\"") != std::string::npos &&
+            creq.messages.size() == 4 &&
+            creq.messages[0].role == "developer" &&
+            creq.messages[0].content == "You are concise." &&
+            creq.messages[1].role == "user" &&
+            creq.messages[1].content == "inspect the project" &&
+            creq.messages[2].role == "assistant" &&
+            creq.messages[2].reasoning_content == "Let me check files." &&
+            creq.messages[2].tool_calls.size() == 1 &&
+            creq.messages[2].tool_calls[0].id == "call_1" &&
+            creq.messages[2].tool_calls[0].name == "bash" &&
+            creq.messages[2].tool_calls[0].arguments == "{\"command\":\"ls\"}" &&
+            creq.messages[3].role == "tool" &&
+            creq.messages[3].tool_call_id == "call_1" &&
+            creq.messages[3].content == "README.md";
+        std::printf("[%s] %-34s %s\n", ok_fields ? "PASS" : "FAIL", "nc_http_parse_pi_payload", ok_fields ? "ok" : perr.c_str());
+        all_ok &= ok_fields;
+        const bool ok_cl = (nc::http_detail::parse_content_length("Host: x\r\ncontent-length: 12345\r\n") == 12345u) &&
+                           (nc::http_detail::parse_content_length("Host: x\r\nContent-Length: 42\r\n") == 42u);
+        std::printf("[%s] %-34s %s\n", ok_cl ? "PASS" : "FAIL", "nc_http_content_length_ci", ok_cl ? "ok" : "mismatch");
+        all_ok &= ok_cl;
+
+        // Verify Tekken::format_chat special-token ordering (synthetic minimal token map)
+        nc::Tekken tok;
+        tok.bos_id = 1; tok.eos_id = 2;
+        tok.inst_start = 3; tok.inst_end = 4;
+        tok.avail_tools_start = 5; tok.avail_tools_end = 6;
+        tok.tool_res_start = 7; tok.tool_res_end = 8;
+        tok.tool_calls_id = 9;
+        tok.sys_start = 17; tok.sys_end = 18;
+        tok.args_id = 32;
+        tok.think_start = 34; tok.think_end = 35;
+        tok.model_settings_start = 36; tok.model_settings_end = 37;
+        const auto ids = tok.format_chat(creq.messages, true, creq.tools_json, creq.reasoning_effort);
+        const int32_t expected_seq[] = {1, 17, 18, 5, 6, 36, 37, 3, 4, 34, 35, 9, 32, 2, 7, 8};
+        size_t pos = 0;
+        for (int32_t id : ids) {
+            if (pos < 16 && id == expected_seq[pos]) ++pos;
+        }
+        const bool ok_fmt = (pos == 16);
+        std::printf("[%s] %-34s %zu/16 special tokens in order\n", ok_fmt ? "PASS" : "FAIL", "nc_tekken_v15_tool_format", pos);
+        all_ok &= ok_fmt;
     }
 
     std::printf("\nnc_parity: %s\n", all_ok ? "ALL PASS" : "FAILED");

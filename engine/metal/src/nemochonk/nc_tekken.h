@@ -16,9 +16,18 @@
 
 namespace nc {
 
+struct ToolCall {
+    std::string id;
+    std::string name;
+    std::string arguments; // JSON string
+};
+
 struct ChatMsg {
-    std::string role;    // "system", "user", "assistant"
+    std::string role;              // "system"/"developer", "user", "assistant", "tool"
     std::string content;
+    std::string reasoning_content; // optional assistant thinking
+    std::string tool_call_id;      // for role == "tool"
+    std::vector<ToolCall> tool_calls; // for role == "assistant"
 };
 
 class Tekken {
@@ -27,10 +36,18 @@ public:
     int32_t eos_id = 2;
     int32_t inst_start = 3;
     int32_t inst_end = 4;
+    int32_t avail_tools_start = 5;
+    int32_t avail_tools_end = 6;
+    int32_t tool_res_start = 7;
+    int32_t tool_res_end = 8;
+    int32_t tool_calls_id = 9;
     int32_t sys_start = 17;
     int32_t sys_end = 18;
+    int32_t args_id = 32;
     int32_t think_start = 34;
     int32_t think_end = 35;
+    int32_t model_settings_start = 36;
+    int32_t model_settings_end = 37;
 
     bool load(const gguf::File& f, std::string& err) {
         init_byte_tables();
@@ -92,10 +109,18 @@ public:
             }
             if (tokens_[i] == "[INST]") inst_start = (int32_t)i;
             else if (tokens_[i] == "[/INST]") inst_end = (int32_t)i;
+            else if (tokens_[i] == "[AVAILABLE_TOOLS]") avail_tools_start = (int32_t)i;
+            else if (tokens_[i] == "[/AVAILABLE_TOOLS]") avail_tools_end = (int32_t)i;
+            else if (tokens_[i] == "[TOOL_RESULTS]") tool_res_start = (int32_t)i;
+            else if (tokens_[i] == "[/TOOL_RESULTS]") tool_res_end = (int32_t)i;
+            else if (tokens_[i] == "[TOOL_CALLS]") tool_calls_id = (int32_t)i;
             else if (tokens_[i] == "[SYSTEM_PROMPT]") sys_start = (int32_t)i;
             else if (tokens_[i] == "[/SYSTEM_PROMPT]") sys_end = (int32_t)i;
+            else if (tokens_[i] == "[ARGS]") args_id = (int32_t)i;
             else if (tokens_[i] == "[THINK]") think_start = (int32_t)i;
             else if (tokens_[i] == "[/THINK]") think_end = (int32_t)i;
+            else if (tokens_[i] == "[MODEL_SETTINGS]") model_settings_start = (int32_t)i;
+            else if (tokens_[i] == "[/MODEL_SETTINGS]") model_settings_end = (int32_t)i;
         }
         // Longest special token first for greedy match
         std::sort(specials_.begin(), specials_.end(), [](const auto& a, const auto& b) {
@@ -128,23 +153,109 @@ public:
         return out;
     }
 
-    // Format Mistral Tekken v15 chat messages into token IDs (matching GGUF chat_template for text turns).
-    std::vector<int32_t> format_chat(const std::vector<ChatMsg>& msgs, bool add_bos = true) const {
+    // Format Mistral Tekken v15 chat messages into token IDs (matching GGUF tokenizer.chat_template).
+    std::vector<int32_t> format_chat(const std::vector<ChatMsg>& msgs, bool add_bos = true,
+                                     const std::string& tools_json = "",
+                                     const std::string& reasoning_effort = "high") const {
         std::vector<int32_t> out;
         if (add_bos) out.push_back(bos_id);
+
+        std::string eff = reasoning_effort;
+        if (eff != "low" && eff != "high" && eff != "max") eff = "high";
+
+        auto norm_role = [](const std::string& r) -> std::string {
+            return (r == "developer") ? "system" : r;
+        };
+
+        bool first_user = true;
+        bool has_text = false;
+        std::vector<ToolCall> pending_calls;
+        std::vector<const ChatMsg*> pending_results;
+
         for (size_t i = 0; i < msgs.size(); ++i) {
             const auto& m = msgs[i];
-            if (m.role == "system") {
+            const std::string role = norm_role(m.role);
+            const bool first = (i == 0) || (norm_role(msgs[i - 1].role) != role);
+            const bool last = (i + 1 == msgs.size()) || (norm_role(msgs[i + 1].role) != role);
+
+            if (first || role == "system") has_text = false;
+
+            if (role == "system") {
                 out.push_back(sys_start);
-                encode_text(m.content, out);
+                if (!m.content.empty()) {
+                    encode_text(m.content, out);
+                    has_text = true;
+                }
                 out.push_back(sys_end);
-            } else if (m.role == "user") {
-                out.push_back(inst_start);
-                encode_text(m.content, out);
-                out.push_back(inst_end);
-            } else if (m.role == "assistant") {
-                encode_text(m.content, out);
-                out.push_back(eos_id);
+            } else if (role == "user") {
+                if (first_user) {
+                    first_user = false;
+                    if (!tools_json.empty()) {
+                        out.push_back(avail_tools_start);
+                        encode_text(tools_json, out);
+                        out.push_back(avail_tools_end);
+                    }
+                    out.push_back(model_settings_start);
+                    encode_text("{\"reasoning_effort\": \"" + eff + "\"}", out);
+                    out.push_back(model_settings_end);
+                }
+                if (first) out.push_back(inst_start);
+                if (!m.content.empty()) {
+                    if (has_text) encode_text("\n\n" + m.content, out);
+                    else encode_text(m.content, out);
+                    has_text = true;
+                }
+                if (last) out.push_back(inst_end);
+            } else if (role == "assistant") {
+                if (!m.reasoning_content.empty()) {
+                    out.push_back(think_start);
+                    encode_text(m.reasoning_content, out);
+                    out.push_back(think_end);
+                    has_text = false;
+                }
+                if (!m.content.empty()) {
+                    if (has_text) encode_text("\n\n" + m.content, out);
+                    else encode_text(m.content, out);
+                    has_text = true;
+                }
+                if (first) pending_calls.clear();
+                for (const auto& tc : m.tool_calls) pending_calls.push_back(tc);
+                if (last) {
+                    for (const auto& tc : pending_calls) {
+                        out.push_back(tool_calls_id);
+                        encode_text(tc.name, out);
+                        out.push_back(args_id);
+                        encode_text(tc.arguments.empty() ? "{}" : tc.arguments, out);
+                    }
+                    out.push_back(eos_id);
+                }
+            } else if (role == "tool") {
+                pending_results.push_back(&m);
+                if (last) {
+                    std::vector<bool> emitted(pending_results.size(), false);
+                    for (const auto& tc : pending_calls) {
+                        if (tc.id.empty()) continue;
+                        for (size_t ri = 0; ri < pending_results.size(); ++ri) {
+                            if (!emitted[ri] && pending_results[ri]->tool_call_id == tc.id) {
+                                emitted[ri] = true;
+                                out.push_back(tool_res_start);
+                                if (!pending_results[ri]->content.empty())
+                                    encode_text(pending_results[ri]->content, out);
+                                out.push_back(tool_res_end);
+                            }
+                        }
+                    }
+                    for (size_t ri = 0; ri < pending_results.size(); ++ri) {
+                        if (!emitted[ri]) {
+                            out.push_back(tool_res_start);
+                            if (!pending_results[ri]->content.empty())
+                                encode_text(pending_results[ri]->content, out);
+                            out.push_back(tool_res_end);
+                        }
+                    }
+                    pending_results.clear();
+                    pending_calls.clear();
+                }
             }
         }
         return out;
