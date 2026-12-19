@@ -1,7 +1,7 @@
 <h1 align="center">Strata-Metal</h1>
 
 <p align="center">
-  <strong>Optimized Apple Silicon Metal 4 decode engines for <code>Qwen4-35B-A3B</code> and <code>NemoChonk-Nano-95B-A7B</code> on 24 GB Unified Memory</strong>
+  <strong>Apple Silicon Metal 4 inference engines for <code>Qwen4-35B-A3B</code> and <code>NemoChonk-Nano-95B-A7B</code> on 24 GB Unified Memory</strong>
 </p>
 
 <p align="center">
@@ -12,32 +12,153 @@
   <a href="https://github.com/RiccardoTOTI/strata-metal/releases"><img alt="Downloads" src="https://img.shields.io/github/downloads/RiccardoTOTI/strata-metal/total?label=downloads&color=4c1" /></a>
   <img alt="Apple Silicon arm64" src="https://img.shields.io/badge/Apple_Silicon-arm64-111111?logo=apple&logoColor=white" />
   <img alt="macOS 26+ Metal 4" src="https://img.shields.io/badge/macOS-26%2B_%C2%B7_Metal_4-0071E3?logo=apple&logoColor=white" />
-  <img alt="C++ / Metal MSL" src="https://img.shields.io/badge/C%2B%2B_%2F_Metal-MSL-00599C?logo=cplusplus&logoColor=white" />
-</p>
-
-<p align="center">
-  <a href="#benchmarks-apple-m4-pro-24-gb-qwen4-35b-a3b-gsq-rco-iq3_xxs"><img alt="Supported M4 Pro 24 GB" src="https://img.shields.io/badge/supported-M4_Pro_24_GB-10B981?logo=apple&logoColor=white" /></a>
-  <a href="#4-community-benchmarks--apple-m2-pro-32-gb-200-gbs"><img alt="Supported M2 Pro 32 GB" src="https://img.shields.io/badge/supported-M2_Pro_32_GB-10B981?logo=apple&logoColor=white" /></a>
-  <a href="#benchmarks-apple-m4-pro-24-gb-qwen4-35b-a3b-gsq-rco-iq3_xxs"><img alt="Model Qwen4-35B-A3B GSQ-RCO" src="https://img.shields.io/badge/model-Qwen4--35B--A3B_GSQ--RCO-7C3AED" /></a>
-  <a href="#nemochonk-nano-95b-a7b-standalone-metal-4-engine--apple-m4-pro-24-gb"><img alt="Model NemoChonk-Nano-95B" src="https://img.shields.io/badge/model-NemoChonk--Nano--95B-9333EA" /></a>
-  <a href="#benchmarks-apple-m4-pro-24-gb-qwen4-35b-a3b-gsq-rco-iq3_xxs"><img alt="Decode 163 tok/s Lossless" src="https://img.shields.io/badge/decode-163_tok%2Fs_%C2%B7_Lossless-0EA5E9" /></a>
-  <a href="#nemochonk-nano-95b-a7b-standalone-metal-4-engine--apple-m4-pro-24-gb"><img alt="NemoChonk 128K 23.4 tok/s" src="https://img.shields.io/badge/95B_128K-23.4_tok%2Fs-0284C7" /></a>
-  <a href="#quality--numerical-parity"><img alt="Context 512K MFlashKV" src="https://img.shields.io/badge/context-512K_%C2%B7_MFlashKV-14B8A6" /></a>
-  <a href="#quality--numerical-parity"><img alt="Zero-Cut Flat Dispatch" src="https://img.shields.io/badge/cuts-0_%C2%B7_Flat_Dispatch-6366F1" /></a>
   <a href="https://github.com/RiccardoTOTI/QwenSpark"><img alt="Companion UI QwenSpark" src="https://img.shields.io/badge/menu_bar_UI-QwenSpark-EC4899" /></a>
 </p>
 
-**Optimized Apple Silicon Metal 4 decode engines for `Qwen4-35B-A3B` (`strata`: `135.3 tok/s` mean, `+67.9%` over upstream, 100% lossless, `0` cuts) and standalone `NemoChonk-Nano-95B-A7B` (`strata-nemochonk`: `26.6 tok/s` at 0K, `22.9–23.4 tok/s` flat at 128K via SSD streaming) on Apple M4 Pro 24 GB.**
-
-> **Requirements:** Apple Silicon (`arm64`), **macOS 26+ (Metal 4)**, 24 GB+ Unified Memory. Verified on **Apple M4 Pro 24 GB** (`273 GB/s`) and **Apple M2 Pro 32 GB** (`200 GB/s`) with `Qwen4-35B-A3B GSQ-RCO-IQ3_XXS` + `DFlash 2 --spec 8`.
+<p align="center">
+  <a href="#at-a-glance"><img alt="Qwen4 135-163 tok/s" src="https://img.shields.io/badge/Qwen4_35B-135--163_tok%2Fs-0EA5E9" /></a>
+  <a href="#at-a-glance"><img alt="NemoChonk 95B 285 prefill 23 decode" src="https://img.shields.io/badge/NemoChonk_95B_128K-285_prefill_%C2%B7_23_decode-9333EA" /></a>
+  <a href="#technical-details--benchmarks"><img alt="Context 512K MFlashKV" src="https://img.shields.io/badge/context-512K_%2F_128K-14B8A6" /></a>
+  <a href="#technical-details--benchmarks"><img alt="Zero-Cut Flat Dispatch" src="https://img.shields.io/badge/M4_Pro_24GB_%26_M2_Pro_32GB-verified-10B981?logo=apple&logoColor=white" /></a>
+</p>
 
 ---
 
-## Benchmarks (Apple M4 Pro 24 GB, `Qwen4-35B-A3B GSQ-RCO-IQ3_XXS`)
+## At a Glance
 
-All measurements are same-day greedy (`--temp 0`) runs on **Apple M4 Pro 24 GB (`273 GB/s`)** with `DFlash 2 --spec 8 --spec-min-p 0.5`, `512K` MFlashKV (`65,536`-cell hot pool), and `STRATA_METAL_F16=1`.
+Two standalone Metal 4 binaries inside one release — optimized to run large MoE models locally on **Apple Silicon (`arm64`)**, **macOS 26+ (Metal 4)**, **24 GB+ Unified Memory**. Prefer a GUI? Try the companion menu bar app **[QwenSpark](https://github.com/RiccardoTOTI/QwenSpark)**.
 
-### 1. 3-Task Code & Math Suite (`bench/repro_metal.py` Prompts, Pre-EOS Decode)
+| Model | Binary | Max Context | Decode (M4 Pro 24 GB) | Prefill | RAM Footprint |
+|:---|:---|:---:|:---|:---|:---:|
+| **`Qwen4-35B-A3B`** (`GSQ-RCO-IQ3_XXS`) | `bin/strata` | `512K` | **`135–163 tok/s`** *(lossless, `0` cuts)* | `~400 tok/s` *(M2 Pro 32 GB)* | `14.5–16.5 GB` |
+| **`NemoChonk-Nano-95B-A7B`** (`UD-IQ2_XXS`) | `bin/strata-nemochonk` | `128K` | **`27.3 tok/s`** *(0K)* · **`22–23 tok/s`** *(128K)* | **`284.8 tok/s`** *(@ 128K, SSD streaming)* | `~10.2 GB` |
+
+> Verified on **Apple M4 Pro 24 GB (`273 GB/s`)** and **Apple M2 Pro 32 GB (`200 GB/s`)**.
+
+---
+
+## Quick Start
+
+### 1. Download the Prebuilt Release (Zero Build)
+
+Every version tag ships both `bin/strata` and `bin/strata-nemochonk` with relocatable `bin/metal/` MSL kernels — no Xcode or CMake required.
+
+```bash
+VERSION=v0.3.00-metal.1
+curl -fL "https://github.com/RiccardoTOTI/strata-metal/releases/download/${VERSION}/strata-metal-${VERSION}-macos-arm64-metal4.tar.gz" -o strata-metal.tar.gz
+tar -xzf strata-metal.tar.gz
+cd "strata-metal-${VERSION}-macos-arm64-metal4"
+```
+
+### 2. Run `Qwen4-35B-A3B` (`512K` Context)
+
+```bash
+# Download weights & render configs (add --existing-dir <path> if you already have the model)
+BUILD_DIR="$PWD/bin" ./presets/qwen4-gsq-iq3xxs-metal/setup.sh --skip-build --skip-vision-build
+
+# Enable the recommended lossless M4 Pro 24 GB stack (~16.5 GB footprint, 0 cuts)
+export STRATA_METAL_ARENA_GB=12.7
+export STRATA_METAL_SEG_FILL=off
+export STRATA_METAL_F16=1
+export STRATA_METAL_HC_MMA=2
+export STRATA_METAL_DENSE_MMA=1
+export STRATA_METAL_MOE_F16=1
+export STRATA_METAL_KV_HOT_NOCUT=1
+
+# Start local OpenAI-compatible server
+./presets/qwen4-gsq-iq3xxs-metal/run.sh start --mode t1
+```
+
+### 3. Run `NemoChonk-Nano-95B-A7B` (`128K` Context via SSD Streaming)
+
+```bash
+MODEL=<model_dir>/NemoChonk-Nano-95B-A7B-Preview-UD-IQ2_XXS.gguf
+
+# One-time step: repack MoE experts into a contiguous STRX v1 file (auto-detected on startup)
+./bin/strata-nemochonk --model "$MODEL" --pack-experts "${MODEL}.experts"
+
+# Start OpenAI-compatible HTTP/SSE server at 128K context
+# Optional: add --expert-profile nc_profile.bin --dump-profile nc_profile.bin for faster cold starts
+# Optional: add --spec 6 for lossless speculative decoding on copy/edit/JSON tasks
+./bin/strata-nemochonk \
+  --model "$MODEL" \
+  --context 131072 --arena-gb 11.0 \
+  --host 127.0.0.1 --port 10199
+```
+
+### 4. Test the Local API
+
+```bash
+curl http://127.0.0.1:10199/v1/chat/completions \
+  -H "Content-Type: application/json" \
+  -d '{"messages":[{"role":"user","content":"Say hello in one sentence."}],"max_tokens":64}'
+```
+
+*(Note: `run.sh` for Qwen4 prints the exact local endpoint URL when it starts.)*
+
+---
+
+## Technical Details & Benchmarks
+
+<details>
+<summary><strong>Build from Source & Tuning Options</strong></summary>
+
+### One-Command Source Setup (`Qwen4-35B-A3B`)
+
+```bash
+git clone https://github.com/RiccardoTOTI/strata-metal.git
+cd strata-metal
+./presets/qwen4-gsq-iq3xxs-metal/setup.sh
+```
+
+> Already have the model files locally? Pass `--existing-dir /path/to/qwen4-gsq-iq3xxs` (see `presets/qwen4-gsq-iq3xxs-metal/README.md`).
+
+### Manual CMake Build (`strata` & `strata-nemochonk`)
+
+```bash
+cmake -S engine/metal -B build-q4-metal -G Ninja -DCMAKE_BUILD_TYPE=Release \
+  -DSTRATA_METAL_ENGINE=ON -DSTRATA_GEOMETRY=q4_lite \
+  -DSTRATA_OWN_CPU_QUANT=ON -DMETAL_CPP_DIR=./metal-cpp-dl/metal-cpp
+cmake --build build-q4-metal --target strata strata-nemochonk nc_parity -j
+```
+
+### `Qwen4-35B-A3B` Lower-Memory Mode (REAP 16.5%, `~14.5 GB`)
+
+```bash
+export STRATA_METAL_ARENA_GB=10.6
+export STRATA_METAL_EXPERT_MASK=<model_dir>/reap/mask_reap_165.strm
+export STRATA_METAL_SEG_FILL=off
+export STRATA_METAL_F16=1
+export STRATA_METAL_HC_MMA=1
+export STRATA_METAL_DENSE_MMA=1
+export STRATA_METAL_MOE_F16=1
+export STRATA_METAL_KV_HOT_NOCUT=1
+```
+
+> Note: `STRATA_METAL_MOE_OPT`, `XPREP_OPT`, `FLAT`, `DENSE_OPT`, and `CACHE` are ON by default in C++ (set `=0` to disable).
+
+### `NemoChonk-Nano-95B` Environment Flags & Defaults
+
+| Variable / Flag | Default | Purpose |
+|:---|:---:|:---|
+| `STRATA_METAL_ARENA_GB` / `--arena-gb` | `auto` | SSD-streaming expert arena cap (`11.0` recommended on 24 GB) |
+| `STRATA_METAL_PROMPT_CHUNK` / `--prompt-chunk` | `1024` | Prefill chunk size |
+| `STRATA_METAL_MOE_MM` | `1` | Matrix-unit `simdgroup_matrix` grouped MoE prefill (`T >= 16`) |
+| `STRATA_METAL_F16` | `1` | FP16 `gemv16` decode kernels |
+| `STRATA_METAL_CTAB` | `0` | Threadgroup `tab` vs constant lookup table |
+| `STRATA_METAL_SPLIT_MOE` | `1` | Split-MoE overlap for hit/miss expert execution |
+| `STRATA_METAL_GEMV16_WIDE` | `16` | Wide tile width for `gemv16` (`8` or `16`) |
+| `STRATA_METAL_SEG_FILL` | `cut` | GPU filler during segmented cuts |
+| `STRATA_METAL_SPEC` / `--spec` | `0` | Opt-in lossless suffix speculative draft length (`0..7`) |
+
+</details>
+
+<details>
+<summary><strong>Benchmarks — <code>Qwen4-35B-A3B</code> (M4 Pro 24 GB & M2 Pro 32 GB)</strong></summary>
+
+All M4 Pro measurements are same-day greedy (`--temp 0`) runs on **Apple M4 Pro 24 GB (`273 GB/s`)** with `DFlash 2 --spec 8 --spec-min-p 0.5`, `512K` MFlashKV (`65,536`-cell hot pool), and `STRATA_METAL_F16=1`.
+
+#### 1. 3-Task Code & Math Suite (`bench/repro_metal.py` Prompts, Pre-EOS Decode)
 
 Each task is verified with `repro_metal.py` checks **plus live Python `exec()` unit tests** on generated `LRUCache` and `merge_intervals` code, with decode throughput measured strictly before EOS (`0` post-EOS padding tokens, except REAP `think_math_mod` reaching EOS at 274/320):
 
@@ -49,7 +170,7 @@ Each task is verified with `repro_metal.py` checks **plus live Python `exec()` u
 
 > On the lossless run, average accepted tokens per round (`3.51 / 5.61 / 4.72`) was slightly *lower* than baseline (`3.91 / 5.84 / 4.80`), confirming the **`+67.9%` speedup** comes purely from GPU kernel and zero-cut execution speed.
 
-### 2. Controlled 240-Token Reasoning Prompt (Per-Window Latency & Cut Elimination)
+#### 2. Controlled 240-Token Reasoning Prompt (Per-Window Latency & Cut Elimination)
 
 | Configuration | Decode (`tok/s`) | Speedup | `T=2` (`ms`) | `T=4` (`ms`) | `T=8` (`ms`) | Cuts | Zero-Cut | Footprint (`GB`) |
 |:---|---:|---:|---:|---:|---:|---:|:---:|---:|
@@ -61,7 +182,7 @@ Each task is verified with `repro_metal.py` checks **plus live Python `exec()` u
 
 > **Per-window latency (`lossless 12.7 GB` full stack vs. baseline):** `T=1` `30.04 → 16.03 ms` (`1.87×`), `T=2` `27.13 → 18.29 ms` (`1.48×`), `T=4` `36.98 → 23.24 ms` (`1.59×`), `T=8` `65.84 → 35.06 ms` (`1.88×`).
 
-### 3. `T=8` GPU Stage Breakdown (`STRATA_METAL_STEPPROF=8`, M4 Pro `273 GB/s` Peak)
+#### 3. `T=8` GPU Stage Breakdown (`STRATA_METAL_STEPPROF=8`, M4 Pro `273 GB/s` Peak)
 
 | Stage | Phase 1 (`Zero-Cut + HC_MMA`) | Phase 2 (Full Stack) | Achieved BW (`T=8`) |
 |:---|---:|---:|---:|
@@ -73,7 +194,7 @@ Each task is verified with `repro_metal.py` checks **plus live Python `exec()` u
 | `qsa dense` | `2.64 ms` (`83.9 GB/s`) | **`2.28 ms`** | **`97.0 GB/s`** |
 | **Whole `T=8` GPU** | `39.44 ms` (`80.3 GB/s`, `29.4%`) | **`32.53 ms`** | **`101.5 GB/s`** (`37.2%` of `273 GB/s`) |
 
-### 4. Community Benchmarks — Apple M2 Pro 32 GB (`200 GB/s`)
+#### 4. Community Benchmarks — Apple M2 Pro 32 GB (`200 GB/s`)
 
 Measured by **[@leoperleo](https://github.com/leoperleo)** ([#1](https://github.com/RiccardoTOTI/strata-metal/issues/1)) on **Mac mini M2 Pro 32 GB (macOS 27.2)** using `bench/repro_metal.py --contexts 0,32768,131072` with the default `setup.sh` config rendered for M2 (`ARENA_GB=12.8`, Zero-Cut `40/40` with all `10,240/10,240` experts resident, `HC_MMA=1` FP16 tiles, `SPLIT_MOE=0`, `DFlash 2 --spec 8 --draft-conf 0.35`):
 
@@ -88,7 +209,7 @@ Measured by **[@leoperleo](https://github.com/leoperleo)** ([#1](https://github.
 
 > Zero `#879` non-finite errors, zero swap growth across `0K → 128K`, flat `~15.1–15.4 GB` RSS, and `GR_Q8=1 GR_MMA=2 ./build-q4-metal/gr_parity` **ALL PASS** on M2 Pro.
 
-### 5. `v0.2.31-metal.1` Interleaved Same-Day A/B — Apple M4 Pro 24 GB (20-Core GPU, macOS 27.2.1)
+#### 5. `v0.2.31-metal.1` Interleaved Same-Day A/B — Apple M4 Pro 24 GB (20-Core GPU, macOS 27.2.1)
 
 Measured back-to-back with `bench/repro_metal.py` (`DFlash 2 --spec 8 --draft-conf 0.35`, `STRATA_METAL_PROFILE=1`) and `qsa_select_bench --f16`:
 
@@ -101,23 +222,12 @@ Measured back-to-back with `bench/repro_metal.py` (`DFlash 2 --spec 8 --draft-co
 | **523K Decode QSA Top-K (`T=1..4`)** | `0.151 ms` | **`0.087..0.129 ms`** | **`-16%` .. `-42%`** (bitwise) |
 | **523K Decode QSA Score (`T=2`)** | `0.397 ms` | **`0.306 ms`** | **`-23%`** (bitwise) |
 
----
+</details>
 
-## NemoChonk-Nano-95B-A7B (Standalone Metal 4 Engine — Apple M4 Pro 24 GB)
+<details>
+<summary><strong>Benchmarks — <code>NemoChonk-Nano-95B-A7B</code> (0K–128K vs <code>llama.cpp</code>, M4 Pro 24 GB)</strong></summary>
 
-Standalone Metal 4 inference engine **`strata-nemochonk`** (`engine/metal/src/nemochonk/`, `engine/metal/kernels/nemochonk.metal`, built alongside Qwen4 `strata` with zero regressions to Qwen4 kernels) running **`mistralai/NemoChonk-Nano-95B-A7B-Preview`** (`95.2B` total / `6.7B` active MoE, `40` layers = `32` GDP + `8` DSA MQA-16, `28` 2-matrix Latent Shortcut MoE layers, `512` experts / `top-10`) at **full `128K` context** on **24 GB Unified Memory**.
-
-**Key Architecture & Optimizations (reuses `mtl::Context`, `ExpertStream`, `gemv.metal`, `dense_mm.metal`, `arena_budget.h`, `sysmem.h`):**
-- **Contiguous `STRX` v1 SSD Streaming (`F_NOCACHE`) + Profiled Arena:** `--pack-experts` repacks `up+down` expert pairs for 1 SSD read per expert (`4.16 GB/s` cold fill, `3.9–4.1 s` total startup at `--context 131072`). `--dump-profile` / `--expert-profile` saves and reloads `STRP` routing profiles (`95.7%` hit rate / `91.8%` arena hit rate across `5K+` decode tokens).
-- **Latent Shortcut `cuts`/`waits` Overlap + Split-MoE:** routes on the pre-mixer Wide Residual state, signals the host immediately (`begin_layer`), overlaps SSD reads with `ffn_latent_down` + the entire GDP/DSA mixer + shared expert + Pass 1 resident expert hits, and uses `seg_skip_next` when a layer has 0 misses (`-55%` `stream wait` in A/B micro-benchmarks).
-- **Fast Dense & MoE Kernels:** reuses `gemv16` (`STRATA_METAL_F16=1`, `XH16=true`, `16_2_4_1` wide tile, `ctab=0`) for decode (`T=1`, plus `NR=1` multi-token `NTOK=1..8` for speculative verification), `dense_mm.metal` MPP `gemm_f16_64_64_4` for prefill (`T >= 16`), `float4`-vectorized `nc_moe_up_relu2_d1` / `nc_moe_down_part`, load-balanced **`simdgroup_matrix<half, 8, 8>` Matrix-Unit grouped MoE prefill** (`nc_moe_up_mm` / `nc_moe_down_mm` via Metal indirect dispatch from `nc_moe_plan`, FP32 accumulators, `T >= 16`, `+73.9%` on 4K prefill), grouped `BATCH=8` MoE (`2 <= T < 16`), and 4-way V-split `nc_gdp_step_v4` (`96` TGs, bit-exact to `nc_gdp_step`).
-- **Opt-in Lossless Speculative Verification (`--spec N`):** zero-weight `O(1)` `SuffixDrafter` (`nc_draft.h`, n-gram `5..3`, exact equality check) paired with `T=1..8` multi-token verify (`gemv16` `NR=1`, causal DSA, GDP `commit=0` + `fold_gdp(n_accept)` bit-exact prefix fold). Default `0` (off) for peak non-repetitive decode; opt-in `--spec 6` hits **`31.9–33.2 tok/s`** (`+19.5%..+25.3%`, `69.2–74.2%` acc_rate, `5.15–5.45 tok/step`) on copy/edit/JSON workloads with exact greedy parity.
-- **Flat 128K DSA Attention:** 2-stage 12-bit Split Top-K across `32` threadgroups (`nc_dsa_topk_zero` / `hist12` / `find12` / `collect12` / `finish12` with deterministic tie-breaking), parallelized `nc_dsa_topk` for prefill, TG-staged `nc_dsa_indexer_score` (`tg=256`, tiled `BT=8` for `T >= 8`), and **Fused MQA-16** (`nc_dsa_mqa_attn_fused`, loading each KV cell once across all 16 query heads).
-- **Self-Contained Serving:** built-in Tekken tokenizer (`tekken-num3`), Mistral v15 chat formatter, prefix-cache GDP snapshots, `--nfcheck`, `--expert-mask`, `--spec`, and OpenAI-compatible HTTP/SSE server (`/health`, `/v1/models`, `/v1/chat/completions`).
-
-### Benchmarks (`UD-IQ2_XXS`, `context=131072`, Apple M4 Pro 24 GB, macOS 27.2.1)
-
-Same-day measurements on **Apple M4 Pro 24 GB (`273 GB/s`)** with `NemoChonk-Nano-95B-A7B-Preview-UD-IQ2_XXS.gguf` (`25 GiB` + `22 GiB` `STRX` `.experts` pack), comparing `llama.cpp` (`commit 3e3b487`, `-lm mmap -b 2048 -ub 2048 -fa on`, `8192 MiB` cache) against `strata-nemochonk` (`--context 131072 --arena-gb 11.0 --prompt-chunk 1024 --expert-profile nc_profile.bin --nfcheck`, default Round 3 stack with `moe_mm=1`, `spec=0`):
+Same-day measurements on **Apple M4 Pro 24 GB (`273 GB/s`, macOS 27.2.1)** with `NemoChonk-Nano-95B-A7B-Preview-UD-IQ2_XXS.gguf` (`25 GiB` + `22 GiB` `STRX` `.experts` pack), comparing `llama.cpp` (`commit 3e3b487`, `-lm mmap -b 2048 -ub 2048 -fa on`, `8192 MiB` cache) against `strata-nemochonk` (`--context 131072 --arena-gb 11.0 --prompt-chunk 1024 --expert-profile nc_profile.bin --nfcheck`, default Round 3 stack with `moe_mm=1`, `spec=0`):
 
 | Metric | `llama.cpp` (`8 GiB`) | `strata-nc` Round 1 (`11 GB`) | `strata-nc` Round 2 (`11 GB`) | **`strata-nc` Round 3 (`11 GB`)** | R3 vs `llama.cpp` |
 |:---|---:|---:|---:|---:|---:|
@@ -140,9 +250,31 @@ Same-day measurements on **Apple M4 Pro 24 GB (`273 GB/s`)** with `NemoChonk-Nan
 > - Repetitive JSON edit (`repeat_edit`): `26.7 → 31.9 tok/s` (`kMinN=3`, `74.2%` acc, `5.45 tok/step`; `33.2 tok/s` with `kMinN=2`, `69.2%` acc, `5.15 tok/step`).
 > - Non-repetitive code (`code_0k`): `25.6 → 25.0 tok/s` (`kMinN=3`, `23.8%` acc, `2.43 tok/step`). Kept opt-in (`--spec 0` default).
 
----
+</details>
 
-## Quality & Numerical Parity
+<details>
+<summary><strong>Architecture & Metal 4 Optimizations</strong></summary>
+
+### `Qwen4-35B-A3B` (`strata`)
+- **Zero-Cut Fast Path (`STRATA_METAL_ZERO_CUT`):** skips empty `plan_b_` and unused predictor GEMVs across all `40/40` resident layers.
+- **MFlashKV Hot-Pool Zero-Cut (`STRATA_METAL_KV_HOT_NOCUT=1`):** proves `physical_slot == logical_cell` in `O(1)` when `max_contig_blk >= n_blks` (`resolve=0.0 ms`, `0` misses/evicts; auto-fallback above `hot_cells`).
+- **HC & Dense `simdgroup_matrix`:** `HC_MMA=2` (FP32) / `HC_MMA=1` (FP16) and `gemv_mma32` / `gemv_mma16` (bitwise at `window == 1`).
+- **FP16 Routed IQ MoE (`STRATA_METAL_MOE_F16=1`):** covers all 6 GSQ-RCO IQ formats with $2^{-4}$ prescaling to prevent FP16 SwiGLU overflow.
+
+### `NemoChonk-Nano-95B-A7B` (`strata-nemochonk`)
+Standalone engine (`engine/metal/src/nemochonk/`, `engine/metal/kernels/nemochonk.metal`, zero regressions to Qwen4) running `mistralai/NemoChonk-Nano-95B-A7B-Preview` (`95.2B` total / `6.7B` active MoE, `40` layers = `32` GDP + `8` DSA MQA-16, `28` 2-matrix Latent Shortcut MoE layers, `512` experts / `top-10`) at **full `128K` context** on **24 GB Unified Memory**:
+
+- **Contiguous `STRX` v1 SSD Streaming (`F_NOCACHE`) + Profiled Arena:** `--pack-experts` repacks `up+down` expert pairs for 1 SSD read per expert (`4.16 GB/s` cold fill, `3.9–4.1 s` total startup at `--context 131072`). `--dump-profile` / `--expert-profile` saves and reloads `STRP` routing profiles (`95.5–95.7%` hit rate / `91.5–91.8%` arena hit rate).
+- **Latent Shortcut `cuts`/`waits` Overlap + Split-MoE:** routes on the pre-mixer Wide Residual state, signals the host immediately (`begin_layer`), overlaps SSD reads with `ffn_latent_down` + the entire GDP/DSA mixer + shared expert + Pass 1 resident expert hits, and uses `seg_skip_next` when a layer has 0 misses (`-55%` `stream wait`).
+- **Fast Dense & MoE Kernels:** reuses `gemv16` (`STRATA_METAL_F16=1`, `XH16=true`, `16_2_4_1` wide tile, `ctab=0`; `NR=1` for `NTOK=2..8`), `dense_mm.metal` MPP `gemm_f16_64_64_4` (`T >= 16`), `float4`-vectorized `nc_moe_up_relu2_d1` / `nc_moe_down_part`, load-balanced **`simdgroup_matrix<half, 8, 8>` Matrix-Unit grouped MoE prefill** (`nc_moe_up_mm` / `nc_moe_down_mm` via Metal indirect dispatch from `nc_moe_plan`, FP32 accumulators, `T >= 16`, `+73.9%` on 4K prefill), grouped `BATCH=8` MoE (`2 <= T < 16`), and 4-way V-split `nc_gdp_step_v4` (`96` TGs, bit-exact to `nc_gdp_step`).
+- **Opt-in Lossless Speculative Verification (`--spec N`):** zero-weight `O(1)` `SuffixDrafter` (`nc_draft.h`, n-gram `5..3`, exact equality check) paired with `T=1..8` multi-token verify (`gemv16` `NR=1`, causal DSA, GDP `commit=0` + `fold_gdp(n_accept)` bit-exact prefix fold).
+- **Flat 128K DSA Attention:** 2-stage 12-bit Split Top-K across `32` threadgroups (`nc_dsa_topk_zero` / `hist12` / `find12` / `collect12` / `finish12` with deterministic tie-breaking), parallelized `nc_dsa_topk` for prefill, TG-staged `nc_dsa_indexer_score` (`tg=256`, tiled `BT=8` for `T >= 8`), and **Fused MQA-16** (`nc_dsa_mqa_attn_fused`).
+- **Self-Contained Serving:** built-in Tekken tokenizer (`tekken-num3`), Mistral v15 chat formatter, prefix-cache GDP snapshots, `--nfcheck`, `--expert-mask`, `--spec`, and OpenAI-compatible HTTP/SSE server (`/health`, `/v1/models`, `/v1/chat/completions`).
+
+</details>
+
+<details>
+<summary><strong>Quality, Numerical Parity & Verification</strong></summary>
 
 All new Metal kernels are verified against **double-precision (`fp64`) CPU references** and end-to-end with `STRATA_METAL_NFCHECK=1`:
 
@@ -156,118 +288,20 @@ All new Metal kernels are verified against **double-precision (`fp64`) CPU refer
 | **End-to-End Stability & Functional Quality** | Zero NaN/Inf (`STRATA_METAL_NFCHECK=1`) across all modes (`F16=0`, `DENSE_MMA=0`, `MOE_F16=0`, `HC_MMA=1`, `ARENA_GB=9.5` with cuts, corrupt-cache recovery); **240/240** exact greedy token parity between Phase 2 baseline and Sprint 1+2 default stack (`+4.67%` median A/B decode `128.56 → 134.57 tok/s`, `3/3` pairs won, `16.9 GB` footprint, `0 B` extra RAM); **3/3 PASS + `EXEC_OK`** on `LRUCache`, `merge_intervals`, and `(17^25) mod 100 = 57` (`111.93 → 127.64 tok/s`, `+14.0%` pre-EOS mean) | End-to-end suite + `./scripts/verify_metal.sh` (**5/5 PASS**) |
 | **NemoChonk-Nano-95B Kernels** (`strata-nemochonk`) | FP32 kernels `rel L2 = 0.0 .. 3.2e-7` vs `fp64`; `nc_dsa_topk_split_109k` & `all_ties`: **`2048/2048` exact indices**; `nc_gdp_step_v4` & `nc_gdp_fold_*`: **bit-exact (`0.0`)**; `nc_moe_d1_split_*`: **bit-exact**; `nc_moe_mm_*` (`T=32`, 6 types): `rel L2 <= 4.86e-4`; `gemv16_*` (`NTOK=1,4,7`): `rel L2 <= 1.14e-3` (tol `2e-3`); zero NaN/Inf (`--nfcheck`) across `0K → 128K`, **3/3 PASS** (`EXEC_OK`), **3/3 NIAH**, **100% greedy match** with `--spec 6` | `./build-q4-metal/nc_parity` (**102/102 ALL PASS**) |
 
-**Lossless vs. REAP 16.5%:**
+**Lossless vs. REAP 16.5% (`Qwen4-35B-A3B`):**
 - **Lossless (`12.7 GB` arena, `HC_MMA=2`)** keeps all `10,240/10,240` experts unpruned with FP32 HC tiles/accumulation (`~16.5 GB` footprint, `135.3 tok/s` suite mean / `102.6 tok/s` reasoning). Recommended default on 24 GB Macs.
 - **REAP 16.5% (`10.6 GB` arena, `HC_MMA=1`)** saves `~2.0 GB` RAM (`~14.5 GB` footprint, `136.8 tok/s` suite mean, `3/3 PASS`) by pruning the 16.5% least-routed experts (different token trajectory than the unpruned checkpoint).
 
----
-
-## Quick Install & Run (macOS 26+ Apple Silicon)
-
-### Option A — Prebuilt Standalone Release (Zero Build)
-
-Every version tag (`v*`) publishes a standalone `macos-arm64-metal4` archive on [GitHub Releases](https://github.com/RiccardoTOTI/strata-metal/releases) (includes `bin/strata`, relocatable `bin/metal/` MSL kernels & quant header, presets, and SHA-256):
-
-```bash
-VERSION=v0.2.31-metal.1
-curl -fL "https://github.com/RiccardoTOTI/strata-metal/releases/download/${VERSION}/strata-metal-${VERSION}-macos-arm64-metal4.tar.gz" -o strata-metal.tar.gz
-tar -xzf strata-metal.tar.gz
-cd "strata-metal-${VERSION}-macos-arm64-metal4"
-
-# Download model weights & render configs using the prebuilt binary (no Xcode/CMake needed)
-BUILD_DIR="$PWD/bin" ./presets/qwen4-gsq-iq3xxs-metal/setup.sh --skip-build --skip-vision-build
-```
-
-### Option B — Build from Source (One Command)
-
-```bash
-git clone https://github.com/RiccardoTOTI/strata-metal.git
-cd strata-metal
-
-# Build strata + download Qwen4-35B-A3B GSQ-RCO-IQ3_XXS, PLE-Q4, DFlash 2 & configs
-./presets/qwen4-gsq-iq3xxs-metal/setup.sh
-```
-
-> Already have the model files locally? Pass `--existing-dir /path/to/qwen4-gsq-iq3xxs` (see `presets/qwen4-gsq-iq3xxs-metal/README.md`).
-
-### Enable the Fork Optimization Stack
-
-Pass the opt-in environment variables when starting the server or running `build-q4-metal/strata` directly:
-
-```bash
-# 100% Lossless (recommended on 24 GB Mac: all 10,240 experts, 0 cuts, ~16.5-16.9 GB footprint)
-# Note: STRATA_METAL_MOE_OPT, XPREP_OPT, FLAT, DENSE_OPT, and CACHE are ON by default in C++ (set =0 to disable).
-export STRATA_METAL_ARENA_GB=12.7
-export STRATA_METAL_SEG_FILL=off
-export STRATA_METAL_F16=1
-export STRATA_METAL_HC_MMA=2
-export STRATA_METAL_DENSE_MMA=1
-export STRATA_METAL_MOE_F16=1
-export STRATA_METAL_KV_HOT_NOCUT=1
-
-./presets/qwen4-gsq-iq3xxs-metal/run.sh start --mode t1
-```
-
-For lower memory footprint (**`~14.5 GB`**, REAP 16.5%):
-
-```bash
-export STRATA_METAL_ARENA_GB=10.6
-export STRATA_METAL_EXPERT_MASK=<model_dir>/reap/mask_reap_165.strm
-export STRATA_METAL_SEG_FILL=off
-export STRATA_METAL_F16=1
-export STRATA_METAL_HC_MMA=1
-export STRATA_METAL_DENSE_MMA=1
-export STRATA_METAL_MOE_F16=1
-export STRATA_METAL_KV_HOT_NOCUT=1
-```
-
-### Manual Engine Build & Versioned Releases
-
-```bash
-cmake -S engine/metal -B build-q4-metal -G Ninja -DCMAKE_BUILD_TYPE=Release \
-  -DSTRATA_METAL_ENGINE=ON -DSTRATA_GEOMETRY=q4_lite \
-  -DSTRATA_OWN_CPU_QUANT=ON -DMETAL_CPP_DIR=./metal-cpp-dl/metal-cpp
-cmake --build build-q4-metal --target strata -j
-```
-
-**CI & Automated Releases (GitHub Actions on `macos-26`):**
-- [`.github/workflows/metal-ci.yml`](.github/workflows/metal-ci.yml) — path-filtered CI on `main` & PRs with `metal-cpp` + `ccache` caching, compiling `q4_lite` `strata` + parity targets and running host C++/Python/preset/packaging checks.
-- [`.github/workflows/metal-release.yml`](.github/workflows/metal-release.yml) — builds and publishes standalone `macos-arm64-metal4` tarballs + SHA-256 automatically when pushing a version tag (`git tag v0.2.28-metal.1 && git push origin v0.2.28-metal.1`) or via manual `workflow_dispatch`.
-
-### NemoChonk-Nano-95B (Build, Pack `STRX` & Serve)
-
-```bash
-# Build standalone strata-nemochonk + parity suite (alongside Qwen4 strata)
-cmake --build build-q4-metal --target strata-nemochonk nc_parity -j
-
-# Pack 28 MoE layers (up + down) into a contiguous STRX v1 file (auto-detected on startup)
-./build-q4-metal/strata-nemochonk \
-  --model <model_dir>/NemoChonk-Nano-95B-A7B-Preview-UD-IQ2_XXS.gguf \
-  --pack-experts <model_dir>/NemoChonk-Nano-95B-A7B-Preview-UD-IQ2_XXS.gguf.experts
-
-# Serve OpenAI-compatible HTTP/SSE API at full 128K context (defaults: chunk=1024, f16=1, ctab=0, split_moe=1, wide=16)
-./build-q4-metal/strata-nemochonk \
-  --model <model_dir>/NemoChonk-Nano-95B-A7B-Preview-UD-IQ2_XXS.gguf \
-  --context 131072 --arena-gb 11.0 \
-  --expert-profile <profile_dir>/nc_profile.bin \
-  --dump-profile <profile_dir>/nc_profile.bin \
-  --host 127.0.0.1 --port 10199
-```
-
-> Key tuning env vars: `STRATA_METAL_ARENA_GB`, `STRATA_METAL_PROMPT_CHUNK` (default `1024`), `STRATA_METAL_F16` (`1`), `STRATA_METAL_CTAB` (`0`), `STRATA_METAL_SPLIT_MOE` (`1`), `STRATA_METAL_GEMV16_WIDE` (`16`), `STRATA_METAL_SEG_FILL` (`cut`).
-
----
-
-## Verification
+### Verification Commands
 
 ```bash
 # Full verification suite (build, moe_tile_grid_test, runtime_hello, cvec_parity, Python tests, presets, hygiene):
 ./scripts/verify_metal.sh
 
-# NemoChonk-Nano-95B kernel parity (80 tests against fp64 references):
+# NemoChonk-Nano-95B kernel parity (102 tests against fp64 references):
 ./build-q4-metal/nc_parity
 
-# Kernel parity against double-precision CPU references:
+# Qwen4 kernel parity against double-precision CPU references:
 GR_Q8=1 GR_MMA=4 ./build-q4-metal/gr_parity
 ./build-q4-metal/mma_parity
 ./build-q4-metal/mma_parity --fast
@@ -275,6 +309,12 @@ for t in IQ3_S IQ3_XXS IQ2_S IQ2_XS IQ2_XXS IQ1_M; do
   EXPERT_F16=1 QUANT_CTAB=1 ./build-q4-metal/expert_parity --gu $t --dn $t --ntok 8
 done
 ```
+
+### CI & Automated Releases (GitHub Actions on `macos-26`)
+- [`.github/workflows/metal-ci.yml`](.github/workflows/metal-ci.yml) — path-filtered CI on `main` & PRs with `metal-cpp` + `ccache` caching, compiling `q4_lite` `strata` + parity targets and running host C++/Python/preset/packaging checks.
+- [`.github/workflows/metal-release.yml`](.github/workflows/metal-release.yml) — builds and publishes standalone `macos-arm64-metal4` tarballs + Python wheels + SHA-256 automatically when pushing a version tag (`git tag v0.3.00-metal.1 && git push origin v0.3.00-metal.1`) or via manual `workflow_dispatch`.
+
+</details>
 
 ---
 
