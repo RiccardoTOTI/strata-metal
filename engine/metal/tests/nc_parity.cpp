@@ -316,7 +316,7 @@ int main() {
         auto p_at = cx.pipeline(lib, "nc_dsa_mqa_attn");
         auto p_mg = cx.pipeline(lib, "nc_dsa_mqa_merge");
 
-        mtl::Dispatch dsc; dsc.p = &p_sc; dsc.grid[0] = (n_kv + 63) / 64; dsc.grid[1] = T; dsc.tg[0] = 64;
+        mtl::Dispatch dsc; dsc.p = &p_sc; dsc.grid[0] = (n_kv + 255) / 256; dsc.grid[1] = T; dsc.tg[0] = 256;
         dsc.args = {mtl::Arg::B(bqi), mtl::Arg::B(bkic), mtl::Arg::B(bwi), mtl::Arg::B(bsc),
                     mtl::Arg::V(n_kv), mtl::Arg::V(pos0), mtl::Arg::V(w_scale)};
         cx.run({dsc});
@@ -646,19 +646,23 @@ int main() {
             ref::random_blocks(mt.t, b_up.as<uint8_t>(), NE * FF, D_LAT, 301 + mt.t * 17, 0.05f);
             ref::random_blocks(mt.t, b_dn.as<uint8_t>(), NE * D_LAT, FF, 503 + mt.t * 23, 0.05f);
 
-            // Fast T=1
+            // Fast T=1 (pass_mode=2) + Split-MoE 2-pass (hit=0 + miss=1)
             {
                 auto pu = cx.pipeline(lib, std::string("nc_moe_up_relu2_d1_") + mt.sfx);
                 auto pd = cx.pipeline(lib, std::string("nc_moe_down_part_") + mt.sfx);
+                auto b_pend = cx.alloc(K * 4);
+                for (uint32_t k = 0; k < K; ++k) b_pend.as<uint32_t>()[k] = (k & 1u);
                 NcMoeArgs ma_u{D_LAT, FF, rb_up, 0, K, 0, NE, 0, up_sz, 16.0f};
                 NcMoeArgs ma_d{FF, D_LAT, rb_dn, 0, K, 0, NE, 0, dn_sz, 16.0f};
-                uint32_t one = 1;
+                uint32_t pm_all = 2u, pm_hit = 0u, pm_miss = 1u;
                 mtl::Dispatch du; du.p = &pu; du.grid[0] = (FF + 31) / 32; du.grid[1] = K; du.tg[0] = 128;
                 du.args = {mtl::Arg::B(b_up), mtl::Arg::B(b_dummy), mtl::Arg::B(b_dummy), mtl::Arg::B(b_dummy),
-                           mtl::Arg::B(b_dummy), mtl::Arg::B(b_ids), mtl::Arg::B(b_x), mtl::Arg::B(b_h), mtl::Arg::V(ma_u)};
+                           mtl::Arg::B(b_dummy), mtl::Arg::B(b_ids), mtl::Arg::B(b_x), mtl::Arg::B(b_h), mtl::Arg::V(ma_u),
+                           mtl::Arg::B(b_pend), mtl::Arg::V(pm_all)};
                 mtl::Dispatch dd; dd.p = &pd; dd.grid[0] = (D_LAT + 15) / 16; dd.grid[1] = K; dd.tg[0] = 128;
                 dd.args = {mtl::Arg::B(b_dn), mtl::Arg::B(b_dummy), mtl::Arg::B(b_dummy), mtl::Arg::B(b_dummy),
-                           mtl::Arg::B(b_dummy), mtl::Arg::B(b_ids), mtl::Arg::B(b_w), mtl::Arg::B(b_h), mtl::Arg::B(b_yp), mtl::Arg::V(ma_d)};
+                           mtl::Arg::B(b_dummy), mtl::Arg::B(b_ids), mtl::Arg::B(b_w), mtl::Arg::B(b_h), mtl::Arg::B(b_yp), mtl::Arg::V(ma_d),
+                           mtl::Arg::B(b_pend), mtl::Arg::V(pm_all)};
                 mtl::Dispatch dr; dr.p = &p_red; dr.grid[0] = (D_LAT + 255) / 256; dr.grid[1] = 1; dr.tg[0] = 256;
                 dr.args = {mtl::Arg::B(b_yp), mtl::Arg::B(b_y), mtl::Arg::V(D_LAT), mtl::Arg::V(K)};
                 cx.run({du, dd, dr});
@@ -683,6 +687,18 @@ int main() {
                 }
                 std::string nm = std::string("nc_moe_d1_fast_") + mt.sfx;
                 all_ok &= check_rel(nm.c_str(), {b_y.as<float>(), b_y.as<float>() + D_LAT}, yref, 1e-5);
+
+                // Verify Split-MoE two-pass (hits + misses) gives exact same answer!
+                std::memset(b_h.ptr, 0, max_ent * FF * 4);
+                std::memset(b_yp.ptr, 0, max_ent * D_LAT * 4);
+                std::memset(b_y.ptr, 0, D_LAT * 4);
+                du.args.back() = mtl::Arg::V(pm_hit);
+                dd.args.back() = mtl::Arg::V(pm_hit);
+                mtl::Dispatch du2 = du; du2.args.back() = mtl::Arg::V(pm_miss);
+                mtl::Dispatch dd2 = dd; dd2.args.back() = mtl::Arg::V(pm_miss);
+                cx.run({du, dd, du2, dd2, dr});
+                std::string nms = std::string("nc_moe_d1_split_") + mt.sfx;
+                all_ok &= check_rel(nms.c_str(), {b_y.as<float>(), b_y.as<float>() + D_LAT}, yref, 1e-5);
             }
 
             // Grouped T=16
@@ -788,6 +804,212 @@ int main() {
             }
             all_ok &= check_rel((std::string("reuse_gemv_") + dt.sfx).c_str(), {by1.as<float>(), by1.as<float>() + M}, r1, 1e-5);
             all_ok &= check_rel((std::string("reuse_gemm_f16_") + dt.sfx).c_str(), {bymm.as<float>(), bymm.as<float>() + T * M}, rmm, 1e-3);
+        }
+    }
+
+    // 9. Round 2 parity: 2-stage Split Top-K (109K + degenerate ties), upgraded nc_dsa_topk (8K),
+    //    nc_dsa_mqa_attn_fused (sparse + dense), nc_gdp_step_v4 (T=16), and gemv16 (XH16 + CTAB)
+    {
+        auto p_tz = cx.pipeline(lib, "nc_dsa_topk_zero");
+        auto p_th = cx.pipeline(lib, "nc_dsa_topk_hist12");
+        auto p_tf = cx.pipeline(lib, "nc_dsa_topk_find12");
+        auto p_tc = cx.pipeline(lib, "nc_dsa_topk_collect12");
+        auto p_te = cx.pipeline(lib, "nc_dsa_topk_finish12");
+        auto p_tk = cx.pipeline(lib, "nc_dsa_topk");
+
+        auto test_split_topk = [&](const char* label, uint32_t n_kv, bool all_ties) {
+            const uint32_t top_k = 2048, pos0 = n_kv - 1, max_cand = 32768;
+            auto bsc = cx.alloc(n_kv * 4), bidx = cx.alloc(top_k * 4);
+            auto bgh = cx.alloc(4096 * 4), bgm = cx.alloc(6 * 4);
+            auto bck = cx.alloc(max_cand * 4), bci = cx.alloc(max_cand * 4);
+            std::vector<std::pair<float, int>> ref_v(n_kv);
+            for (uint32_t i = 0; i < n_kv; ++i) {
+                float v = all_ties ? 1.5f : (rng.sym() * 100.0f);
+                bsc.as<float>()[i] = v;
+                ref_v[i] = {v, (int)i};
+            }
+            std::sort(ref_v.begin(), ref_v.end(), [](const auto& a, const auto& b) {
+                if (a.first != b.first) return a.first > b.first;
+                return a.second < b.second;
+            });
+            mtl::Dispatch d0; d0.p = &p_tz; d0.grid[0] = 16; d0.grid[1] = 1; d0.tg[0] = 256;
+            d0.args = {mtl::Arg::B(bgh), mtl::Arg::B(bgm)};
+            mtl::Dispatch d1; d1.p = &p_th; d1.grid[0] = 32; d1.grid[1] = 1; d1.tg[0] = 256;
+            d1.args = {mtl::Arg::B(bsc), mtl::Arg::B(bidx), mtl::Arg::B(bgh),
+                       mtl::Arg::V(n_kv), mtl::Arg::V(pos0), mtl::Arg::V(top_k)};
+            mtl::Dispatch d2; d2.p = &p_tf; d2.grid[0] = 1; d2.tg[0] = 256;
+            d2.args = {mtl::Arg::B(bgh), mtl::Arg::B(bgm), mtl::Arg::V(n_kv), mtl::Arg::V(pos0), mtl::Arg::V(top_k)};
+            mtl::Dispatch d3; d3.p = &p_tc; d3.grid[0] = 32; d3.grid[1] = 1; d3.tg[0] = 256;
+            d3.args = {mtl::Arg::B(bsc), mtl::Arg::B(bidx), mtl::Arg::B(bgm), mtl::Arg::B(bck), mtl::Arg::B(bci),
+                       mtl::Arg::V(n_kv), mtl::Arg::V(pos0), mtl::Arg::V(max_cand)};
+            mtl::Dispatch d4; d4.p = &p_te; d4.grid[0] = 1; d4.tg[0] = 256;
+            d4.args = {mtl::Arg::B(bsc), mtl::Arg::B(bidx), mtl::Arg::B(bgm), mtl::Arg::B(bck), mtl::Arg::B(bci),
+                       mtl::Arg::V(n_kv), mtl::Arg::V(pos0), mtl::Arg::V(top_k), mtl::Arg::V(max_cand)};
+            cx.run({d0, d1, d2, d3, d4});
+            std::vector<int> got(bidx.as<int>(), bidx.as<int>() + top_k);
+            std::vector<int> want(top_k);
+            for (uint32_t k = 0; k < top_k; ++k) want[k] = ref_v[k].second;
+            std::sort(got.begin(), got.end());
+            std::sort(want.begin(), want.end());
+            uint32_t match = 0;
+            for (uint32_t k = 0; k < top_k; ++k) match += (got[k] == want[k]);
+            const bool ok = (match == top_k);
+            std::printf("[%s] %-34s %u/%u exact indices\n", ok ? "PASS" : "FAIL", label, match, top_k);
+            all_ok &= ok;
+        };
+        test_split_topk("nc_dsa_topk_split_109k", 109000u, false);
+        test_split_topk("nc_dsa_topk_split_all_ties", 40000u, true);
+
+        // Upgraded parallel prefill nc_dsa_topk (T=4, n_kv=8192)
+        {
+            const uint32_t T = 4, n_kv = 8192, pos0 = 8188, top_k = 2048;
+            auto bsc = cx.alloc(T * n_kv * 4), bidx = cx.alloc(T * top_k * 4);
+            for (uint32_t i = 0; i < T * n_kv; ++i) bsc.as<float>()[i] = rng.sym() * 50.0f;
+            mtl::Dispatch dt; dt.p = &p_tk; dt.grid[0] = T; dt.tg[0] = 256;
+            dt.args = {mtl::Arg::B(bsc), mtl::Arg::B(bidx), mtl::Arg::V(n_kv), mtl::Arg::V(pos0), mtl::Arg::V(top_k)};
+            cx.run({dt});
+            uint32_t tot_ok = 0;
+            for (uint32_t t = 0; t < T; ++t) {
+                const uint32_t lim = std::min(n_kv, pos0 + t + 1);
+                std::vector<std::pair<float, int>> rv(lim);
+                for (uint32_t i = 0; i < lim; ++i) rv[i] = {bsc.as<float>()[t * n_kv + i], (int)i};
+                std::sort(rv.begin(), rv.end(), [](const auto& a, const auto& b) {
+                    return a.first != b.first ? a.first > b.first : a.second < b.second;
+                });
+                std::vector<int> got(bidx.as<int>() + t * top_k, bidx.as<int>() + (t + 1) * top_k);
+                std::vector<int> want(top_k);
+                for (uint32_t k = 0; k < top_k; ++k) want[k] = rv[k].second;
+                std::sort(got.begin(), got.end()); std::sort(want.begin(), want.end());
+                if (got == want) ++tot_ok;
+            }
+            const bool ok = (tot_ok == T);
+            std::printf("[%s] %-34s %u/%u rows exact\n", ok ? "PASS" : "FAIL", "nc_dsa_topk_parallel_8k", tot_ok, T);
+            all_ok &= ok;
+        }
+
+        // nc_dsa_mqa_attn_fused (both dense use_topk=0 and sparse use_topk=1, n_splits=16)
+        {
+            const uint32_t T = 2, n_kv = 256, pos0 = 254, top_k = 128, n_splits = 16;
+            auto bq = cx.alloc(T * 16 * 256 * 4);
+            auto bkc = cx.alloc(n_kv * 256 * 2), bvc = cx.alloc(n_kv * 256 * 2);
+            auto bidx = cx.alloc(T * top_k * 4);
+            auto bpo = cx.alloc(T * 16 * n_splits * 256 * 4);
+            auto bpm = cx.alloc(T * 16 * n_splits * 4), bpl = cx.alloc(T * 16 * n_splits * 4);
+            auto bout = cx.alloc(T * 16 * 256 * 4);
+            for (uint32_t i = 0; i < T * 16 * 256; ++i) bq.as<float>()[i] = rng.sym() * 0.5f;
+            for (uint32_t i = 0; i < n_kv * 256; ++i) {
+                bkc.as<uint16_t>()[i] = ref::f32_to_f16(rng.sym() * 0.5f);
+                bvc.as<uint16_t>()[i] = ref::f32_to_f16(rng.sym() * 0.5f);
+            }
+            for (uint32_t t = 0; t < T; ++t)
+                for (uint32_t k = 0; k < top_k; ++k) bidx.as<int>()[t * top_k + k] = (int)((k * 2 + t) % (pos0 + t + 1));
+
+            auto p_af = cx.pipeline(lib, "nc_dsa_mqa_attn_fused");
+            auto p_mg = cx.pipeline(lib, "nc_dsa_mqa_merge");
+            const float scale = 1.0f / 16.0f;
+            for (uint32_t ut = 0; ut <= 1; ++ut) {
+                DsaAttnArgs da{n_kv, pos0, top_k, ut, n_splits, scale};
+                mtl::Dispatch d1; d1.p = &p_af; d1.grid[0] = n_splits; d1.grid[1] = T; d1.tg[0] = 256;
+                d1.args = {mtl::Arg::B(bq), mtl::Arg::B(bkc), mtl::Arg::B(bvc), mtl::Arg::B(bidx),
+                           mtl::Arg::B(bpo), mtl::Arg::B(bpm), mtl::Arg::B(bpl), mtl::Arg::V(da)};
+                mtl::Dispatch d2; d2.p = &p_mg; d2.grid[0] = T * 16; d2.tg[0] = 32;
+                d2.args = {mtl::Arg::B(bpo), mtl::Arg::B(bpm), mtl::Arg::B(bpl), mtl::Arg::B(bout), mtl::Arg::V(n_splits)};
+                cx.run({d1, d2});
+                std::vector<double> oref(T * 16 * 256, 0.0);
+                for (uint32_t t = 0; t < T; ++t) {
+                    const uint32_t len = ut ? std::min(top_k, pos0 + t + 1) : (pos0 + t + 1);
+                    for (uint32_t h = 0; h < 16; ++h) {
+                        std::vector<double> sc(len);
+                        double mx = -1e30;
+                        for (uint32_t i = 0; i < len; ++i) {
+                            int c = ut ? bidx.as<int>()[t * top_k + i] : (int)i;
+                            double s = 0.0;
+                            for (uint32_t d = 0; d < 256; ++d)
+                                s += (double)bq.as<float>()[(t * 16 + h) * 256 + d] * ref::f16_to_f32(bkc.as<uint16_t>()[c * 256 + d]);
+                            sc[i] = s * scale; mx = std::max(mx, sc[i]);
+                        }
+                        double den = 0.0;
+                        for (uint32_t i = 0; i < len; ++i) { sc[i] = std::exp(sc[i] - mx); den += sc[i]; }
+                        for (uint32_t d = 0; d < 256; ++d) {
+                            double acc = 0.0;
+                            for (uint32_t i = 0; i < len; ++i) {
+                                int c = ut ? bidx.as<int>()[t * top_k + i] : (int)i;
+                                acc += sc[i] * ref::f16_to_f32(bvc.as<uint16_t>()[c * 256 + d]);
+                            }
+                            oref[(t * 16 + h) * 256 + d] = acc / den;
+                        }
+                    }
+                }
+                all_ok &= check_rel(ut ? "nc_dsa_mqa_fused_sparse" : "nc_dsa_mqa_fused_dense",
+                                    {bout.as<float>(), bout.as<float>() + T * 16 * 256}, oref, 1e-5);
+            }
+        }
+
+        // nc_gdp_step_v4 vs nc_gdp_step (T=16, exact match!)
+        {
+            const uint32_t H = 24, D = 128, V = 64, R = 3, C = H * (D + R * (D + V)), T = 16;
+            auto bm = cx.alloc(T * C * 4), ba = cx.alloc(T * H * 4), bb = cx.alloc(T * R * H * 4);
+            auto bsa = cx.alloc(H * 4), bsdt = cx.alloc(H * 4);
+            auto bst1 = cx.alloc(H * V * D * 4), bst2 = cx.alloc(H * V * D * 4);
+            auto bo1 = cx.alloc(T * H * V * 4), bo2 = cx.alloc(T * H * V * 4);
+            for (uint32_t i = 0; i < T * C; ++i) bm.as<float>()[i] = rng.sym() * 0.5f;
+            for (uint32_t i = 0; i < T * H; ++i) ba.as<float>()[i] = rng.sym();
+            for (uint32_t i = 0; i < T * R * H; ++i) bb.as<float>()[i] = rng.sym();
+            for (uint32_t i = 0; i < H; ++i) { bsa.as<float>()[i] = -0.5f - rng.uni(); bsdt.as<float>()[i] = rng.sym() * 0.2f; }
+            for (uint32_t i = 0; i < H * V * D; ++i) { float v = rng.sym() * 0.1f; bst1.as<float>()[i] = v; bst2.as<float>()[i] = v; }
+            GdpStepArgs ga{H, D, V, R, C, T, 1u, 0.0f, 1e-6f, 1.0f / std::sqrt((float)D)};
+            auto ps1 = cx.pipeline(lib, "nc_gdp_step");
+            auto ps4 = cx.pipeline(lib, "nc_gdp_step_v4");
+            mtl::Dispatch d1; d1.p = &ps1; d1.grid[0] = H; d1.tg[0] = 128;
+            d1.args = {mtl::Arg::B(bm), mtl::Arg::B(ba), mtl::Arg::B(bb), mtl::Arg::B(bsa), mtl::Arg::B(bsdt),
+                       mtl::Arg::B(bst1), mtl::Arg::B(bo1), mtl::Arg::V(ga)};
+            mtl::Dispatch d4; d4.p = &ps4; d4.grid[0] = H; d4.grid[1] = 4; d4.tg[0] = 128;
+            d4.args = {mtl::Arg::B(bm), mtl::Arg::B(ba), mtl::Arg::B(bb), mtl::Arg::B(bsa), mtl::Arg::B(bsdt),
+                       mtl::Arg::B(bst2), mtl::Arg::B(bo2), mtl::Arg::V(ga)};
+            cx.run({d1, d4});
+            std::vector<double> oref(bo1.as<float>(), bo1.as<float>() + T * H * V);
+            std::vector<double> sref(bst1.as<float>(), bst1.as<float>() + H * V * D);
+            all_ok &= check_rel("nc_gdp_step_v4_out", {bo2.as<float>(), bo2.as<float>() + T * H * V}, oref, 1e-6);
+            all_ok &= check_rel("nc_gdp_step_v4_state", {bst2.as<float>(), bst2.as<float>() + H * V * D}, sref, 1e-6);
+        }
+
+        // gemv16 (STRATA_METAL_F16=1, XH16=true, QUANT_CTAB=true)
+        {
+            const int lib16 = cx.compile({"quant.metal", "units.metal", "mma.metal", "dense_mm.metal", "gemv.metal"}, "#define STRATA_METAL_F16 1\n");
+            auto pxp = cx.pipeline(lib16, "xprep", mtl::Constants().b(25, true));
+            struct GemvArgs { uint32_t n_in, n_out, n_tok, row_bytes, x_stride, y_stride; };
+            const struct { int t; int k16; const char* sfx; } g16[] = {
+                {ref::BF16, 0, "bf16"}, {ref::Q8_0, 0, "q80"}, {ref::IQ4_XS, 0, "iq4xs"},
+                {ref::Q4_K, 2, "q4k"}, {ref::Q5_K, 2, "q5k"}, {ref::Q6_K, 2, "q6k"},
+            };
+            const uint32_t M = 64, K = 512;
+            auto bx = cx.alloc(K * 4), bxp = cx.alloc((4 * K + K / 16 + (3 * K + 1) / 2) * 4), by = cx.alloc(M * 4);
+            for (uint32_t i = 0; i < K; ++i) bx.as<float>()[i] = rng.sym();
+            uint32_t one = 1u;
+            mtl::Dispatch dxp; dxp.p = &pxp; dxp.grid[0] = (K / 16 + 63) / 64; dxp.tg[0] = 64;
+            dxp.args = {mtl::Arg::B(bx), mtl::Arg::B(bxp), mtl::Arg::V(K), mtl::Arg::V(one)};
+            cx.run({dxp});
+            for (auto dt : g16) {
+                const uint32_t rb = (uint32_t)ref::row_bytes(dt.t, K);
+                auto bw = cx.alloc(M * rb);
+                ref::random_blocks(dt.t, bw.as<uint8_t>(), M, K, 1234 + dt.t * 11, 0.05f);
+                auto pg = cx.pipeline(lib16, "gemv16_" + std::to_string(dt.t) + "_8_2_4_1", mtl::Constants().i(0, 1).b(23, true));
+                const uint64_t xh_off = (uint64_t)(4 * K + K / 16) * 4 + (uint64_t)dt.k16 * K * 2;
+                GemvArgs ga{K, M, 1u, rb, K, M};
+                mtl::Dispatch dg; dg.p = &pg; dg.grid[0] = (M + 31) / 32; dg.tg[0] = 128;
+                dg.args = {mtl::Arg::B(bw), mtl::Arg::B(bxp, xh_off), mtl::Arg::B(bxp, (uint64_t)4 * K * 4),
+                           mtl::Arg::B(by), mtl::Arg::V(ga)};
+                cx.run({dg});
+                std::vector<double> r1(M, 0.0);
+                std::vector<float> wf(K);
+                for (uint32_t r = 0; r < M; ++r) {
+                    ref::dequant(dt.t, bw.as<uint8_t>() + r * rb, wf.data(), K);
+                    double s = 0.0;
+                    for (uint32_t j = 0; j < K; ++j) s += (double)wf[j] * bx.as<float>()[j];
+                    r1[r] = s;
+                }
+                all_ok &= check_rel((std::string("reuse_gemv16_") + dt.sfx).c_str(), {by.as<float>(), by.as<float>() + M}, r1, 2e-3);
+            }
         }
     }
 

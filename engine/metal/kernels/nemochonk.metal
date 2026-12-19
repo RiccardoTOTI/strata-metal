@@ -570,6 +570,106 @@ kernel void nc_gdp_step(device const float* mixed [[buffer(0)]],      // [T, C]
     }
 }
 
+// Parallel 4-way V-split GDP recurrence for prefill (T >= 16): grid=(H=24, 4), tg=(128)
+// 96 threadgroups instead of 24, 4 rows/simdgroup (float4 sreg[4]) -> 4x fewer regs & 4x core occupancy!
+// Exact same FP32 math as nc_gdp_step.
+kernel void nc_gdp_step_v4(device const float* mixed [[buffer(0)]],      // [T, C]
+                           device const float* alpha_raw [[buffer(1)]],  // [T, H]
+                           device const float* beta_raw [[buffer(2)]],   // [T, R*H]
+                           device const float* ssm_a [[buffer(3)]],      // [H]
+                           device const float* ssm_dt_b [[buffer(4)]],   // [H]
+                           device float* state [[buffer(5)]],            // [H, V, D]
+                           device float* out [[buffer(6)]],              // [T, H, V]
+                           constant GdpStepArgs& a [[buffer(7)]],
+                           uint2 tg_id [[threadgroup_position_in_grid]],
+                           uint tid [[thread_index_in_threadgroup]]) {
+    const uint h = tg_id.x;
+    const uint vb = tg_id.y; // 0..3 -> 16 rows of V=64
+    const uint lane = tid & 31u;
+    const uint sid = tid >> 5u; // 0..3 -> 4 rows per simdgroup
+    const uint d0 = lane * 4u;
+    const uint v_base_row = vb * 16u + sid * 4u;
+
+    threadgroup float q_sh[128];
+    threadgroup float k_sh[3 * 128];
+    threadgroup float v_sh[3 * 16];
+    threadgroup float beta_sh[3];
+    threadgroup float decay_sh;
+
+    device float* Sh = state + ulong(h) * ulong(a.V) * ulong(a.D);
+    float4 sreg[4];
+    for (uint ri = 0; ri < 4u; ++ri) {
+        const uint row = v_base_row + ri;
+        sreg[ri] = *((device const float4*)(Sh + ulong(row) * ulong(a.D) + d0));
+    }
+
+    const float a_h = ssm_a[h];
+    const float dt_b = ssm_dt_b[h];
+    const uint q_off = h * a.D;
+    const uint k_base = a.H * a.D;
+    const uint v_base = a.H * a.D * (1u + a.R);
+
+    for (uint t = 0; t < a.T; ++t) {
+        device const float* mt = mixed + ulong(t) * ulong(a.C);
+        if (tid < a.D) q_sh[tid] = mt[q_off + tid];
+        for (uint s = 0; s < a.R; ++s) {
+            if (tid < a.D) k_sh[s * 128u + tid] = mt[k_base + s * (a.H * a.D) + h * a.D + tid];
+            if (tid < 16u) v_sh[s * 16u + tid] = mt[v_base + s * (a.H * a.V) + h * a.V + vb * 16u + tid];
+        }
+        if (tid == 0) {
+            const float ar = alpha_raw[ulong(t) * ulong(a.H) + h] + dt_b;
+            const float sp = (ar > 20.0f) ? ar : log(1.0f + exp(ar));
+            float g = sp * a_h;
+            if (a.decay_min < 0.0f) g = clamp(g, a.decay_min, 0.0f);
+            decay_sh = exp(g);
+            for (uint s = 0; s < a.R; ++s) {
+                const float br = beta_raw[ulong(t) * ulong(a.R * a.H) + ulong(s) * ulong(a.H) + h];
+                beta_sh[s] = 1.0f / (1.0f + exp(-br));
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (sid == 0) {
+            float4 x = ((threadgroup const float4*)q_sh)[lane];
+            float inv = rsqrt(max(simd_sum(dot(x, x)), a.l2_eps * a.l2_eps));
+            ((threadgroup float4*)q_sh)[lane] = x * inv;
+        } else if (sid <= a.R) {
+            const uint s = sid - 1u;
+            float4 x = ((threadgroup const float4*)(k_sh + s * 128u))[lane];
+            float inv = rsqrt(max(simd_sum(dot(x, x)), a.l2_eps * a.l2_eps));
+            ((threadgroup float4*)(k_sh + s * 128u))[lane] = x * inv;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        const float dec = decay_sh;
+        for (uint ri = 0; ri < 4u; ++ri) sreg[ri] *= dec;
+
+        for (uint s = 0; s < a.R; ++s) {
+            const float4 kv = ((threadgroup const float4*)(k_sh + s * 128u))[lane];
+            const float bs = beta_sh[s];
+            for (uint ri = 0; ri < 4u; ++ri) {
+                const float vhat = simd_sum(dot(sreg[ri], kv));
+                const float delta = (v_sh[s * 16u + sid * 4u + ri] - vhat) * bs;
+                sreg[ri] = fma(kv, delta, sreg[ri]);
+            }
+        }
+
+        const float4 qv = ((threadgroup const float4*)q_sh)[lane];
+        device float* o_tok = out + ulong(t) * ulong(a.H * a.V) + ulong(h) * ulong(a.V);
+        for (uint ri = 0; ri < 4u; ++ri) {
+            const float y = simd_sum(dot(sreg[ri], qv)) * a.out_scale;
+            if (lane == 0) o_tok[v_base_row + ri] = y;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    if (a.commit) {
+        for (uint ri = 0; ri < 4u; ++ri) {
+            *((device float4*)(Sh + ulong(v_base_row + ri) * ulong(a.D) + d0)) = sreg[ri];
+        }
+    }
+}
+
 // ---- 8. GDP gate (SiLU) + per-head RMSNorm * ssm_norm ----------------------------------------
 // grid: (T * H, 1, 1), tg: (64, 1, 1)
 kernel void nc_gdp_gate_norm(device const float* y_in [[buffer(0)]],   // [T, H, V=64]
@@ -631,10 +731,10 @@ kernel void nc_dsa_kv_append(device const float* k_in [[buffer(0)]],      // [T,
     }
 }
 
-// ---- 10. DSA Lightning Indexer Score ----------------------------------------------------------
+// ---- 10. DSA Lightning Indexer Score (TG-staged q_idx, coalesced kidx) ------------------------
 // score[t, ik] = sum_{h=0..3} max(dot(q_idx[t, h], k_idx[ik]), 0) * (w[t, h] * scale)
 // Causal: ik <= pos0 + t, else -INFINITY.
-// grid: (ceil(n_kv / 64), T, 1), tg: (64, 1, 1)
+// grid: (ceil(n_kv / 256), T, 1), tg: (256, 1, 1)
 kernel void nc_dsa_indexer_score(device const float* q_idx [[buffer(0)]],   // [T, 4, 128]
                                  device const half* kidx_cache [[buffer(1)]], // [n_ctx, 128]
                                  device const float* w_idx [[buffer(2)]],   // [T, 4]
@@ -642,18 +742,26 @@ kernel void nc_dsa_indexer_score(device const float* q_idx [[buffer(0)]],   // [
                                  constant uint& n_kv [[buffer(4)]],
                                  constant uint& pos0 [[buffer(5)]],
                                  constant float& w_scale [[buffer(6)]],     // 1/sqrt(4*128)
-                                 uint2 gid [[thread_position_in_grid]]) {
-    const uint ik = gid.x;
-    const uint t = gid.y;
+                                 uint2 tg_id [[threadgroup_position_in_grid]],
+                                 uint tid [[thread_index_in_threadgroup]]) {
+    const uint t = tg_id.y;
+    const uint ik = tg_id.x * 256u + tid;
+    threadgroup float qsh[4u * 128u]; // 2 KiB
+    threadgroup float wsh[4u];
+    qsh[tid] = q_idx[ulong(t) * 512u + tid];
+    qsh[tid + 256u] = q_idx[ulong(t) * 512u + tid + 256u];
+    if (tid < 4u) wsh[tid] = w_idx[ulong(t) * 4u + tid] * w_scale;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
     if (ik >= n_kv) return;
     if (ik > pos0 + t) {
         scores[ulong(t) * ulong(n_kv) + ik] = -INFINITY;
         return;
     }
-    device const float4* q0 = (device const float4*)(q_idx + ulong(t) * 512u);
-    device const float4* q1 = q0 + 32;
-    device const float4* q2 = q0 + 64;
-    device const float4* q3 = q0 + 96;
+    threadgroup const float4* q0 = (threadgroup const float4*)qsh;
+    threadgroup const float4* q1 = q0 + 32;
+    threadgroup const float4* q2 = q0 + 64;
+    threadgroup const float4* q3 = q0 + 96;
     device const half4* kp = (device const half4*)(kidx_cache + ulong(ik) * 128u);
     float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
     for (uint i = 0; i < 32u; ++i) {
@@ -663,128 +771,440 @@ kernel void nc_dsa_indexer_score(device const float* q_idx [[buffer(0)]],   // [
         d2 += dot(q2[i], kv);
         d3 += dot(q3[i], kv);
     }
-    device const float* wt = w_idx + ulong(t) * 4u;
-    const float sc = (max(d0, 0.0f) * wt[0] + max(d1, 0.0f) * wt[1] +
-                      max(d2, 0.0f) * wt[2] + max(d3, 0.0f) * wt[3]) * w_scale;
+    const float sc = max(d0, 0.0f) * wsh[0] + max(d1, 0.0f) * wsh[1] +
+                     max(d2, 0.0f) * wsh[2] + max(d3, 0.0f) * wsh[3];
     scores[ulong(t) * ulong(n_kv) + ik] = sc;
 }
 
-// ---- 11. DSA Top-K Selection (top_k = 2048, deterministic binary-threshold + rank) ------------
-// For n_kv > 2048: finds exact threshold τ via float32 radix/bit-search (order-preserving uint32 key),
-// then emits up to top_k indices with key > τ followed by lowest-index ties with key == τ.
-// Deterministic, O(n_kv) per token, handles up to 1M context in zero extra scratch memory!
-// grid: (T, 1, 1), tg: (256, 1, 1)
+// ---- 11. DSA Top-K Selection (top_k = 2048, parallel radix select) ----------------------------
 static inline uint f32_ord(float x) {
     const uint u = as_type<uint>(x);
     return (u & 0x80000000u) ? ~u : (u ^ 0x80000000u);
 }
 
+// Parallel single-TG top-k (used for T > 8 prefill where T TGs already saturate the GPU).
+// grid: (T, 1, 1), tg: (256, 1, 1)
 kernel void nc_dsa_topk(device const float* scores [[buffer(0)]],   // [T, n_kv]
                         device int* out_idx [[buffer(1)]],          // [T, top_k]
                         constant uint& n_kv [[buffer(2)]],
                         constant uint& pos0 [[buffer(3)]],
                         constant uint& top_k [[buffer(4)]],
                         uint t [[threadgroup_position_in_grid]],
-                        uint tid [[thread_position_in_threadgroup]],
-                        uint nth [[threads_per_threadgroup]]) {
+                        uint tid [[thread_index_in_threadgroup]],
+                        uint sg [[simdgroup_index_in_threadgroup]],
+                        uint lane [[thread_index_in_simdgroup]]) {
     const uint limit = min(n_kv, pos0 + t + 1u);
     device const float* sr = scores + ulong(t) * ulong(n_kv);
     device int* dr = out_idx + ulong(t) * ulong(top_k);
     if (limit <= top_k) {
-        for (uint i = tid; i < limit; i += nth) dr[i] = int(i);
-        for (uint i = limit + tid; i < top_k; i += nth) dr[i] = -1;
+        for (uint i = tid; i < limit; i += 256u) dr[i] = int(i);
+        for (uint i = limit + tid; i < top_k; i += 256u) dr[i] = -1;
         return;
     }
 
-    threadgroup uint hist[256];
-    threadgroup uint prefix_sh;
-    threadgroup uint thresh_sh;
-    threadgroup uint write_gt;
-    threadgroup uint write_eq;
+    threadgroup atomic_uint hist[256];
+    threadgroup uint sgs[8], sgs2[8];
+    threadgroup uint sel[2];
 
-    // 4-pass 8-bit MSB radix select to find exact k-th largest order-preserving uint32 key
-    if (tid == 0) { prefix_sh = 0; thresh_sh = 0; }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    uint need = top_k;
-    for (int shift = 24; shift >= 0; shift -= 8) {
-        hist[tid] = 0u;
+    uint prefix = 0u, pmask = 0u, need = top_k;
+    for (int pass = 0; pass < 4; ++pass) {
+        const int shift = 24 - 8 * pass;
+        atomic_store_explicit(&hist[tid], 0u, memory_order_relaxed);
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        const uint pfx = prefix_sh;
-        const uint pmask = (shift == 24) ? 0u : (~0u << uint(shift + 8));
-        uint local_hits[4] = {0, 0, 0, 0};
-        (void)local_hits;
-        for (uint i = tid; i < limit; i += nth) {
+        for (uint i = tid; i < limit; i += 256u) {
             const uint key = f32_ord(sr[i]);
-            if ((key & pmask) == pfx) {
-                const uint bucket = (key >> uint(shift)) & 0xFFu;
-                atomic_fetch_add_explicit((threadgroup atomic_uint*)&hist[bucket], 1u, memory_order_relaxed);
+            if ((key & pmask) == prefix) {
+                atomic_fetch_add_explicit(&hist[(key >> uint(shift)) & 0xFFu], 1u, memory_order_relaxed);
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (tid == 0) {
-            uint acc = 0u;
-            uint pick = 0u;
-            for (int b = 255; b >= 0; --b) {
-                const uint c = hist[b];
-                if (acc + c >= need) {
-                    pick = uint(b);
-                    need -= acc;
-                    break;
+        const uint cnt = atomic_load_explicit(&hist[255u - tid], memory_order_relaxed);
+        const uint ex = simd_prefix_exclusive_sum(cnt);
+        if (lane == 31u) sgs[sg] = ex + cnt;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        uint above = ex;
+        for (uint s = 0; s < sg; ++s) above += sgs[s];
+        if (above < need && above + cnt >= need) {
+            sel[0] = 255u - tid;
+            sel[1] = need - above;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        prefix |= sel[0] << uint(shift);
+        pmask |= 255u << uint(shift);
+        need = sel[1];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    // Parallel deterministic range emit (exact lowest-index tie-break, zero serial tid==0 loop!)
+    const uint thresh = prefix;
+    const uint per = (limit + 255u) / 256u;
+    const uint i0 = min(limit, tid * per);
+    const uint i1 = min(limit, i0 + per);
+    uint gt = 0u, eq = 0u;
+    for (uint i = i0; i < i1; ++i) {
+        const uint k = f32_ord(sr[i]);
+        if (k > thresh) ++gt;
+        else if (k == thresh) ++eq;
+    }
+    const uint eqb = simd_prefix_exclusive_sum(eq);
+    if (lane == 31u) sgs2[sg] = eqb + eq;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint eq_before = eqb;
+    for (uint s = 0; s < sg; ++s) eq_before += sgs2[s];
+    const uint eq_take = (eq_before >= need) ? 0u : min(eq, need - eq_before);
+    const uint mine = gt + eq_take;
+    const uint mb = simd_prefix_exclusive_sum(mine);
+    if (lane == 31u) sgs[sg] = mb + mine;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint off = mb;
+    for (uint s = 0; s < sg; ++s) off += sgs[s];
+    uint left = eq_take;
+    for (uint i = i0; i < i1; ++i) {
+        const uint k = f32_ord(sr[i]);
+        if (k > thresh) {
+            dr[off++] = int(i);
+        } else if (k == thresh && left > 0u) {
+            dr[off++] = int(i);
+            --left;
+        }
+    }
+}
+
+// ---- 11b. Parallel 2-Stage Split Top-K for Decode (T <= 8, 32 TGs across n_kv!) --------------
+// Cuts 109K top-k from ~3.5 ms/layer (6 single-TG passes) to ~0.2 ms/layer (2 coalesced reads!).
+// g_hist: [T, 4096], g_meta: [T, 6] = {b_th, gt_cnt, eq_cnt, need_eq, cur_gt, cur_eq}
+// cand_key/cand_idx: [T, max_cand] (max_cand = 32768)
+constant uint NC_TOPK_BINS = 4096u;
+constant uint NC_TOPK_SPLIT = 32u;
+
+kernel void nc_dsa_topk_zero(device uint* g_hist [[buffer(0)]],
+                             device uint* g_meta [[buffer(1)]],
+                             uint2 tg_id [[threadgroup_position_in_grid]],
+                             uint tid [[thread_index_in_threadgroup]]) {
+    const uint t = tg_id.y;
+    const uint idx = tg_id.x * 256u + tid;
+    if (idx < NC_TOPK_BINS) g_hist[ulong(t) * NC_TOPK_BINS + idx] = 0u;
+    if (tg_id.x == 0u && tid < 6u) g_meta[ulong(t) * 6u + tid] = 0u;
+}
+
+// grid: (32, T), tg: (256, 1, 1)
+kernel void nc_dsa_topk_hist12(device const float* scores [[buffer(0)]],
+                               device int* out_idx [[buffer(1)]],
+                               device atomic_uint* g_hist [[buffer(2)]],
+                               constant uint& n_kv [[buffer(3)]],
+                               constant uint& pos0 [[buffer(4)]],
+                               constant uint& top_k [[buffer(5)]],
+                               uint2 tg_id [[threadgroup_position_in_grid]],
+                               uint tid [[thread_index_in_threadgroup]]) {
+    const uint sp = tg_id.x;
+    const uint t = tg_id.y;
+    const uint limit = min(n_kv, pos0 + t + 1u);
+    if (limit <= top_k) {
+        if (sp == 0u) {
+            device int* dr = out_idx + ulong(t) * ulong(top_k);
+            for (uint i = tid; i < limit; i += 256u) dr[i] = int(i);
+            for (uint i = limit + tid; i < top_k; i += 256u) dr[i] = -1;
+        }
+        return;
+    }
+    threadgroup atomic_uint lhist[4096]; // 16 KiB
+    for (uint b = tid; b < NC_TOPK_BINS; b += 256u) {
+        atomic_store_explicit(&lhist[b], 0u, memory_order_relaxed);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const uint chunk = (limit + NC_TOPK_SPLIT - 1u) / NC_TOPK_SPLIT;
+    const uint i0 = sp * chunk;
+    const uint i1 = min(limit, i0 + chunk);
+    device const float* sr = scores + ulong(t) * ulong(n_kv);
+    for (uint i = i0 + tid; i < i1; i += 256u) {
+        const uint b = f32_ord(sr[i]) >> 20u;
+        atomic_fetch_add_explicit(&lhist[b], 1u, memory_order_relaxed);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    device atomic_uint* gh = g_hist + ulong(t) * NC_TOPK_BINS;
+    for (uint b = tid; b < NC_TOPK_BINS; b += 256u) {
+        const uint c = atomic_load_explicit(&lhist[b], memory_order_relaxed);
+        if (c) atomic_fetch_add_explicit(&gh[b], c, memory_order_relaxed);
+    }
+}
+
+// grid: (T, 1), tg: (256, 1, 1)
+kernel void nc_dsa_topk_find12(device const uint* g_hist [[buffer(0)]],
+                               device uint* g_meta [[buffer(1)]],
+                               constant uint& n_kv [[buffer(2)]],
+                               constant uint& pos0 [[buffer(3)]],
+                               constant uint& top_k [[buffer(4)]],
+                               uint t [[threadgroup_position_in_grid]],
+                               uint tid [[thread_index_in_threadgroup]],
+                               uint sg [[simdgroup_index_in_threadgroup]],
+                               uint lane [[thread_index_in_simdgroup]]) {
+    device uint* meta = g_meta + ulong(t) * 6u;
+    const uint limit = min(n_kv, pos0 + t + 1u);
+    if (limit <= top_k) {
+        if (tid == 0u) {
+            meta[0] = 0xFFFFFFFFu; meta[1] = 0u; meta[2] = 0u; meta[3] = 0u; meta[4] = 0u; meta[5] = 0u;
+        }
+        return;
+    }
+    device const uint* gh = g_hist + ulong(t) * NC_TOPK_BINS;
+    threadgroup uint sgs[8];
+    threadgroup uint found_sh;
+    threadgroup uint acc_sh;
+    if (tid == 0u) { found_sh = 0u; acc_sh = 0u; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (int ch = 15; ch >= 0; --ch) {
+        const uint b = uint(ch) * 256u + (255u - tid);
+        const uint cnt = gh[b];
+        const uint ex = simd_prefix_exclusive_sum(cnt);
+        if (lane == 31u) sgs[sg] = ex + cnt;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        uint above = acc_sh + ex;
+        for (uint s = 0; s < sg; ++s) above += sgs[s];
+        if (above < top_k && above + cnt >= top_k) {
+            meta[0] = b;
+            meta[1] = above;
+            meta[2] = cnt;
+            meta[3] = top_k - above;
+            meta[4] = 0u;
+            meta[5] = 0u;
+            found_sh = 1u;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (found_sh) break;
+        if (tid == 0u) {
+            uint tot = acc_sh;
+            for (uint s = 0; s < 8u; ++s) tot += sgs[s];
+            acc_sh = tot;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+}
+
+// grid: (32, T), tg: (256, 1, 1)
+kernel void nc_dsa_topk_collect12(device const float* scores [[buffer(0)]],
+                                  device int* out_idx [[buffer(1)]],
+                                  device atomic_uint* g_meta [[buffer(2)]],
+                                  device uint* cand_key [[buffer(3)]],
+                                  device int* cand_idx [[buffer(4)]],
+                                  constant uint& n_kv [[buffer(5)]],
+                                  constant uint& pos0 [[buffer(6)]],
+                                  constant uint& max_cand [[buffer(7)]],
+                                  uint2 tg_id [[threadgroup_position_in_grid]],
+                                  uint tid [[thread_index_in_threadgroup]]) {
+    const uint sp = tg_id.x;
+    const uint t = tg_id.y;
+    device atomic_uint* meta = g_meta + ulong(t) * 6u;
+    const uint b_th = atomic_load_explicit(&meta[0], memory_order_relaxed);
+    if (b_th == 0xFFFFFFFFu) return;
+    const uint eq_cnt = atomic_load_explicit(&meta[2], memory_order_relaxed);
+    const bool keep_cand = (eq_cnt <= max_cand);
+
+    const uint limit = min(n_kv, pos0 + t + 1u);
+    const uint chunk = (limit + NC_TOPK_SPLIT - 1u) / NC_TOPK_SPLIT;
+    const uint i0 = sp * chunk;
+    const uint i1 = min(limit, i0 + chunk);
+    device const float* sr = scores + ulong(t) * ulong(n_kv);
+    device int* dr = out_idx + ulong(t) * ulong(atomic_load_explicit(&meta[1], memory_order_relaxed) +
+                                              atomic_load_explicit(&meta[3], memory_order_relaxed));
+    device uint* ck = cand_key + ulong(t) * ulong(max_cand);
+    device int* ci = cand_idx + ulong(t) * ulong(max_cand);
+
+    for (uint i = i0 + tid; i < i1; i += 256u) {
+        const uint k = f32_ord(sr[i]);
+        const uint b = k >> 20u;
+        if (b > b_th) {
+            const uint p = atomic_fetch_add_explicit(&meta[4], 1u, memory_order_relaxed);
+            dr[p] = int(i);
+        } else if (b == b_th && keep_cand) {
+            const uint p = atomic_fetch_add_explicit(&meta[5], 1u, memory_order_relaxed);
+            if (p < max_cand) { ck[p] = k; ci[p] = int(i); }
+        }
+    }
+}
+
+// grid: (T, 1), tg: (256, 1, 1)
+kernel void nc_dsa_topk_finish12(device const float* scores [[buffer(0)]],
+                                 device int* out_idx [[buffer(1)]],
+                                 device const uint* g_meta [[buffer(2)]],
+                                 device const uint* cand_key [[buffer(3)]],
+                                 device const int* cand_idx [[buffer(4)]],
+                                 constant uint& n_kv [[buffer(5)]],
+                                 constant uint& pos0 [[buffer(6)]],
+                                 constant uint& top_k [[buffer(7)]],
+                                 constant uint& max_cand [[buffer(8)]],
+                                 uint t [[threadgroup_position_in_grid]],
+                                 uint tid [[thread_index_in_threadgroup]],
+                                 uint sg [[simdgroup_index_in_threadgroup]],
+                                 uint lane [[thread_index_in_simdgroup]]) {
+    device const uint* meta = g_meta + ulong(t) * 6u;
+    const uint b_th = meta[0];
+    if (b_th == 0xFFFFFFFFu) return;
+    const uint gt_cnt = meta[1];
+    const uint eq_cnt = meta[2];
+    const uint need_eq = meta[3];
+    if (need_eq == 0u) return;
+
+    device int* dr = out_idx + ulong(t) * ulong(top_k);
+    threadgroup atomic_uint hist[256];
+    threadgroup uint sgs[8], sgs2[8];
+    threadgroup uint sel[2];
+    threadgroup uint need_tie_fb;
+    if (tid == 0u) need_tie_fb = 0u;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (eq_cnt <= max_cand) {
+        device const uint* ck = cand_key + ulong(t) * ulong(max_cand);
+        device const int* ci = cand_idx + ulong(t) * ulong(max_cand);
+        uint prefix = b_th << 20u;
+        uint pmask = 0xFFF00000u;
+        uint need = need_eq;
+        const int shifts[3] = {12, 4, 0};
+        const uint masks[3] = {0xFFu, 0xFFu, 0x0Fu};
+        for (int pass = 0; pass < 3; ++pass) {
+            const int sh = shifts[pass];
+            const uint mk = masks[pass];
+            atomic_store_explicit(&hist[tid], 0u, memory_order_relaxed);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            for (uint i = tid; i < eq_cnt; i += 256u) {
+                const uint k = ck[i];
+                if ((k & pmask) == prefix) {
+                    atomic_fetch_add_explicit(&hist[(k >> uint(sh)) & mk], 1u, memory_order_relaxed);
                 }
-                acc += c;
             }
-            prefix_sh = pfx | (pick << uint(shift));
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            const uint rev = 255u - tid;
+            const uint cnt = (rev <= mk) ? atomic_load_explicit(&hist[rev], memory_order_relaxed) : 0u;
+            const uint ex = simd_prefix_exclusive_sum(cnt);
+            if (lane == 31u) sgs[sg] = ex + cnt;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            uint above = ex;
+            for (uint s = 0; s < sg; ++s) above += sgs[s];
+            if (above < need && above + cnt >= need) {
+                sel[0] = rev;
+                sel[1] = need - above;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            prefix |= sel[0] << uint(sh);
+            pmask |= mk << uint(sh);
+            need = sel[1];
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+
+        const uint thresh = prefix;
+        const uint per = (eq_cnt + 255u) / 256u;
+        const uint i0 = min(eq_cnt, tid * per);
+        const uint i1 = min(eq_cnt, i0 + per);
+        uint gt = 0u, eq = 0u;
+        for (uint i = i0; i < i1; ++i) {
+            const uint k = ck[i];
+            if (k > thresh) ++gt;
+            else if (k == thresh) ++eq;
+        }
+        const uint eq_sg = simd_sum(eq);
+        if (lane == 0u) sgs2[sg] = eq_sg;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid == 0u) {
+            uint tot_eq = 0u;
+            for (uint s = 0; s < 8u; ++s) tot_eq += sgs2[s];
+            if (tot_eq > need) need_tie_fb = 1u;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
-    if (tid == 0) {
-        thresh_sh = prefix_sh;
-        write_gt = 0u;
-        write_eq = 0u;
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    // Emit indices: first count how many strictly greater than thresh_sh
-    const uint thresh = thresh_sh;
-    uint gt_local = 0u;
-    for (uint i = tid; i < limit; i += nth) {
-        if (f32_ord(sr[i]) > thresh) ++gt_local;
-    }
-    threadgroup uint red[8];
-    const uint lane = tid & 31u, sid = tid >> 5u;
-    const uint gt_sg = simd_sum(gt_local);
-    if (lane == 0) red[sid] = gt_sg;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (tid == 0) {
-        uint tot_gt = 0u;
-        for (uint s = 0; s < 8u; ++s) tot_gt += red[s];
-        write_gt = 0u;
-        write_eq = tot_gt;
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    // Emit strictly > thresh into [0..tot_gt), then == thresh into [tot_gt..top_k)
-    // (Deterministic tie-break when many == thresh: scan sequentially by tg thread 0 if tie count > slack?
-    //  No, just atomic append is safe for distinct scores, and deterministic ascending order for == ties!)
-    for (uint i = tid; i < limit; i += nth) {
-        if (f32_ord(sr[i]) > thresh) {
-            const uint pos = atomic_fetch_add_explicit((threadgroup atomic_uint*)&write_gt, 1u, memory_order_relaxed);
-            if (pos < top_k) dr[pos] = int(i);
+        if (!need_tie_fb) {
+            const uint eqb = simd_prefix_exclusive_sum(eq);
+            if (lane == 31u) sgs2[sg] = eqb + eq;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            uint eq_before = eqb;
+            for (uint s = 0; s < sg; ++s) eq_before += sgs2[s];
+            const uint eq_take = (eq_before >= need) ? 0u : min(eq, need - eq_before);
+            const uint mine = gt + eq_take;
+            const uint mb = simd_prefix_exclusive_sum(mine);
+            if (lane == 31u) sgs[sg] = mb + mine;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            uint off = gt_cnt + mb;
+            for (uint s = 0; s < sg; ++s) off += sgs[s];
+            uint left = eq_take;
+            for (uint i = i0; i < i1; ++i) {
+                const uint k = ck[i];
+                if (k > thresh) dr[off++] = ci[i];
+                else if (k == thresh && left > 0u) { dr[off++] = ci[i]; --left; }
+            }
+            return;
         }
     }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (tid == 0) {
-        uint pos = write_eq;
-        for (uint i = 0; i < limit && pos < top_k; ++i) {
-            if (f32_ord(sr[i]) == thresh) dr[pos++] = int(i);
+
+    // Degenerate fallback (many exact score ties or eq_cnt > max_cand): exact deterministic scan over scores!
+    const uint limit = min(n_kv, pos0 + t + 1u);
+    device const float* sr = scores + ulong(t) * ulong(n_kv);
+    uint prefix = b_th << 20u;
+    uint pmask = 0xFFF00000u;
+    uint need = need_eq;
+    const int shifts[3] = {12, 4, 0};
+    const uint masks[3] = {0xFFu, 0xFFu, 0x0Fu};
+    for (int pass = 0; pass < 3; ++pass) {
+        const int sh = shifts[pass];
+        const uint mk = masks[pass];
+        atomic_store_explicit(&hist[tid], 0u, memory_order_relaxed);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint i = tid; i < limit; i += 256u) {
+            const uint k = f32_ord(sr[i]);
+            if ((k & pmask) == prefix) {
+                atomic_fetch_add_explicit(&hist[(k >> uint(sh)) & mk], 1u, memory_order_relaxed);
+            }
         }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const uint rev = 255u - tid;
+        const uint cnt = (rev <= mk) ? atomic_load_explicit(&hist[rev], memory_order_relaxed) : 0u;
+        const uint ex = simd_prefix_exclusive_sum(cnt);
+        if (lane == 31u) sgs[sg] = ex + cnt;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        uint above = ex;
+        for (uint s = 0; s < sg; ++s) above += sgs[s];
+        if (above < need && above + cnt >= need) {
+            sel[0] = rev;
+            sel[1] = need - above;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        prefix |= sel[0] << uint(sh);
+        pmask |= mk << uint(sh);
+        need = sel[1];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    const uint thresh = prefix;
+    const uint per = (limit + 255u) / 256u;
+    const uint i0 = min(limit, tid * per);
+    const uint i1 = min(limit, i0 + per);
+    uint gt = 0u, eq = 0u;
+    for (uint i = i0; i < i1; ++i) {
+        const uint k = f32_ord(sr[i]);
+        if (k > thresh) ++gt;
+        else if (k == thresh) ++eq;
+    }
+    const uint eqb = simd_prefix_exclusive_sum(eq);
+    if (lane == 31u) sgs2[sg] = eqb + eq;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint eq_before = eqb;
+    for (uint s = 0; s < sg; ++s) eq_before += sgs2[s];
+    const uint eq_take = (eq_before >= need) ? 0u : min(eq, need - eq_before);
+    const uint mine = gt + eq_take;
+    const uint mb = simd_prefix_exclusive_sum(mine);
+    if (lane == 31u) sgs[sg] = mb + mine;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint off = mb;
+    for (uint s = 0; s < sg; ++s) off += sgs[s];
+    uint left = eq_take;
+    for (uint i = i0; i < i1; ++i) {
+        const uint k = f32_ord(sr[i]);
+        if (k > thresh) dr[off++] = int(i);
+        else if (k == thresh && left > 0u) { dr[off++] = int(i); --left; }
     }
 }
 
 // ---- 12. DSA MQA-16 Split-K Attention + Merge (NoPE, head_dim=256, scale=1/16) ----------------
 // Handles BOTH dense causal (use_topk == 0: 0..pos0+t) and sparse top-k (use_topk == 1: indices[t, 0..top_k]).
-// grid: (n_splits, T * 16, 1), tg: (64, 1, 1) -> 2 simdgroups, 1 lane handles 8 dims?
-// Keep it clean: tg = (32, 1, 1) (1 simdgroup per (split, t, head)), each lane owns 8 floats (256/32 = 8).
 struct DsaAttnArgs {
     uint n_kv;
     uint pos0;
@@ -794,6 +1214,111 @@ struct DsaAttnArgs {
     float scale; // 1.0f / 16.0f
 };
 
+// Fused MQA-16: loads each KV cell ONCE and shares it across all 16 query heads (16x less KV DRAM traffic!).
+// grid: (n_splits, T), tg: (256, 1, 1) -> 8 simdgroups, 2 query heads per simdgroup, 8 dims per lane.
+kernel void nc_dsa_mqa_attn_fused(device const float* q [[buffer(0)]],          // [T, 16, 256]
+                                  device const half* k_cache [[buffer(1)]],     // [n_ctx, 256]
+                                  device const half* v_cache [[buffer(2)]],     // [n_ctx, 256]
+                                  device const int* topk_idx [[buffer(3)]],     // [T, top_k]
+                                  device float* part_o [[buffer(4)]],           // [T, 16, n_splits, 256]
+                                  device float* part_m [[buffer(5)]],           // [T, 16, n_splits]
+                                  device float* part_l [[buffer(6)]],           // [T, 16, n_splits]
+                                  constant DsaAttnArgs& a [[buffer(7)]],
+                                  uint2 tg_id [[threadgroup_position_in_grid]],
+                                  uint tid [[thread_index_in_threadgroup]],
+                                  uint sg [[simdgroup_index_in_threadgroup]],
+                                  uint lane [[thread_index_in_simdgroup]]) {
+    const uint sp = tg_id.x;
+    const uint t = tg_id.y;
+    const uint len = a.use_topk ? min(a.top_k, a.pos0 + t + 1u) : (a.pos0 + t + 1u);
+    const uint chunk = (len + a.n_splits - 1u) / a.n_splits;
+    const uint i0 = sp * chunk;
+    const uint i1 = min(i0 + chunk, len);
+
+    const uint h0 = sg * 2u;
+    const uint h1 = h0 + 1u;
+    if (i0 >= i1) {
+        if (lane == 0u) {
+            part_m[ulong(t * NC_ATTN_QH + h0) * ulong(a.n_splits) + sp] = -INFINITY;
+            part_l[ulong(t * NC_ATTN_QH + h0) * ulong(a.n_splits) + sp] = 0.0f;
+            part_m[ulong(t * NC_ATTN_QH + h1) * ulong(a.n_splits) + sp] = -INFINITY;
+            part_l[ulong(t * NC_ATTN_QH + h1) * ulong(a.n_splits) + sp] = 0.0f;
+        }
+        return;
+    }
+
+    threadgroup half ksh[4][256]; // 2 KiB
+    threadgroup half vsh[4][256]; // 2 KiB
+    threadgroup int cid[4];
+
+    device const float4* q0p = (device const float4*)(q + ulong(t * NC_ATTN_QH + h0) * 256u);
+    device const float4* q1p = (device const float4*)(q + ulong(t * NC_ATTN_QH + h1) * 256u);
+    const float4 q0a = q0p[lane * 2u], q0b = q0p[lane * 2u + 1u];
+    const float4 q1a = q1p[lane * 2u], q1b = q1p[lane * 2u + 1u];
+
+    float4 acc0a = float4(0.0f), acc0b = float4(0.0f);
+    float4 acc1a = float4(0.0f), acc1b = float4(0.0f);
+    float m0 = -INFINITY, l0 = 0.0f;
+    float m1 = -INFINITY, l1 = 0.0f;
+
+    for (uint ib = i0; ib < i1; ib += 4u) {
+        const uint nb = min(4u, i1 - ib);
+        if (tid < nb) {
+            cid[tid] = a.use_topk ? topk_idx[ulong(t) * ulong(a.top_k) + ib + tid] : int(ib + tid);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint b = 0u; b < nb; ++b) {
+            const int cell = cid[b];
+            if (cell >= 0) {
+                ksh[b][tid] = k_cache[ulong(cell) * 256u + tid];
+                vsh[b][tid] = v_cache[ulong(cell) * 256u + tid];
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint b = 0u; b < nb; ++b) {
+            if (cid[b] < 0) continue;
+            threadgroup const half4* kp = (threadgroup const half4*)ksh[b];
+            threadgroup const half4* vp = (threadgroup const half4*)vsh[b];
+            const float4 ka = float4(kp[lane * 2u]), kb = float4(kp[lane * 2u + 1u]);
+            const float4 va = float4(vp[lane * 2u]), vb = float4(vp[lane * 2u + 1u]);
+
+            const float s0 = simd_sum(dot(q0a, ka) + dot(q0b, kb)) * a.scale;
+            const float m0n = max(m0, s0);
+            const float a0 = (m0 == -INFINITY) ? 0.0f : exp(m0 - m0n);
+            const float p0 = exp(s0 - m0n);
+            acc0a = acc0a * a0 + p0 * va;
+            acc0b = acc0b * a0 + p0 * vb;
+            l0 = l0 * a0 + p0;
+            m0 = m0n;
+
+            const float s1 = simd_sum(dot(q1a, ka) + dot(q1b, kb)) * a.scale;
+            const float m1n = max(m1, s1);
+            const float a1 = (m1 == -INFINITY) ? 0.0f : exp(m1 - m1n);
+            const float p1 = exp(s1 - m1n);
+            acc1a = acc1a * a1 + p1 * va;
+            acc1b = acc1b * a1 + p1 * vb;
+            l1 = l1 * a1 + p1;
+            m1 = m1n;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    const ulong po0 = (ulong(t * NC_ATTN_QH + h0) * ulong(a.n_splits) + sp) * 256u;
+    const ulong po1 = (ulong(t * NC_ATTN_QH + h1) * ulong(a.n_splits) + sp) * 256u;
+    device float4* o0 = (device float4*)(part_o + po0);
+    device float4* o1 = (device float4*)(part_o + po1);
+    o0[lane * 2u] = acc0a; o0[lane * 2u + 1u] = acc0b;
+    o1[lane * 2u] = acc1a; o1[lane * 2u + 1u] = acc1b;
+    if (lane == 0u) {
+        part_m[ulong(t * NC_ATTN_QH + h0) * ulong(a.n_splits) + sp] = m0;
+        part_l[ulong(t * NC_ATTN_QH + h0) * ulong(a.n_splits) + sp] = l0;
+        part_m[ulong(t * NC_ATTN_QH + h1) * ulong(a.n_splits) + sp] = m1;
+        part_l[ulong(t * NC_ATTN_QH + h1) * ulong(a.n_splits) + sp] = l1;
+    }
+}
+
+// Legacy single-head kernel retained for compatibility
+// grid: (n_splits, T * 16, 1), tg: (32, 1, 1)
 kernel void nc_dsa_mqa_attn(device const float* q [[buffer(0)]],          // [T, 16, 256]
                             device const half* k_cache [[buffer(1)]],     // [n_ctx, 256]
                             device const half* v_cache [[buffer(2)]],     // [n_ctx, 256]
@@ -1200,13 +1725,21 @@ template <int F>
 static inline float nc_dot_tg_unit(device const uchar* row, uint u, threadgroup const float* xsh,
                                    thread float* q, threadgroup const uint* tab) {
     const float d = nc_deq_row_unit<F>(row, u, q, tab);
-    threadgroup const float* xp = xsh + ulong(u) * ulong(fmt<F>::UNIT);
+    constexpr int NV4 = fmt<F>::UNIT / 4;
+    threadgroup const float4* xp4 = (threadgroup const float4*)(xsh + ulong(u) * ulong(fmt<F>::UNIT));
     float s = 0.0f;
-    for (int j = 0; j < fmt<F>::UNIT; ++j) s = fma(q[j], xp[j], s);
+    for (int j = 0; j < NV4; ++j) {
+        const float4 xv = xp4[j];
+        s = fma(q[4 * j + 0], xv.x, s);
+        s = fma(q[4 * j + 1], xv.y, s);
+        s = fma(q[4 * j + 2], xv.z, s);
+        s = fma(q[4 * j + 3], xv.w, s);
+    }
     return d * s;
 }
 
-// Fast Decode (T=1) MoE Up: stages x_lat[0..768) in TG memory, LPR=8, NR=2, SG=4 (32 rows/TG)
+// Fast Decode (T=1) MoE Up: float4 xsh staging & dot, LPR=8, NR=2, SG=4 (32 rows/TG)
+// Supports Split-MoE via pend_mask + pass_mode (0=hits only, 1=misses only, 2=all).
 // grid: (ceil(n_out / 32), top_k, 1), tg: (128, 1, 1)
 template <int F>
 kernel void nc_moe_up_relu2_d1(device const uchar* c0 [[buffer(0)]],
@@ -1218,19 +1751,29 @@ kernel void nc_moe_up_relu2_d1(device const uchar* c0 [[buffer(0)]],
                                device const float* x_lat [[buffer(6)]],
                                device float* h_out [[buffer(7)]],
                                constant NcMoeArgs& a [[buffer(8)]],
+                               device const uint* pend_mask [[buffer(9)]],
+                               constant uint& pass_mode [[buffer(10)]],
                                uint2 tg_id [[threadgroup_position_in_grid]],
                                uint tid [[thread_index_in_threadgroup]]) {
+    const uint tk = tg_id.y;
+    if (pass_mode != 2u) {
+        const uint p = pend_mask[tk];
+        if ((pass_mode == 0u && p != 0u) || (pass_mode == 1u && p == 0u)) return;
+    }
+
     threadgroup uint tab[fmt<F>::TAB];
     threadgroup float xsh[768];
     load_tab<F>(tab, ushort(tid), 128u);
-    for (uint i = tid; i < a.n_in; i += 128u) xsh[i] = x_lat[i];
+    const uint n4 = a.n_in >> 2u;
+    device const float4* src4 = (device const float4*)x_lat;
+    threadgroup float4* dst4 = (threadgroup float4*)xsh;
+    for (uint i = tid; i < n4; i += 128u) dst4[i] = src4[i];
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     const uint sid = tid >> 5u;
     const uint lane = tid & 31u;
     const uint li = lane & 7u;
     const uint row0 = tg_id.x * 32u + (sid * 4u + (lane >> 3u)) * 2u;
-    const uint tk = tg_id.y;
     const int e = exp_ids[tk];
     device const uchar* ep = nc_exp_ptr(c0, c1, c2, c3, smap, e, a);
     if (!ep) {
@@ -1260,6 +1803,7 @@ kernel void nc_moe_up_relu2_d1(device const uchar* c0 [[buffer(0)]],
 }
 
 // Fast Decode (T=1) MoE Down Part: 1 expert per TG.y, LPR=16, NR=2, SG=4 (16 rows/TG -> 480 TGs!)
+// Supports Split-MoE via pend_mask + pass_mode (0=hits only, 1=misses only, 2=all).
 // grid: (ceil(n_out / 16), T * top_k, 1), tg: (128, 1, 1)
 template <int F>
 kernel void nc_moe_down_part(device const uchar* c0 [[buffer(0)]],
@@ -1272,8 +1816,16 @@ kernel void nc_moe_down_part(device const uchar* c0 [[buffer(0)]],
                              device const float* h_in [[buffer(7)]],
                              device float* y_part [[buffer(8)]],        // [T * top_k, n_out]
                              constant NcMoeArgs& a [[buffer(9)]],
+                             device const uint* pend_mask [[buffer(10)]],
+                             constant uint& pass_mode [[buffer(11)]],
                              uint2 tg_id [[threadgroup_position_in_grid]],
                              uint tid [[thread_index_in_threadgroup]]) {
+    const uint tk = tg_id.y;
+    if (pass_mode != 2u) {
+        const uint p = pend_mask[tk];
+        if ((pass_mode == 0u && p != 0u) || (pass_mode == 1u && p == 0u)) return;
+    }
+
     threadgroup uint tab[fmt<F>::TAB];
     load_tab<F>(tab, ushort(tid), 128u);
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -1282,7 +1834,6 @@ kernel void nc_moe_down_part(device const uchar* c0 [[buffer(0)]],
     const uint lane = tid & 31u;
     const uint li = lane & 15u;
     const uint row0 = tg_id.x * 16u + (sid * 2u + (lane >> 4u)) * 2u;
-    const uint tk = tg_id.y;
     const int e = exp_ids[tk];
     device const uchar* ep = nc_exp_ptr(c0, c1, c2, c3, smap, e, a);
     if (!ep) {

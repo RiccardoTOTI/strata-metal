@@ -109,26 +109,55 @@ const char* type_sfx_emb(int t) {
     }
 }
 
+inline int x16_kind(int t) {
+    switch (t) {
+        case ref::IQ4_XS: case ref::Q8_0: case ref::BF16: return 0;
+        case ref::Q2_0: return 1;
+        case ref::Q2_K: case ref::Q3_K: case ref::Q4_K: case ref::Q5_K: case ref::Q6_K: return 2;
+        default: return -1;
+    }
+}
+
 // Host callback context for segmented run_graph_seg execution
 struct CutCtx {
+    mtl::Context* cx = nullptr;
     strata::metal_engine::ExpertStream* stream = nullptr;
     const int32_t* ids = nullptr;
     const float* pred_scores = nullptr; // optional [512] scores for next MoE layer read-ahead
-    const int* ord_map = nullptr; // cut s -> moe_ord
+    uint32_t* pend_mask = nullptr;      // [n_moe * top_k] for Split-MoE
+    const int* ord_map = nullptr;       // cut s -> moe_ord
     uint32_t T = 1;
     uint32_t top_k = 10;
     int n_moe = 28;
+    bool split_moe = false;
     double cut_total_ms = 0.0;
 };
 
 void at_moe_cut(void* user, int s) {
     auto* c = static_cast<CutCtx*>(user);
     const double t0 = now_ms();
-    const int ord = c->ord_map[s];
-    const bool do_pred = (c->T == 1 && c->pred_scores != nullptr && ord + 1 < c->n_moe);
-    c->stream->at_layer(ord, (int)c->T, (int)c->top_k, c->ids,
-                        do_pred ? c->pred_scores : nullptr, nullptr,
-                        do_pred ? (ord + 1) : -1);
+    if (c->split_moe) {
+        const int ord = c->ord_map[s];
+        if ((s & 1) == 0) {
+            const bool do_pred = (c->pred_scores != nullptr && ord + 1 < c->n_moe);
+            c->stream->begin_layer(ord, 1, (int)c->top_k, c->ids,
+                                   do_pred ? c->pred_scores : nullptr, nullptr,
+                                   do_pred ? (ord + 1) : -1);
+            uint32_t* pm = c->pend_mask + (size_t)ord * (size_t)c->top_k;
+            for (uint32_t k = 0; k < c->top_k; ++k) {
+                pm[k] = c->stream->pending(ord, c->ids[k]) ? 1u : 0u;
+            }
+            if (!c->stream->has_pending()) c->cx->seg_skip_next();
+        } else {
+            c->stream->finish_layer();
+        }
+    } else {
+        const int ord = c->ord_map[s];
+        const bool do_pred = (c->T == 1 && c->pred_scores != nullptr && ord + 1 < c->n_moe);
+        c->stream->at_layer(ord, (int)c->T, (int)c->top_k, c->ids,
+                            do_pred ? c->pred_scores : nullptr, nullptr,
+                            do_pred ? (ord + 1) : -1);
+    }
     c->cut_total_ms += now_ms() - t0;
 }
 
@@ -166,7 +195,20 @@ const mtl::Pipeline& Engine::gemv_pipe(int t, bool wide) {
     auto it = mp.find(t);
     if (it != mp.end()) return it->second;
     const std::string name = "gemv_" + std::to_string(t) + (wide ? "_8_2_4_1" : "_32_1_4_1");
-    auto [ins, _] = mp.emplace(t, cx_.pipeline(lib_dense_, name, mtl::Constants().i(0, 1)));
+    mtl::Constants c; c.i(0, 1);
+    if (use_ctab_) c.b(23, true);
+    auto [ins, _] = mp.emplace(t, cx_.pipeline(lib_dense_, name, c));
+    return ins->second;
+}
+
+const mtl::Pipeline& Engine::gemv16_pipe(int t, int lpr, int nr, int sg, int ks) {
+    const std::string name = "gemv16_" + std::to_string(t) + "_" + std::to_string(lpr) + "_" +
+                             std::to_string(nr) + "_" + std::to_string(sg) + "_" + std::to_string(ks);
+    auto it = p_gemv16_.find(name);
+    if (it != p_gemv16_.end()) return it->second;
+    mtl::Constants c; c.i(0, 1);
+    if (use_ctab_) c.b(23, true);
+    auto [ins, _] = p_gemv16_.emplace(name, cx_.pipeline(lib_dense_, name, c));
     return ins->second;
 }
 
@@ -182,7 +224,9 @@ const mtl::Pipeline& Engine::moe_up_d1_pipe(int t) {
     if (it != p_moe_up_d1_.end()) return it->second;
     const char* sfx = type_sfx_moe(t);
     if (!sfx) { std::fprintf(stderr, "strata-nemochonk: unsupported MoE up_d1 type %d\n", t); std::exit(2); }
-    auto [ins, _] = p_moe_up_d1_.emplace(t, cx_.pipeline(lib_, std::string("nc_moe_up_relu2_d1_") + sfx));
+    mtl::Constants c;
+    if (use_ctab_) c.b(23, true);
+    auto [ins, _] = p_moe_up_d1_.emplace(t, cx_.pipeline(lib_, std::string("nc_moe_up_relu2_d1_") + sfx, c));
     return ins->second;
 }
 
@@ -191,7 +235,9 @@ const mtl::Pipeline& Engine::moe_dn_part_pipe(int t) {
     if (it != p_moe_dn_part_.end()) return it->second;
     const char* sfx = type_sfx_moe(t);
     if (!sfx) { std::fprintf(stderr, "strata-nemochonk: unsupported MoE dn_part type %d\n", t); std::exit(2); }
-    auto [ins, _] = p_moe_dn_part_.emplace(t, cx_.pipeline(lib_, std::string("nc_moe_down_part_") + sfx));
+    mtl::Constants c;
+    if (use_ctab_) c.b(23, true);
+    auto [ins, _] = p_moe_dn_part_.emplace(t, cx_.pipeline(lib_, std::string("nc_moe_down_part_") + sfx, c));
     return ins->second;
 }
 
@@ -200,7 +246,9 @@ const mtl::Pipeline& Engine::moe_up_grp_pipe(int t) {
     if (it != p_moe_up_grp_.end()) return it->second;
     const char* sfx = type_sfx_moe(t);
     if (!sfx) { std::fprintf(stderr, "strata-nemochonk: unsupported MoE up_grp type %d\n", t); std::exit(2); }
-    auto [ins, _] = p_moe_up_grp_.emplace(t, cx_.pipeline(lib_, std::string("nc_moe_up_grouped_") + sfx));
+    mtl::Constants c;
+    if (use_ctab_) c.b(23, true);
+    auto [ins, _] = p_moe_up_grp_.emplace(t, cx_.pipeline(lib_, std::string("nc_moe_up_grouped_") + sfx, c));
     return ins->second;
 }
 
@@ -209,7 +257,9 @@ const mtl::Pipeline& Engine::moe_dn_grp_pipe(int t) {
     if (it != p_moe_dn_grp_.end()) return it->second;
     const char* sfx = type_sfx_moe(t);
     if (!sfx) { std::fprintf(stderr, "strata-nemochonk: unsupported MoE dn_grp type %d\n", t); std::exit(2); }
-    auto [ins, _] = p_moe_dn_grp_.emplace(t, cx_.pipeline(lib_, std::string("nc_moe_down_grouped_") + sfx));
+    mtl::Constants c;
+    if (use_ctab_) c.b(23, true);
+    auto [ins, _] = p_moe_dn_grp_.emplace(t, cx_.pipeline(lib_, std::string("nc_moe_down_grouped_") + sfx, c));
     return ins->second;
 }
 
@@ -244,6 +294,19 @@ bool Engine::init(const EngineOpts& opts, std::string& err) {
     opts_ = opts;
     if (const char* ec = std::getenv("STRATA_METAL_PROMPT_CHUNK"); ec && *ec) {
         opts_.prompt_chunk = (uint32_t)std::max(1, std::atoi(ec));
+    }
+    if (const char* ef = std::getenv("STRATA_METAL_F16"); ef && *ef) {
+        f16_decode_ = (std::atoi(ef) != 0);
+    }
+    if (const char* et = std::getenv("STRATA_METAL_CTAB"); et && *et) {
+        use_ctab_ = (std::atoi(et) != 0);
+    }
+    if (const char* es = std::getenv("STRATA_METAL_SPLIT_MOE"); es && *es) {
+        use_split_moe_ = (std::atoi(es) != 0);
+    }
+    if (const char* ew = std::getenv("STRATA_METAL_GEMV16_WIDE"); ew && *ew) {
+        const int v = std::atoi(ew);
+        if (v == 8 || v == 16) gemv16_wide_lpr_ = v;
     }
     if (const char* en = std::getenv("STRATA_METAL_NFCHECK"); en && *en && std::atoi(en) != 0) {
         opts_.nfcheck = true;
@@ -419,8 +482,9 @@ bool Engine::init(const EngineOpts& opts, std::string& err) {
 
     // Compile Metal libraries & core pipelines (reuses gemv.metal + dense_mm.metal unchanged!)
     lib_ = cx_.compile({"quant.metal", "nemochonk.metal"});
-    lib_dense_ = cx_.compile({"quant.metal", "units.metal", "mma.metal", "dense_mm.metal", "gemv.metal"}, "");
-    p_xprep_           = cx_.pipeline(lib_dense_, "xprep");
+    lib_dense_ = cx_.compile({"quant.metal", "units.metal", "mma.metal", "dense_mm.metal", "gemv.metal"},
+                             f16_decode_ ? "#define STRATA_METAL_F16 1\n" : "");
+    p_xprep_           = cx_.pipeline(lib_dense_, "xprep", f16_decode_ ? mtl::Constants().b(25, true) : mtl::Constants());
     p_act_f16_         = cx_.pipeline(lib_dense_, "act_f16");
     p_gemm_f16_        = cx_.pipeline(lib_dense_, "gemm_f16_64_64_4");
     p_hc_rn_           = cx_.pipeline(lib_, "nc_hc_read_norm");
@@ -432,12 +496,19 @@ bool Engine::init(const EngineOpts& opts, std::string& err) {
     p_add_rms_         = cx_.pipeline(lib_, "nc_add_norm_rmsnorm");
     p_gdp_conv_        = cx_.pipeline(lib_, "nc_gdp_conv_silu");
     p_gdp_step_        = cx_.pipeline(lib_, "nc_gdp_step");
+    p_gdp_step_v4_     = cx_.pipeline(lib_, "nc_gdp_step_v4");
     p_gdp_gn_          = cx_.pipeline(lib_, "nc_gdp_gate_norm");
     p_dsa_kv_          = cx_.pipeline(lib_, "nc_dsa_kv_append");
     p_dsa_score_       = cx_.pipeline(lib_, "nc_dsa_indexer_score");
     p_dsa_score_tiled_ = cx_.pipeline(lib_, "nc_dsa_indexer_score_tiled");
     p_dsa_topk_        = cx_.pipeline(lib_, "nc_dsa_topk");
+    p_topk_zero_       = cx_.pipeline(lib_, "nc_dsa_topk_zero");
+    p_topk_hist_       = cx_.pipeline(lib_, "nc_dsa_topk_hist12");
+    p_topk_find_       = cx_.pipeline(lib_, "nc_dsa_topk_find12");
+    p_topk_collect_    = cx_.pipeline(lib_, "nc_dsa_topk_collect12");
+    p_topk_finish_     = cx_.pipeline(lib_, "nc_dsa_topk_finish12");
     p_dsa_attn_        = cx_.pipeline(lib_, "nc_dsa_mqa_attn");
+    p_dsa_attn_fused_  = cx_.pipeline(lib_, "nc_dsa_mqa_attn_fused");
     p_dsa_merge_       = cx_.pipeline(lib_, "nc_dsa_mqa_merge");
     p_router_          = cx_.pipeline(lib_, "nc_router_sigmoid_topk");
     p_router_pred_     = cx_.pipeline(lib_, "nc_router_pred_scores");
@@ -448,11 +519,18 @@ bool Engine::init(const EngineOpts& opts, std::string& err) {
     // Pre-warm type-specialized pipelines
     auto warm_dense = [&](const WeightRef& w) {
         (void)mv_pipe(w.type);
-        (void)gemv_pipe(w.type, w.rows >= 128);
+        if (f16_decode_ && x16_kind(w.type) >= 0) {
+            if (w.cols >= 6144u) (void)gemv16_pipe(w.type, 32, 1, 8, 2);
+            else if (w.rows < 128u) (void)gemv16_pipe(w.type, 32, 1, 4, 1);
+            else (void)gemv16_pipe(w.type, gemv16_wide_lpr_, 2, 4, 1);
+        } else {
+            (void)gemv_pipe(w.type, w.rows >= 128);
+        }
         if (w.rows >= 32) (void)dq_f16_pipe(w.type);
     };
     (void)emb_pipe(w_tok_embd_.type);
-    (void)gemv_pipe(w_output_.type, true);
+    if (f16_decode_ && x16_kind(w_output_.type) >= 0) (void)gemv16_pipe(w_output_.type, gemv16_wide_lpr_, 2, 4, 1);
+    else (void)gemv_pipe(w_output_.type, true);
     for (const auto& l : cfg_.layers) {
         const auto& w = lw_[l.index];
         warm_dense(w.wq); warm_dense(w.wk); warm_dense(w.wv); warm_dense(w.wo);
@@ -476,7 +554,12 @@ bool Engine::init(const EngineOpts& opts, std::string& err) {
     }
 
     dummy_ = cx_.alloc(64);
-    b_xp_ = cx_.alloc((size_t)(4 * 12288u + 12288u / 16u) * 4);
+    b_xp_ = cx_.alloc((size_t)(4 * 12288u + 12288u / 16u + (3 * 12288u + 1u) / 2u) * 4);
+    b_topk_hist_ = cx_.alloc((size_t)8 * 4096 * 4);
+    b_topk_meta_ = cx_.alloc((size_t)8 * 6 * 4);
+    b_topk_ckey_ = cx_.alloc((size_t)8 * 32768 * 4);
+    b_topk_cidx_ = cx_.alloc((size_t)8 * 32768 * 4);
+    b_pend_ = cx_.alloc((size_t)std::max(1, cfg_.n_moe_layers()) * cfg_.n_expert_used * 4);
     b_pred_logits_ = cx_.alloc((size_t)cfg_.n_expert * 4);
     b_pred_scores_ = cx_.alloc((size_t)cfg_.n_expert * 4);
     b_logits_ = cx_.alloc((size_t)cfg_.n_vocab * sizeof(float));
@@ -485,6 +568,8 @@ bool Engine::init(const EngineOpts& opts, std::string& err) {
     if (const std::string ferr = cx_.set_seg_fill(1); !ferr.empty()) {
         std::fprintf(stderr, "strata-nemochonk: seg_fill disabled (%s)\n", ferr.c_str());
     }
+    std::fprintf(stderr, "strata-nemochonk: opts f16_decode=%d ctab=%d split_moe=%d gemv16_wide=%d prompt_chunk=%u\n",
+                 (int)f16_decode_, (int)use_ctab_, (int)use_split_moe_, gemv16_wide_lpr_, opts_.prompt_chunk);
     return true;
 }
 
@@ -493,7 +578,7 @@ void Engine::ensure_scratch(uint32_t T) {
     cap_T_ = T;
     const uint32_t D = cfg_.n_embd;
     const uint32_t C = cfg_.ssm_n_group * (cfg_.ssm_d_state + cfg_.ssm_r * (cfg_.ssm_d_state + 64u));
-    const uint32_t n_splits = 8;
+    const size_t part_rows = std::max<size_t>(16, (size_t)T * (T >= 16 ? 4u : 8u));
 
     b_toks_          = cx_.alloc((size_t)T * 4);
     b_streams_       = cx_.alloc((size_t)T * cfg_.hc_mult * D * 4);
@@ -514,9 +599,9 @@ void Engine::ensure_scratch(uint32_t T) {
     b_widx_          = cx_.alloc((size_t)T * cfg_.idx_n_head * 4);
     b_scores_        = cx_.alloc_lazy((size_t)T * opts_.max_ctx * 4);
     b_topk_          = cx_.alloc((size_t)T * cfg_.idx_top_k * 4);
-    b_part_o_        = cx_.alloc((size_t)T * cfg_.n_head * n_splits * cfg_.head_dim_v * 4);
-    b_part_m_        = cx_.alloc((size_t)T * cfg_.n_head * n_splits * 4);
-    b_part_l_        = cx_.alloc((size_t)T * cfg_.n_head * n_splits * 4);
+    b_part_o_        = cx_.alloc(part_rows * cfg_.n_head * cfg_.head_dim_v * 4);
+    b_part_m_        = cx_.alloc(part_rows * cfg_.n_head * 4);
+    b_part_l_        = cx_.alloc(part_rows * cfg_.n_head * 4);
     b_ff_h_          = cx_.alloc((size_t)T * 12288u * 4);
     b_router_logits_ = cx_.alloc((size_t)T * cfg_.n_expert * 4);
     b_exp_ids_       = cx_.alloc((size_t)T * cfg_.n_expert_used * 4);
@@ -575,18 +660,19 @@ void Engine::run_forward_chunk(const int32_t* tokens, uint32_t T, uint32_t pos0,
     const uint32_t dv = cfg_.ssm_r * cfg_.ssm_d_inner;
     const uint32_t C = dq + dk + dv;
     const uint32_t n_kv = pos0 + T;
-    const uint32_t n_splits = 8;
+    const uint32_t n_splits = (T == 1u) ? 16u : (T >= 16u ? 4u : 8u);
+    const bool split_moe_on = (T == 1u && use_split_moe_);
     const float w_idx_scale = 1.0f / std::sqrt((float)(cfg_.idx_n_head * cfg_.idx_head_dim));
     const float mqa_scale = 1.0f / std::sqrt((float)cfg_.head_dim_k);
 
     std::vector<mtl::Dispatch> ds;
-    ds.reserve(760);
+    ds.reserve(960);
     std::vector<int> cuts;
     std::vector<int> waits;
     std::vector<int> ord_map;
-    cuts.reserve(cfg_.n_moe_layers());
-    waits.reserve(cfg_.n_moe_layers());
-    ord_map.reserve(cfg_.n_moe_layers());
+    cuts.reserve(cfg_.n_moe_layers() * 2);
+    waits.reserve(cfg_.n_moe_layers() * 2);
+    ord_map.reserve(cfg_.n_moe_layers() * 2);
 
     const bool use_gemv = (T == 1);
     const bool use_gemm = (T >= 16);
@@ -620,6 +706,29 @@ void Engine::run_forward_chunk(const int32_t* tokens, uint32_t T, uint32_t pos0,
         const uint32_t K = w.cols;
         if (use_gemv) {
             if (prep_buf != &X || prep_k != K) { prep_x(X, K, x_off); barrier = true; }
+            const int k16 = f16_decode_ ? x16_kind(w.type) : -1;
+            if (k16 >= 0) {
+                int lpr = 8, nr = 2, sg = 4, ks = 1;
+                if (K >= 6144u) { lpr = 32; nr = 1; sg = 8; ks = 2; }
+                else if (M < 128u) { lpr = 32; nr = 1; sg = 4; ks = 1; }
+                else { lpr = gemv16_wide_lpr_; nr = 2; sg = 4; ks = 1; }
+                const uint32_t rpt = (uint32_t)((sg / ks) * (32 / lpr) * nr);
+                const uint64_t xh_off = (uint64_t)(4u * K + K / 16u) * 4u + (uint64_t)k16 * K * 2u;
+                mtl::Dispatch d;
+                d.p = &gemv16_pipe(w.type, lpr, nr, sg, ks);
+                d.grid[0] = (M + rpt - 1u) / rpt;
+                d.grid[1] = 1;
+                d.tg[0] = (uint32_t)sg * 32u;
+                d.barrier = barrier;
+                GemvArgs ga{K, M, 1u, w.row_bytes, K, M};
+                d.args = {mtl::Arg::B(dense_, w.offset),
+                          mtl::Arg::B(b_xp_, xh_off),
+                          mtl::Arg::B(b_xp_, (uint64_t)4u * K * 4u),
+                          mtl::Arg::B(Y, y_off),
+                          mtl::Arg::V(ga)};
+                ds.push_back(std::move(d));
+                return;
+            }
             const bool wide = (M >= 128u);
             const int pl = xprep_plane(w.type);
             mtl::Dispatch d;
@@ -773,7 +882,16 @@ void Engine::run_forward_chunk(const int32_t* tokens, uint32_t T, uint32_t pos0,
                           mtl::Arg::V(dq), mtl::Arg::V(dk), mtl::Arg::V(dv), mtl::Arg::V(commit)};
                 ds.push_back(std::move(d));
             }
-            {
+            if (T >= 16u) {
+                mtl::Dispatch d;
+                d.p = &p_gdp_step_v4_; d.grid[0] = cfg_.ssm_n_group; d.grid[1] = 4; d.tg[0] = 128;
+                GdpStepArgs ga{cfg_.ssm_n_group, cfg_.ssm_d_state, 64u, cfg_.ssm_r, C, T, 1u,
+                               cfg_.ssm_decay_min, 1e-6f, 1.0f / std::sqrt((float)cfg_.ssm_d_state)};
+                d.args = {mtl::Arg::B(b_mixed_), mtl::Arg::B(b_alpha_), mtl::Arg::B(b_beta_),
+                          mtl::Arg::B(dense_, w.ssm_a.offset), mtl::Arg::B(dense_, w.ssm_dt_b.offset),
+                          mtl::Arg::B(gdp_state_[g_ord]), mtl::Arg::B(b_gdp_y_), mtl::Arg::V(ga)};
+                ds.push_back(std::move(d));
+            } else {
                 mtl::Dispatch d;
                 d.p = &p_gdp_step_; d.grid[0] = cfg_.ssm_n_group; d.tg[0] = 128;
                 GdpStepArgs ga{cfg_.ssm_n_group, cfg_.ssm_d_state, 64u, cfg_.ssm_r, C, T, 1u,
@@ -836,12 +954,50 @@ void Engine::run_forward_chunk(const int32_t* tokens, uint32_t T, uint32_t pos0,
                     ds.push_back(std::move(d));
                 } else {
                     mtl::Dispatch d;
-                    d.p = &p_dsa_score_; d.grid[0] = (n_kv + 63u) / 64u; d.grid[1] = T; d.tg[0] = 64;
+                    d.p = &p_dsa_score_; d.grid[0] = (n_kv + 255u) / 256u; d.grid[1] = T; d.tg[0] = 256;
                     d.args = {mtl::Arg::B(b_qidx_), mtl::Arg::B(dsa_kidx_[d_ord]), mtl::Arg::B(b_widx_),
                               mtl::Arg::B(b_scores_), mtl::Arg::V(n_kv), mtl::Arg::V(pos0), mtl::Arg::V(w_idx_scale)};
                     ds.push_back(std::move(d));
                 }
-                {
+                if (T <= 8u) {
+                    const uint32_t max_cand = 32768u;
+                    {
+                        mtl::Dispatch d;
+                        d.p = &p_topk_zero_; d.grid[0] = 16; d.grid[1] = T; d.tg[0] = 256;
+                        d.args = {mtl::Arg::B(b_topk_hist_), mtl::Arg::B(b_topk_meta_)};
+                        ds.push_back(std::move(d));
+                    }
+                    {
+                        mtl::Dispatch d;
+                        d.p = &p_topk_hist_; d.grid[0] = 32; d.grid[1] = T; d.tg[0] = 256;
+                        d.args = {mtl::Arg::B(b_scores_), mtl::Arg::B(b_topk_), mtl::Arg::B(b_topk_hist_),
+                                  mtl::Arg::V(n_kv), mtl::Arg::V(pos0), mtl::Arg::V(cfg_.idx_top_k)};
+                        ds.push_back(std::move(d));
+                    }
+                    {
+                        mtl::Dispatch d;
+                        d.p = &p_topk_find_; d.grid[0] = T; d.tg[0] = 256;
+                        d.args = {mtl::Arg::B(b_topk_hist_), mtl::Arg::B(b_topk_meta_),
+                                  mtl::Arg::V(n_kv), mtl::Arg::V(pos0), mtl::Arg::V(cfg_.idx_top_k)};
+                        ds.push_back(std::move(d));
+                    }
+                    {
+                        mtl::Dispatch d;
+                        d.p = &p_topk_collect_; d.grid[0] = 32; d.grid[1] = T; d.tg[0] = 256;
+                        d.args = {mtl::Arg::B(b_scores_), mtl::Arg::B(b_topk_), mtl::Arg::B(b_topk_meta_),
+                                  mtl::Arg::B(b_topk_ckey_), mtl::Arg::B(b_topk_cidx_),
+                                  mtl::Arg::V(n_kv), mtl::Arg::V(pos0), mtl::Arg::V(max_cand)};
+                        ds.push_back(std::move(d));
+                    }
+                    {
+                        mtl::Dispatch d;
+                        d.p = &p_topk_finish_; d.grid[0] = T; d.tg[0] = 256;
+                        d.args = {mtl::Arg::B(b_scores_), mtl::Arg::B(b_topk_), mtl::Arg::B(b_topk_meta_),
+                                  mtl::Arg::B(b_topk_ckey_), mtl::Arg::B(b_topk_cidx_),
+                                  mtl::Arg::V(n_kv), mtl::Arg::V(pos0), mtl::Arg::V(cfg_.idx_top_k), mtl::Arg::V(max_cand)};
+                        ds.push_back(std::move(d));
+                    }
+                } else {
                     mtl::Dispatch d;
                     d.p = &p_dsa_topk_; d.grid[0] = T; d.tg[0] = 256;
                     d.args = {mtl::Arg::B(b_scores_), mtl::Arg::B(b_topk_),
@@ -851,7 +1007,7 @@ void Engine::run_forward_chunk(const int32_t* tokens, uint32_t T, uint32_t pos0,
             }
             {
                 mtl::Dispatch d;
-                d.p = &p_dsa_attn_; d.grid[0] = n_splits; d.grid[1] = T * cfg_.n_head; d.tg[0] = 32;
+                d.p = &p_dsa_attn_fused_; d.grid[0] = n_splits; d.grid[1] = T; d.tg[0] = 256;
                 DsaAttnArgs da{n_kv, pos0, cfg_.idx_top_k, use_topk ? 1u : 0u, n_splits, mqa_scale};
                 d.args = {mtl::Arg::B(b_q_), mtl::Arg::B(dsa_k_[d_ord]), mtl::Arg::B(dsa_v_[d_ord]),
                           mtl::Arg::B(b_topk_), mtl::Arg::B(b_part_o_), mtl::Arg::B(b_part_m_),
@@ -936,41 +1092,103 @@ void Engine::run_forward_chunk(const int32_t* tokens, uint32_t T, uint32_t pos0,
             const uint32_t FF = (uint32_t)l.n_ff_exp;
             const uint32_t up_off = (uint32_t)stream_.up_in_slot(l.moe_ord);
             const uint32_t dn_off = (uint32_t)stream_.down_in_slot(l.moe_ord);
-            if (T == 1u) {
+            if (T == 1u && split_moe_on) {
+                const uint64_t pend_off = (uint64_t)l.moe_ord * cfg_.n_expert_used * 4u;
+                const uint32_t pm_hit = 0u, pm_miss = 1u;
+                NcMoeArgs ma_u{cfg_.moe_latent, FF, w.up_exp_rb, up_off, cfg_.n_expert_used,
+                               (uint32_t)l.moe_ord, cfg_.n_expert, 1u, 0ul, cfg_.relu_clamp};
+                NcMoeArgs ma_d{FF, cfg_.moe_latent, w.dn_exp_rb, dn_off, cfg_.n_expert_used,
+                               (uint32_t)l.moe_ord, cfg_.n_expert, 1u, 0ul, cfg_.relu_clamp};
+                // Pass 1: resident hits ONLY (overlaps with in-flight SSD reads!)
                 {
                     mtl::Dispatch d;
                     d.p = &moe_up_d1_pipe(w.up_exp_type);
-                    d.grid[0] = (FF + 31u) / 32u;
-                    d.grid[1] = cfg_.n_expert_used;
-                    d.tg[0] = 128;
-                    NcMoeArgs ma{cfg_.moe_latent, FF, w.up_exp_rb, up_off, cfg_.n_expert_used,
-                                 (uint32_t)l.moe_ord, cfg_.n_expert, 1u, 0ul, cfg_.relu_clamp};
+                    d.grid[0] = (FF + 31u) / 32u; d.grid[1] = cfg_.n_expert_used; d.tg[0] = 128;
                     d.args = {mtl::Arg::B(stream_.chunk(0)), mtl::Arg::B(stream_.chunk(1)),
                               mtl::Arg::B(stream_.chunk(2)), mtl::Arg::B(stream_.chunk(3)),
                               mtl::Arg::B(stream_.smap()), mtl::Arg::B(b_exp_ids_),
-                              mtl::Arg::B(b_lat_), mtl::Arg::B(b_moe_h_), mtl::Arg::V(ma)};
+                              mtl::Arg::B(b_lat_), mtl::Arg::B(b_moe_h_), mtl::Arg::V(ma_u),
+                              mtl::Arg::B(b_pend_, pend_off), mtl::Arg::V(pm_hit)};
                     ds.push_back(std::move(d));
                 }
                 {
                     mtl::Dispatch d;
                     d.p = &moe_dn_part_pipe(w.dn_exp_type);
-                    d.grid[0] = (cfg_.moe_latent + 15u) / 16u;
-                    d.grid[1] = cfg_.n_expert_used;
-                    d.tg[0] = 128;
-                    NcMoeArgs ma{FF, cfg_.moe_latent, w.dn_exp_rb, dn_off, cfg_.n_expert_used,
-                                 (uint32_t)l.moe_ord, cfg_.n_expert, 1u, 0ul, cfg_.relu_clamp};
+                    d.grid[0] = (cfg_.moe_latent + 15u) / 16u; d.grid[1] = cfg_.n_expert_used; d.tg[0] = 128;
                     d.args = {mtl::Arg::B(stream_.chunk(0)), mtl::Arg::B(stream_.chunk(1)),
                               mtl::Arg::B(stream_.chunk(2)), mtl::Arg::B(stream_.chunk(3)),
                               mtl::Arg::B(stream_.smap()), mtl::Arg::B(b_exp_ids_),
-                              mtl::Arg::B(b_exp_w_), mtl::Arg::B(b_moe_h_), mtl::Arg::B(b_moe_part_), mtl::Arg::V(ma)};
+                              mtl::Arg::B(b_exp_w_), mtl::Arg::B(b_moe_h_), mtl::Arg::B(b_moe_part_), mtl::Arg::V(ma_d),
+                              mtl::Arg::B(b_pend_, pend_off), mtl::Arg::V(pm_hit)};
+                    ds.push_back(std::move(d));
+                }
+                // Cut 2*ord+1 (finish): wait for pending SSD reads (skipped via seg_skip_next when 0 misses!)
+                cuts.push_back((int)ds.size());
+                waits.push_back((int)ds.size());
+                ord_map.push_back(l.moe_ord);
+                // Pass 2: missing experts ONLY
+                {
+                    mtl::Dispatch d;
+                    d.p = &moe_up_d1_pipe(w.up_exp_type);
+                    d.grid[0] = (FF + 31u) / 32u; d.grid[1] = cfg_.n_expert_used; d.tg[0] = 128;
+                    d.args = {mtl::Arg::B(stream_.chunk(0)), mtl::Arg::B(stream_.chunk(1)),
+                              mtl::Arg::B(stream_.chunk(2)), mtl::Arg::B(stream_.chunk(3)),
+                              mtl::Arg::B(stream_.smap()), mtl::Arg::B(b_exp_ids_),
+                              mtl::Arg::B(b_lat_), mtl::Arg::B(b_moe_h_), mtl::Arg::V(ma_u),
+                              mtl::Arg::B(b_pend_, pend_off), mtl::Arg::V(pm_miss)};
+                    ds.push_back(std::move(d));
+                }
+                {
+                    mtl::Dispatch d;
+                    d.p = &moe_dn_part_pipe(w.dn_exp_type);
+                    d.grid[0] = (cfg_.moe_latent + 15u) / 16u; d.grid[1] = cfg_.n_expert_used; d.tg[0] = 128;
+                    d.args = {mtl::Arg::B(stream_.chunk(0)), mtl::Arg::B(stream_.chunk(1)),
+                              mtl::Arg::B(stream_.chunk(2)), mtl::Arg::B(stream_.chunk(3)),
+                              mtl::Arg::B(stream_.smap()), mtl::Arg::B(b_exp_ids_),
+                              mtl::Arg::B(b_exp_w_), mtl::Arg::B(b_moe_h_), mtl::Arg::B(b_moe_part_), mtl::Arg::V(ma_d),
+                              mtl::Arg::B(b_pend_, pend_off), mtl::Arg::V(pm_miss)};
                     ds.push_back(std::move(d));
                 }
                 {
                     mtl::Dispatch d;
                     d.p = &p_moe_reduce_;
-                    d.grid[0] = (cfg_.moe_latent + 255u) / 256u;
-                    d.grid[1] = 1;
-                    d.tg[0] = 256;
+                    d.grid[0] = (cfg_.moe_latent + 255u) / 256u; d.grid[1] = 1; d.tg[0] = 256;
+                    d.args = {mtl::Arg::B(b_moe_part_), mtl::Arg::B(b_moe_y_),
+                              mtl::Arg::V(cfg_.moe_latent), mtl::Arg::V(cfg_.n_expert_used)};
+                    ds.push_back(std::move(d));
+                }
+            } else if (T == 1u) {
+                const uint32_t pm_all = 2u;
+                {
+                    mtl::Dispatch d;
+                    d.p = &moe_up_d1_pipe(w.up_exp_type);
+                    d.grid[0] = (FF + 31u) / 32u; d.grid[1] = cfg_.n_expert_used; d.tg[0] = 128;
+                    NcMoeArgs ma{cfg_.moe_latent, FF, w.up_exp_rb, up_off, cfg_.n_expert_used,
+                                 (uint32_t)l.moe_ord, cfg_.n_expert, 1u, 0ul, cfg_.relu_clamp};
+                    d.args = {mtl::Arg::B(stream_.chunk(0)), mtl::Arg::B(stream_.chunk(1)),
+                              mtl::Arg::B(stream_.chunk(2)), mtl::Arg::B(stream_.chunk(3)),
+                              mtl::Arg::B(stream_.smap()), mtl::Arg::B(b_exp_ids_),
+                              mtl::Arg::B(b_lat_), mtl::Arg::B(b_moe_h_), mtl::Arg::V(ma),
+                              mtl::Arg::B(b_pend_), mtl::Arg::V(pm_all)};
+                    ds.push_back(std::move(d));
+                }
+                {
+                    mtl::Dispatch d;
+                    d.p = &moe_dn_part_pipe(w.dn_exp_type);
+                    d.grid[0] = (cfg_.moe_latent + 15u) / 16u; d.grid[1] = cfg_.n_expert_used; d.tg[0] = 128;
+                    NcMoeArgs ma{FF, cfg_.moe_latent, w.dn_exp_rb, dn_off, cfg_.n_expert_used,
+                                 (uint32_t)l.moe_ord, cfg_.n_expert, 1u, 0ul, cfg_.relu_clamp};
+                    d.args = {mtl::Arg::B(stream_.chunk(0)), mtl::Arg::B(stream_.chunk(1)),
+                              mtl::Arg::B(stream_.chunk(2)), mtl::Arg::B(stream_.chunk(3)),
+                              mtl::Arg::B(stream_.smap()), mtl::Arg::B(b_exp_ids_),
+                              mtl::Arg::B(b_exp_w_), mtl::Arg::B(b_moe_h_), mtl::Arg::B(b_moe_part_), mtl::Arg::V(ma),
+                              mtl::Arg::B(b_pend_), mtl::Arg::V(pm_all)};
+                    ds.push_back(std::move(d));
+                }
+                {
+                    mtl::Dispatch d;
+                    d.p = &p_moe_reduce_;
+                    d.grid[0] = (cfg_.moe_latent + 255u) / 256u; d.grid[1] = 1; d.tg[0] = 256;
                     d.args = {mtl::Arg::B(b_moe_part_), mtl::Arg::B(b_moe_y_),
                               mtl::Arg::V(cfg_.moe_latent), mtl::Arg::V(cfg_.n_expert_used)};
                     ds.push_back(std::move(d));
@@ -1064,30 +1282,50 @@ void Engine::run_forward_chunk(const int32_t* tokens, uint32_t T, uint32_t pos0,
             ds.push_back(std::move(d));
         }
         {
-            const int pl = xprep_plane(w_output_.type);
+            const int k16 = f16_decode_ ? x16_kind(w_output_.type) : -1;
             mtl::Dispatch d;
-            d.p = &gemv_pipe(w_output_.type, true);
-            d.grid[0] = (w_output_.rows + 31u) / 32u;
-            d.grid[1] = 1;
-            d.tg[0] = 128;
-            GemvArgs ga{w_output_.cols, w_output_.rows, 1u, w_output_.row_bytes, w_output_.cols, w_output_.rows};
-            d.args = {mtl::Arg::B(dense_, w_output_.offset),
-                      mtl::Arg::B(b_xp_, (uint64_t)pl * w_output_.cols * 4u),
-                      mtl::Arg::B(b_xp_, (uint64_t)4u * w_output_.cols * 4u),
-                      mtl::Arg::B(b_logits_),
-                      mtl::Arg::V(ga)};
+            if (k16 >= 0) {
+                const int lpr = gemv16_wide_lpr_, nr = 2, sg = 4, ks = 1;
+                const uint32_t rpt = (uint32_t)((sg / ks) * (32 / lpr) * nr);
+                const uint64_t xh_off = (uint64_t)(4u * w_output_.cols + w_output_.cols / 16u) * 4u + (uint64_t)k16 * w_output_.cols * 2u;
+                d.p = &gemv16_pipe(w_output_.type, lpr, nr, sg, ks);
+                d.grid[0] = (w_output_.rows + rpt - 1u) / rpt;
+                d.grid[1] = 1;
+                d.tg[0] = (uint32_t)sg * 32u;
+                GemvArgs ga{w_output_.cols, w_output_.rows, 1u, w_output_.row_bytes, w_output_.cols, w_output_.rows};
+                d.args = {mtl::Arg::B(dense_, w_output_.offset),
+                          mtl::Arg::B(b_xp_, xh_off),
+                          mtl::Arg::B(b_xp_, (uint64_t)4u * w_output_.cols * 4u),
+                          mtl::Arg::B(b_logits_),
+                          mtl::Arg::V(ga)};
+            } else {
+                const int pl = xprep_plane(w_output_.type);
+                d.p = &gemv_pipe(w_output_.type, true);
+                d.grid[0] = (w_output_.rows + 31u) / 32u;
+                d.grid[1] = 1;
+                d.tg[0] = 128;
+                GemvArgs ga{w_output_.cols, w_output_.rows, 1u, w_output_.row_bytes, w_output_.cols, w_output_.rows};
+                d.args = {mtl::Arg::B(dense_, w_output_.offset),
+                          mtl::Arg::B(b_xp_, (uint64_t)pl * w_output_.cols * 4u),
+                          mtl::Arg::B(b_xp_, (uint64_t)4u * w_output_.cols * 4u),
+                          mtl::Arg::B(b_logits_),
+                          mtl::Arg::V(ga)};
+            }
             ds.push_back(std::move(d));
         }
     }
 
     CutCtx cc;
+    cc.cx = &cx_;
     cc.stream = &stream_;
     cc.ids = b_exp_ids_.as<int32_t>();
     cc.pred_scores = (T == 1u) ? b_pred_scores_.as<float>() : nullptr;
+    cc.pend_mask = b_pend_.as<uint32_t>();
     cc.ord_map = ord_map.data();
     cc.T = T;
     cc.top_k = cfg_.n_expert_used;
     cc.n_moe = cfg_.n_moe_layers();
+    cc.split_moe = split_moe_on;
     const double wall0 = now_ms();
     cx_.run_graph_seg(ds, cuts, waits, at_moe_cut, &cc);
     const double wall_ms = now_ms() - wall0;

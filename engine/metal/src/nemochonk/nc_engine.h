@@ -108,6 +108,7 @@ private:
     WeightRef wref(const std::string& name, bool required = true) const;
     const mtl::Pipeline& mv_pipe(int ggml_type);
     const mtl::Pipeline& gemv_pipe(int ggml_type, bool wide);
+    const mtl::Pipeline& gemv16_pipe(int ggml_type, int lpr, int nr, int sg, int ks);
     const mtl::Pipeline& dq_f16_pipe(int ggml_type);
     const mtl::Pipeline& moe_up_pipe(int ggml_type);
     const mtl::Pipeline& moe_dn_pipe(int ggml_type);
@@ -132,16 +133,23 @@ private:
     mtl::Buffer dummy_;
     mtl::Buffer mask_buf_;
     bool use_mask_ = false;
+    bool f16_decode_ = true;
+    bool use_ctab_ = false;
+    bool use_split_moe_ = true;
+    int gemv16_wide_lpr_ = 16;
 
     int lib_ = -1;
     int lib_dense_ = -1;
     mtl::Pipeline p_hc_rn_, p_hc_wm_, p_rmsnorm_, p_layernorm_, p_relu2_, p_add_, p_add_rms_;
-    mtl::Pipeline p_gdp_conv_, p_gdp_step_, p_gdp_gn_;
-    mtl::Pipeline p_dsa_kv_, p_dsa_score_, p_dsa_score_tiled_, p_dsa_topk_, p_dsa_attn_, p_dsa_merge_;
+    mtl::Pipeline p_gdp_conv_, p_gdp_step_, p_gdp_step_v4_, p_gdp_gn_;
+    mtl::Pipeline p_dsa_kv_, p_dsa_score_, p_dsa_score_tiled_, p_dsa_topk_;
+    mtl::Pipeline p_topk_zero_, p_topk_hist_, p_topk_find_, p_topk_collect_, p_topk_finish_;
+    mtl::Pipeline p_dsa_attn_, p_dsa_attn_fused_, p_dsa_merge_;
     mtl::Pipeline p_router_, p_router_pred_;
     mtl::Pipeline p_moe_reduce_, p_moe_plan_, p_moe_combine_;
     mtl::Pipeline p_xprep_, p_act_f16_, p_gemm_f16_;
     std::map<int, mtl::Pipeline> p_mv_, p_gemv_w_, p_gemv_n_, p_dq_f16_;
+    std::map<std::string, mtl::Pipeline> p_gemv16_;
     std::map<int, mtl::Pipeline> p_moe_up_, p_moe_dn_, p_moe_up_d1_, p_moe_dn_part_, p_moe_up_grp_, p_moe_dn_grp_, p_emb_;
 
     WeightRef w_tok_embd_, w_output_, w_output_norm_, w_hc_head_read_;
@@ -168,6 +176,8 @@ private:
     mtl::Buffer b_xp_, b_xh_, b_wh_;
     mtl::Buffer b_q_, b_k_, b_v_, b_gate_, b_mixed_, b_alpha_, b_beta_, b_gdp_y_, b_out_;
     mtl::Buffer b_qidx_, b_kidx_, b_widx_, b_scores_, b_topk_;
+    mtl::Buffer b_topk_hist_, b_topk_meta_, b_topk_ckey_, b_topk_cidx_;
+    mtl::Buffer b_pend_;
     mtl::Buffer b_part_o_, b_part_m_, b_part_l_;
     mtl::Buffer b_ff_h_, b_router_logits_, b_pred_logits_, b_pred_scores_, b_exp_ids_, b_exp_w_;
     mtl::Buffer b_lat_, b_moe_h_, b_moe_part_, b_moe_plan_, b_moe_y_, b_shexp_h_, b_shexp_y_, b_logits_;
