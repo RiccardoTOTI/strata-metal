@@ -98,7 +98,7 @@ jobs:
             -DCMAKE_C_COMPILER_LAUNCHER=ccache \
             -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
             -DCMAKE_OBJCXX_COMPILER_LAUNCHER=ccache
-          cmake --build build-q4-metal --target strata moe_tile_grid_test -j "$(sysctl -n hw.ncpu)"
+          cmake --build build-q4-metal --target strata strata-nemochonk moe_tile_grid_test -j "$(sysctl -n hw.ncpu)"
 
       - name: Build elastic CPU Vision sidecar (if present)
         if: hashFiles('terminal/tools/vision/CMakeLists.txt') != ''
@@ -154,7 +154,7 @@ jobs:
           CHECKSUM="$(awk '{print $1}' "$SHA")"
           NOTES_FILE="$(mktemp)"
           {
-            printf 'Standalone prebuilt **Strata-Metal (`q4_lite`)** binary for **Apple Silicon (`arm64`, macOS 26+ Metal 4)** — includes `bin/strata`, relocatable `bin/metal/` MSL kernels & quant header, presets, and benchmarks.\n\n'
+            printf 'Standalone prebuilt **Strata-Metal (`q4_lite`)** binary for **Apple Silicon (`arm64`, macOS 26+ Metal 4)** — includes `bin/strata`, `bin/strata-nemochonk` (standalone NemoChonk-Nano-95B engine), relocatable `bin/metal/` MSL kernels & quant header, presets, and benchmarks.\n\n'
             printf '### Quick Install (Zero Build)\n'
             printf '```bash\n'
             printf 'curl -fL "https://github.com/%s/releases/download/%s/strata-metal-%s-macos-arm64-metal4.tar.gz" -o strata-metal.tar.gz\n' "$REPO" "$VER" "$VER"
