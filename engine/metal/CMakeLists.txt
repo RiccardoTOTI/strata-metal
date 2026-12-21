@@ -219,3 +219,16 @@ if(STRATA_BUILD_NEMOCHONK_METAL)
     STRATA_METAL_KERNELS_DEFAULT="${CMAKE_CURRENT_SOURCE_DIR}/kernels")
   target_link_libraries(strata-nemochonk PRIVATE mtl_rt)
 endif()
+
+# Standalone Muse-Glimmer-1.5-30B + DFlash-2 Metal engine (opt-in; never alters Qwen4 `strata` or `strata-nemochonk`)
+option(STRATA_BUILD_MUSE_METAL "Build standalone Muse-Glimmer-1.5-30B + DFlash-2 Metal engine (strata-muse)" ON)
+if(STRATA_BUILD_MUSE_METAL)
+  add_executable(strata-muse
+    src/muse/muse_engine.cpp
+    src/muse/muse_main.cpp)
+  target_include_directories(strata-muse PRIVATE src src/muse ${STRATA_ROOT}/include)
+  target_compile_definitions(strata-muse PRIVATE
+    STRATA_GGML_COMMON_DEFAULT="${GGML_COMMON}"
+    STRATA_METAL_KERNELS_DEFAULT="${CMAKE_CURRENT_SOURCE_DIR}/kernels")
+  target_link_libraries(strata-muse PRIVATE mtl_rt)
+endif()

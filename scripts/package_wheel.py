@@ -94,6 +94,9 @@ def collect_entries(
     nc_exe = build_dir / "strata-nemochonk"
     if nc_exe.is_file():
         add_file("strata_metal/bin/strata-nemochonk", nc_exe, mode=0o100755)
+    muse_exe = build_dir / "strata-muse"
+    if muse_exe.is_file():
+        add_file("strata_metal/bin/strata-muse", muse_exe, mode=0o100755)
     if vision_bin is not None and vision_bin.is_file():
         add_file("strata_metal/bin/strata-vision", vision_bin, mode=0o100755)
 
