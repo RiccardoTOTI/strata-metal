@@ -104,7 +104,7 @@ jobs:
       - name: Build strata & Metal parity targets
         run: |
           cmake --build build-q4-metal \
-            --target strata moe_tile_grid_test runtime_hello cvec_parity gr_parity mma_parity expert_parity \
+            --target strata strata-muse muse_parity moe_tile_grid_test runtime_hello cvec_parity gr_parity mma_parity expert_parity \
             -j "$(sysctl -n hw.ncpu)"
           ccache --show-stats
 
@@ -144,7 +144,9 @@ jobs:
         run: |
           OUT_DIR=/tmp/ci-pkg ./scripts/package_release.sh ci-smoke
           tar -tzf /tmp/ci-pkg/strata-metal-ci-smoke-macos-arm64-metal4.tar.gz | grep -q "bin/strata$"
+          tar -tzf /tmp/ci-pkg/strata-metal-ci-smoke-macos-arm64-metal4.tar.gz | grep -q "bin/strata-muse$"
           tar -tzf /tmp/ci-pkg/strata-metal-ci-smoke-macos-arm64-metal4.tar.gz | grep -q "bin/metal/kernels/mma.metal$"
+          tar -tzf /tmp/ci-pkg/strata-metal-ci-smoke-macos-arm64-metal4.tar.gz | grep -q "bin/metal/kernels/muse.metal$"
           tar -tzf /tmp/ci-pkg/strata-metal-ci-smoke-macos-arm64-metal4.tar.gz | grep -q "bin/metal/engine-msl/ple.metal$"
           tar -tzf /tmp/ci-pkg/strata-metal-ci-smoke-macos-arm64-metal4.tar.gz | grep -q "bin/metal/strata-quant-common.h$"
           tar -tzf /tmp/ci-pkg/strata-metal-ci-smoke-macos-arm64-metal4.tar.gz | grep -q "VERSION.txt$"

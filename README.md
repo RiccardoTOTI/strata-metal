@@ -1,7 +1,7 @@
 <h1 align="center">Strata-Metal</h1>
 
 <p align="center">
-  <strong>Apple Silicon Metal 4 inference engines for <code>Qwen4-35B-A3B</code> and <code>NemoChonk-Nano-95B-A7B</code> on 24 GB Unified Memory</strong>
+  <strong>Apple Silicon Metal 4 inference engines for <code>Qwen4-35B-A3B</code>, <code>NemoChonk-Nano-95B-A7B</code>, and <code>Muse-Glimmer-1.5-30B</code> on 24 GB Unified Memory</strong>
 </p>
 
 <p align="center">
@@ -18,6 +18,7 @@
 <p align="center">
   <a href="#at-a-glance"><img alt="Qwen4 135-163 tok/s" src="https://img.shields.io/badge/Qwen4_35B-135--163_tok%2Fs-0EA5E9" /></a>
   <a href="#at-a-glance"><img alt="NemoChonk 95B 285 prefill 23 decode" src="https://img.shields.io/badge/NemoChonk_95B_128K-285_prefill_%C2%B7_23_decode-9333EA" /></a>
+  <a href="#at-a-glance"><img alt="Muse-Glimmer 30B 36.5 tok/s" src="https://img.shields.io/badge/Muse--Glimmer_30B_128K-36.5_tok%2Fs_%C2%B7_DFlash--2-F59E0B" /></a>
   <a href="#technical-details--benchmarks"><img alt="Context 512K MFlashKV" src="https://img.shields.io/badge/context-512K_%2F_128K-14B8A6" /></a>
   <a href="#technical-details--benchmarks"><img alt="Zero-Cut Flat Dispatch" src="https://img.shields.io/badge/M4_Pro_24GB_%26_M2_Pro_32GB-verified-10B981?logo=apple&logoColor=white" /></a>
 </p>
@@ -26,12 +27,13 @@
 
 ## At a Glance
 
-Two standalone Metal 4 binaries inside one release — optimized to run large MoE models locally on **Apple Silicon (`arm64`)**, **macOS 26+ (Metal 4)**, **24 GB+ Unified Memory**. Prefer a GUI? Try the companion menu bar app **[QwenSpark](https://github.com/RiccardoTOTI/QwenSpark)**.
+Three standalone Metal 4 binaries inside one release — optimized to run large MoE and hybrid models locally on **Apple Silicon (`arm64`)**, **macOS 26+ (Metal 4)**, **24 GB+ Unified Memory**. Prefer a GUI? Try the companion menu bar app **[QwenSpark](https://github.com/RiccardoTOTI/QwenSpark)**.
 
 | Model | Binary | Max Context | Decode (M4 Pro 24 GB) | Prefill | RAM Footprint |
 |:---|:---|:---:|:---|:---|:---:|
 | **`Qwen4-35B-A3B`** (`GSQ-RCO-IQ3_XXS`) | `bin/strata` | `512K` | **`135–163 tok/s`** *(lossless, `0` cuts)* | `~400 tok/s` *(M2 Pro 32 GB)* | `14.5–16.5 GB` |
 | **`NemoChonk-Nano-95B-A7B`** (`UD-IQ2_XXS`) | `bin/strata-nemochonk` | `128K` | **`27.3 tok/s`** *(0K)* · **`22–23 tok/s`** *(128K)* | **`284.8 tok/s`** *(@ 128K, SSD streaming)* | `~10.2 GB` |
+| **`Muse-Glimmer-1.5-30B`** (`UD-IQ3_M + DFlash-2`) | `bin/strata-muse` | `128K` | **`36.5 tok/s`** *(0K, `--spec 7`)* · **`25.1 tok/s`** *(4K)* · **`20.2 tok/s`** *(32K)* | **`120.7–122.8 tok/s`** *(4K)* · **`111.0 tok/s`** *(32K)* | `~1.7 GB` dirty + `~13.8 GB` mmap |
 
 > Verified on **Apple M4 Pro 24 GB (`273 GB/s`)** and **Apple M2 Pro 32 GB (`200 GB/s`)**.
 
@@ -41,10 +43,10 @@ Two standalone Metal 4 binaries inside one release — optimized to run large Mo
 
 ### 1. Download the Prebuilt Release (Zero Build)
 
-Every version tag ships both `bin/strata` and `bin/strata-nemochonk` with relocatable `bin/metal/` MSL kernels — no Xcode or CMake required.
+Every version tag ships `bin/strata`, `bin/strata-nemochonk`, and `bin/strata-muse` with relocatable `bin/metal/` MSL kernels — no Xcode or CMake required.
 
 ```bash
-VERSION=v0.3.02-metal.1
+VERSION=v0.3.10-metal.1
 curl -fL "https://github.com/RiccardoTOTI/strata-metal/releases/download/${VERSION}/strata-metal-${VERSION}-macos-arm64-metal4.tar.gz" -o strata-metal.tar.gz
 tar -xzf strata-metal.tar.gz
 cd "strata-metal-${VERSION}-macos-arm64-metal4"
@@ -86,7 +88,20 @@ MODEL=<model_dir>/NemoChonk-Nano-95B-A7B-Preview-UD-IQ2_XXS.gguf
   --host 127.0.0.1 --port 10199
 ```
 
-### 4. Test the Local API
+### 4. Run `Muse-Glimmer-1.5-30B` (`128K` Context + DFlash-2)
+
+```bash
+MODEL=<model_dir>/Muse-Glimmer-1.5-30B-UD-IQ3_M.gguf
+DRAFT=<model_dir>/dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf
+
+# Start OpenAI-compatible HTTP/SSE server (Meta sampling defaults: temp=1.0, top_p=0.95, top_k=64; --spec 7 default)
+./bin/strata-muse \
+  --model "$MODEL" --draft "$DRAFT" \
+  --context 131072 --kv-type q4_1 \
+  --host 127.0.0.1 --port 10199
+```
+
+### 5. Test the Local API
 
 ```bash
 curl http://127.0.0.1:10199/v1/chat/completions \
@@ -113,13 +128,13 @@ cd strata-metal
 
 > Already have the model files locally? Pass `--existing-dir /path/to/qwen4-gsq-iq3xxs` (see `presets/qwen4-gsq-iq3xxs-metal/README.md`).
 
-### Manual CMake Build (`strata` & `strata-nemochonk`)
+### Manual CMake Build (`strata`, `strata-nemochonk`, `strata-muse`)
 
 ```bash
 cmake -S engine/metal -B build-q4-metal -G Ninja -DCMAKE_BUILD_TYPE=Release \
   -DSTRATA_METAL_ENGINE=ON -DSTRATA_GEOMETRY=q4_lite \
   -DSTRATA_OWN_CPU_QUANT=ON -DMETAL_CPP_DIR=./metal-cpp-dl/metal-cpp
-cmake --build build-q4-metal --target strata strata-nemochonk nc_parity -j
+cmake --build build-q4-metal --target strata strata-nemochonk strata-muse nc_parity muse_parity -j
 ```
 
 ### `Qwen4-35B-A3B` Lower-Memory Mode (REAP 16.5%, `~14.5 GB`)
@@ -151,6 +166,19 @@ export STRATA_METAL_KV_HOT_NOCUT=1
 | `STRATA_METAL_SEG_FILL` | `cut` | GPU filler during segmented cuts |
 | `STRATA_METAL_SPEC` / `--spec` | `0` | Opt-in lossless suffix speculative draft length (`0..7`) |
 | `--temp` / `--top-p` / `--min-p` | `1.0 / 1.0 / 0.005` | Mistral recommended sampling defaults (`--temp 0` for greedy) |
+
+### `Muse-Glimmer-1.5-30B` CLI Flags & Defaults
+
+| Flag | Default | Purpose |
+|:---|:---:|:---|
+| `--draft` | *(none)* | Optional DFlash-2 drafter GGUF (enables lossless speculative decode) |
+| `--spec` | `7` | Max DFlash-2 draft tokens per round when `--draft` is set (`0..7`) |
+| `--kv-type` | `q4_1` | Global layer KV cache format (`q4_1` or `f16`; SWA-2048 is always FP16) |
+| `--context` / `-c` | `131072` | Maximum context length |
+| `--prompt-chunk` | `512` | Prefill chunk size |
+| `--reasoning-effort` | `xhigh` | ATEM reasoning strength (`low`, `medium`, `high`, `xhigh`) |
+| `--temp` / `--top-p` / `--top-k` / `--min-p` | `1.0 / 0.95 / 64 / 0.0` | Meta recommended sampling defaults (`--temp 0` for greedy) |
+| `--no-prefix-cache` | *(off)* | Disable live & SWA+DFlash snapshot prefix cache reuse |
 
 </details>
 
@@ -271,6 +299,31 @@ Measured on **2026-12-20** by **[@leoperleo](https://github.com/leoperleo)** on 
 </details>
 
 <details>
+<summary><strong>Benchmarks — <code>Muse-Glimmer-1.5-30B</code> (M4 Pro 24 GB)</strong></summary>
+
+Same-day measurements on **Apple M4 Pro 24 GB (`273 GB/s`, macOS 27.2.1)** with `Muse-Glimmer-1.5-30B-UD-IQ3_M.gguf` (`12 GB`) + `dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf` (`1.8 GB`), comparing `llama.cpp` (`commit 223a76a`) against `strata-muse` (`--context 131072 --kv-type q4_1`, Meta sampling defaults `temp=1.0, top_p=0.95, top_k=64`, `effort=high`):
+
+| Metric | `llama.cpp` (`223a76a`) | `strata-muse --spec 6` | **`strata-muse --spec 7`** *(default)* | Delta vs `llama.cpp` |
+|:---|---:|---:|---:|---:|
+| **0K Pass** (`LRU`, `math`, `merge`) | `3/3` | `3/3` (`EXEC_OK`) | **`3/3` (`EXEC_OK`)** | parity |
+| **0K Decode Mean** | `30.2 tok/s` (`n_max=6`) | `34.4 tok/s` (`35.4 / 37.1 / 30.6`) | **`36.5 tok/s`** (`36.6 / 38.2 / 34.8`) | **`+13.9%` / `+20.9%`** |
+| **4K Prefill Cold** (`3/3` NIAH) | `120.9 tok/s` (`29.40 s`) | `120.7–122.8 tok/s` (`28.84–29.26 s`) | — | parity |
+| **4K Decode Cold** (`3/3` NIAH) | `21.1 tok/s` (`n_max=15`) | **`25.1 tok/s`** (`51.8%` acc) | — | **`+19.0%`** |
+| **4K Turn 2 Cached / TTFT** | `3,523` / `2.34 s` | **`3,510` / `2.58 s`** *(effort=low: `PASS` in `2.03 s`)* | — | **100% cache hit** |
+| **32K Prefill Cold** (`3/3` NIAH) | `68.1` rep. (`241.1 s`, ~`111.9` eff.) | **`111.0 tok/s` (`243.3 s`)** *(v2)* | — | wall-time parity |
+| **32K Decode Cold** (`3/3` NIAH) | `15.1 tok/s` (`n_max=15`) | **`20.2 tok/s`** (`56.6%` acc, *v2*) | — | **`+33.8%`** |
+| **32K Turn 2 Cached / TTFT** | `26,987` / `2.66 s` | **`26,974` / `3.10 s`** *(v2)* | — | **100% cache hit** |
+| **Swap Delta (`0K → 32K`)** | `2503.9 → 2639.9 MB` | **`2044.1 → 2012.1 MB` (0 growth)** | — | stable |
+
+> **Additional measured checks (M4 Pro 24 GB):**
+> - **64-token greedy parity (`--spec 0` vs `--spec 6`):** **64/64 exact token-for-token match**, **`37.9 tok/s`** (`2.81×` vs target-only `13.5 tok/s`, `verify=100.58 ms/step`, `df_dft=19.07 ms/call`, `50/83 = 60.2%`, mean len `4.57`). Warm startup: **`141–172 ms`**.
+> - **Real memory footprint (`footprint -p`):** **`1,667 MB` dirty** (`1,353 MB` Metal KV/scratch + `126 MB` Malloc Small + `104 MB` SWA/DFlash snapshot + `80 MB` unmapped graphics) plus **`~13.8 GB` zero-copy `mmap()` weights** (`12 GB` target + `1.8 GB` DFlash-2 wired into GPU memory).
+> - **Live `pi` agentic harness (`Muse-Glimmer-1.5-30B-Metal`, default `--spec 7`):** Q&A (`--thinking high`, `391`, `21 s`), `read` tool call with numeric `offset=1, limit=20` (`44.5 tok/s` T1, `37.8 tok/s` T2, **`1,248/1,248` cache hit**), and parallel `bash`+`read` in `--mode json` (`41.0 tok/s`, `isError=False` on both, **`1,548/1,548` cache hit**).
+> - **Note on Turn 2 `recall` at `effort=high`:** with `max_tokens=1024`, the model can spend the full budget inside `to=self` reasoning (also observed on `llama.cpp` at `4K`). Retested at `4K` with `--effort low`: **`recall=PASS`**, `cached=3,526`, `warm_ttft=2.03 s`.
+
+</details>
+
+<details>
 <summary><strong>Architecture & Metal 4 Optimizations</strong></summary>
 
 ### `Qwen4-35B-A3B` (`strata`)
@@ -289,6 +342,15 @@ Standalone engine (`engine/metal/src/nemochonk/`, `engine/metal/kernels/nemochon
 - **Flat 128K DSA Attention:** 2-stage 12-bit Split Top-K across `32` threadgroups (`nc_dsa_topk_zero` / `hist12` / `find12` / `collect12` / `finish12` with deterministic tie-breaking), parallelized `nc_dsa_topk` for prefill, TG-staged `nc_dsa_indexer_score` (`tg=256`, tiled `BT=8` for `T >= 8`), and **Fused MQA-16** (`nc_dsa_mqa_attn_fused`).
 - **Self-Contained Serving:** built-in Tekken tokenizer (`tekken-num3`), Mistral v15 chat formatter, prefix-cache GDP snapshots, `--nfcheck`, `--expert-mask`, `--spec`, and OpenAI-compatible HTTP/SSE server (`/health`, `/v1/models`, `/v1/chat/completions`).
 
+### `Muse-Glimmer-1.5-30B` (`strata-muse`)
+Standalone engine (`engine/metal/src/muse/`, `engine/metal/kernels/muse.metal`, zero changes to shared `.metal` files, Qwen4, or NemoChonk) running `Muse-Glimmer-1.5-30B-UD-IQ3_M` (`52` layers: `39` SWA-2048 FP16 ring + `13` Global Q4_1/FP16 NoPE) with **DFlash-2** (`5`-layer speculative drafter, default `--spec 7`):
+
+- **Hybrid Register-Direct Decode Kernels:** combines N-split superblock-256 `muse_mma_sb256` (`half4` X, zero barriers, **`186.8 GB/s`** on `lm_head_q4k`, **`169.1 GB/s`** on `ffn_gate/up_q4k`), K-split `muse_mma_reg` (`float4` X) on `IQ3_S`/`IQ3_XXS`/`ffn_down`/`attn_*`, and multi-token `muse_matvec_bf16_t8` (reads DFlash-2 BF16 matrices once per draft step).
+- **Fused DFlash-2 Draft + Target Verify:** fuses target-feature KV injection with draft-block execution in a single Metal command buffer (`dflash_inject < 0.2%` of decode time), paired with exact greedy and rejection-sampling verification.
+- **Tiled GQA-16 FlashAttention Prefill:** `muse_attn_f16_prefill` and `muse_global_attn_q4_1_prefill` (`simdgroup_half8x8`, `BK=32`, `~16.3 KB` TG memory) boost 32K prefill from `75.6` to **`111.0 tok/s` (`+46.8%`)**.
+- **Prompt-End SWA+DFlash KV Snapshot:** snapshots the `~83 MiB` SWA-2048 ring and `~10 MiB` DFlash-2 KV cache at the end of prefill for **100% multi-turn prefix reuse** even after long generations (`warm_ttft`: **`2.0–3.1 s`** at `4K` and `32K`).
+- **ATEM Serving & `pi` Compatibility:** built-in `inkling2`/`gpt-4o` byte-BPE tokenizer (15/15 exact parity vs `llama-server`), stateful `O(1)` streaming `AtemStreamRouter` (`self → reasoning_content`, `user/commentary → content`), `Transfer-Encoding: chunked`, `Expect: 100-continue`, and JSON-Schema-typed ATEM `tool_calls`.
+
 </details>
 
 <details>
@@ -305,6 +367,7 @@ All new Metal kernels are verified against **double-precision (`fp64`) CPU refer
 | **FP16 Routed IQ MoE** (`STRATA_METAL_MOE_F16=1`) | `h rel L2 ~6.2e-4`, `y rel L2 ~4.3e-4` across all 6 GSQ-RCO IQ formats (`IQ3_S`, `IQ3_XXS`, `IQ2_S`, `IQ2_XS`, `IQ2_XXS`, `IQ1_M`); $2^{-4}$ prescaling prevents FP16 SwiGLU overflow | `EXPERT_F16=1 QUANT_CTAB=1 ./build-q4-metal/expert_parity` (**ALL PASS**) |
 | **End-to-End Stability & Functional Quality** | Zero NaN/Inf (`STRATA_METAL_NFCHECK=1`) across all modes (`F16=0`, `DENSE_MMA=0`, `MOE_F16=0`, `HC_MMA=1`, `ARENA_GB=9.5` with cuts, corrupt-cache recovery); **240/240** exact greedy token parity between Phase 2 baseline and Sprint 1+2 default stack (`+4.67%` median A/B decode `128.56 → 134.57 tok/s`, `3/3` pairs won, `16.9 GB` footprint, `0 B` extra RAM); **3/3 PASS + `EXEC_OK`** on `LRUCache`, `merge_intervals`, and `(17^25) mod 100 = 57` (`111.93 → 127.64 tok/s`, `+14.0%` pre-EOS mean) | End-to-end suite + `./scripts/verify_metal.sh` (**5/5 PASS**) |
 | **NemoChonk-Nano-95B Kernels** (`strata-nemochonk`) | FP32 kernels `rel L2 = 0.0 .. 3.2e-7` vs `fp64`; `nc_dsa_topk_split_109k` & `all_ties`: **`2048/2048` exact indices**; `nc_gdp_step_v4` & `nc_gdp_fold_*`: **bit-exact (`0.0`)**; `nc_moe_d1_split_*`: **bit-exact**; `nc_moe_mm_*` (`T=32`, 6 types): `rel L2 <= 4.86e-4`; `gemv16_*` (`NTOK=1,4,7`): `rel L2 <= 1.14e-3` (tol `2e-3`); zero NaN/Inf (`--nfcheck`) across `0K → 128K`, **3/3 PASS** (`EXEC_OK`), **3/3 NIAH**, **100% greedy match** with `--spec 6` | `./build-q4-metal/nc_parity` (**107/107 ALL PASS**) |
+| **Muse-Glimmer-1.5-30B Kernels** (`strata-muse`) | `attn_f16_prefill` `max_err=1.325e-05`, `global_attn_q4_1_prefill` `1.858e-04`, `global_attn_q4_1_splitk` `1.490e-07`, `dflash2_topk16` **`0.000e+00`**, `matvec_bf16_t8` `1.907e-06`, `mma_sb256` (`Q4_K`/`Q5_K`/`IQ3_S`/`IQ3_XXS`), ATEM schema-typed tool calls; **64/64 exact greedy match** (`--spec 0` vs `--spec 6`), **3/3 PASS** (`EXEC_OK`), **3/3 NIAH** (`4K`/`32K`) | `./build-q4-metal/muse_parity` (**28/28 ALL PASS**) |
 
 **Lossless vs. REAP 16.5% (`Qwen4-35B-A3B`):**
 - **Lossless (`12.7 GB` arena, `HC_MMA=2`)** keeps all `10,240/10,240` experts unpruned with FP32 HC tiles/accumulation (`~16.5 GB` footprint, `135.3 tok/s` suite mean / `102.6 tok/s` reasoning). Recommended default on 24 GB Macs.
@@ -319,6 +382,9 @@ All new Metal kernels are verified against **double-precision (`fp64`) CPU refer
 # NemoChonk-Nano-95B kernel parity (107 tests against fp64 references):
 ./build-q4-metal/nc_parity
 
+# Muse-Glimmer-1.5-30B + DFlash-2 kernel & ATEM parity (28 tests):
+./build-q4-metal/muse_parity
+
 # Qwen4 kernel parity against double-precision CPU references:
 GR_Q8=1 GR_MMA=4 ./build-q4-metal/gr_parity
 ./build-q4-metal/mma_parity
@@ -330,7 +396,7 @@ done
 
 ### CI & Automated Releases (GitHub Actions on `macos-26`)
 - [`.github/workflows/metal-ci.yml`](.github/workflows/metal-ci.yml) — path-filtered CI on `main` & PRs with `metal-cpp` + `ccache` caching, compiling `q4_lite` `strata` + parity targets and running host C++/Python/preset/packaging checks.
-- [`.github/workflows/metal-release.yml`](.github/workflows/metal-release.yml) — builds and publishes standalone `macos-arm64-metal4` tarballs + Python wheels + SHA-256 automatically when pushing a version tag (`git tag v0.3.02-metal.1 && git push origin v0.3.02-metal.1`) or via manual `workflow_dispatch`.
+- [`.github/workflows/metal-release.yml`](.github/workflows/metal-release.yml) — builds and publishes standalone `macos-arm64-metal4` tarballs + Python wheels + SHA-256 automatically when pushing a version tag (`git tag v0.3.10-metal.1 && git push origin v0.3.10-metal.1`) or via manual `workflow_dispatch`.
 
 </details>
 

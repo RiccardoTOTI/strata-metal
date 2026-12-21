@@ -23,6 +23,9 @@ cp -p "$BUILD_DIR/strata" "$STAGE_DIR/$PKG_NAME/bin/strata"
 if [[ -x "$BUILD_DIR/strata-nemochonk" ]]; then
   cp -p "$BUILD_DIR/strata-nemochonk" "$STAGE_DIR/$PKG_NAME/bin/strata-nemochonk"
 fi
+if [[ -x "$BUILD_DIR/strata-muse" ]]; then
+  cp -p "$BUILD_DIR/strata-muse" "$STAGE_DIR/$PKG_NAME/bin/strata-muse"
+fi
 if [[ -x "$VISION_BIN" ]]; then
   cp -p "$VISION_BIN" "$STAGE_DIR/$PKG_NAME/bin/strata-vision"
 fi
