@@ -1152,7 +1152,8 @@ const float* Engine::forward(const int32_t* tokens, uint32_t n, uint32_t pos0,
 std::vector<int32_t> Engine::generate(const std::vector<int32_t>& prompt, int max_new_tokens,
                                       float temp, float top_p, int top_k, float min_p, uint64_t seed,
                                       const std::function<bool(int32_t)>& on_token,
-                                      GenStats& stats, std::string& err) {
+                                      GenStats& stats, std::string& err,
+                                      const std::function<bool(uint32_t, uint32_t)>& on_prefill_progress) {
     stats = GenStats{};
     stats.prompt_tokens = (int)prompt.size();
     if (prompt.empty()) { err = "muse: empty prompt"; return {}; }
@@ -1220,6 +1221,11 @@ std::vector<int32_t> Engine::generate(const std::vector<int32_t>& prompt, int ma
         if (f_cnt > 0) {
             inject_dflash(f_cnt, off + f_off);
             df_kv_len_ = off + c;
+        }
+        if (on_prefill_progress && !on_prefill_progress(off + c, N)) {
+            reset_cache();
+            stats.prompt_ms = now_ms() - t_pref0;
+            return {};
         }
     }
     kv_len_ = N;

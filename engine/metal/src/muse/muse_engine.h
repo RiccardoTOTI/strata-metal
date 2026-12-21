@@ -74,9 +74,11 @@ public:
     std::vector<int32_t> generate(const std::vector<int32_t>& prompt, int max_new_tokens,
                                   float temp, float top_p, int top_k, float min_p, uint64_t seed,
                                   const std::function<bool(int32_t)>& on_token,
-                                  GenStats& stats, std::string& err);
+                                  GenStats& stats, std::string& err,
+                                  const std::function<bool(uint32_t done, uint32_t total)>& on_prefill_progress = {});
 
     bool has_draft() const { return has_draft_; }
+    uint32_t kv_len() const { return kv_len_; }
     const Config& cfg() const { return cfg_; }
     const DFlashConfig& dcfg() const { return dcfg_; }
     const MuseBpe& tok() const { return tok_; }
