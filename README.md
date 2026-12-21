@@ -44,7 +44,7 @@ Two standalone Metal 4 binaries inside one release — optimized to run large Mo
 Every version tag ships both `bin/strata` and `bin/strata-nemochonk` with relocatable `bin/metal/` MSL kernels — no Xcode or CMake required.
 
 ```bash
-VERSION=v0.3.00-metal.1
+VERSION=v0.3.01-metal.1
 curl -fL "https://github.com/RiccardoTOTI/strata-metal/releases/download/${VERSION}/strata-metal-${VERSION}-macos-arm64-metal4.tar.gz" -o strata-metal.tar.gz
 tar -xzf strata-metal.tar.gz
 cd "strata-metal-${VERSION}-macos-arm64-metal4"
@@ -225,7 +225,9 @@ Measured back-to-back with `bench/repro_metal.py` (`DFlash 2 --spec 8 --draft-co
 </details>
 
 <details>
-<summary><strong>Benchmarks — <code>NemoChonk-Nano-95B-A7B</code> (0K–128K vs <code>llama.cpp</code>, M4 Pro 24 GB)</strong></summary>
+<summary><strong>Benchmarks — <code>NemoChonk-Nano-95B-A7B</code> (M4 Pro 24 GB &amp; M2 Pro 32 GB)</strong></summary>
+
+#### 1. Apple M4 Pro 24 GB (`273 GB/s`) — `0K–128K` vs `llama.cpp`
 
 Same-day measurements on **Apple M4 Pro 24 GB (`273 GB/s`, macOS 27.2.1)** with `NemoChonk-Nano-95B-A7B-Preview-UD-IQ2_XXS.gguf` (`25 GiB` + `22 GiB` `STRX` `.experts` pack), comparing `llama.cpp` (`commit 3e3b487`, `-lm mmap -b 2048 -ub 2048 -fa on`, `8192 MiB` cache) against `strata-nemochonk` (`--context 131072 --arena-gb 11.0 --prompt-chunk 1024 --expert-profile nc_profile.bin --nfcheck`, default Round 3 stack with `moe_mm=1`, `spec=0`):
 
@@ -249,6 +251,21 @@ Same-day measurements on **Apple M4 Pro 24 GB (`273 GB/s`, macOS 27.2.1)** with 
 > **Opt-in `--spec 6` A/B (`arena=11.0`, `temp=0`, `128` tok, `EXACT GREEDY MATCH: True`):**
 > - Repetitive JSON edit (`repeat_edit`): `26.7 → 31.9 tok/s` (`kMinN=3`, `74.2%` acc, `5.45 tok/step`; `33.2 tok/s` with `kMinN=2`, `69.2%` acc, `5.15 tok/step`).
 > - Non-repetitive code (`code_0k`): `25.6 → 25.0 tok/s` (`kMinN=3`, `23.8%` acc, `2.43 tok/step`). Kept opt-in (`--spec 0` default).
+
+#### 2. Community Benchmarks — Apple M2 Pro 32 GB (`200 GB/s`)
+
+Measured on **2026-12-20** by **[@leoperleo](https://github.com/leoperleo)** on **Mac mini M2 Pro 32 GB (`200 GB/s`)** using the prebuilt **`v0.3.01-metal.1`** binary (`strata-nemochonk --context 131072 --arena-gb 11.0`), `NemoChonk-Nano-95B-A7B-Preview-UD-IQ2_XXS.gguf` (SHA-256 verified), and `bench/repro_metal.py` (`0K`, `32K`, `128K`):
+
+| Context | Actual Tokens | Cold Prefill (`tok/s`) | TTFT | Decode (`tok/s`) | 3-Needle NIAH | RSS (`GB`) | Swap Delta |
+|:---|---:|---:|---:|---:|:---:|---:|:---:|
+| **0K** *(short prompt)* | — | — | `1.0–1.3 s` | **`20.4 tok/s`** *(`75%` of M4 Pro)* | — | `14` | `0` |
+| **32K** | `27,264` | **`182 tok/s`** | `150 s` | **`19.0 tok/s`** | **3/3** *(at `max_tokens=2000`)* | `14` | `0` |
+| **128K** | `108,949` | **`153 tok/s`** | `713 s` | **`18.9 tok/s`** *(`84%` of M4 Pro)* | — *(truncated @ `160` tok)* | `14` | `0` |
+
+> **Notes from the `v0.3.01-metal.1` M2 Pro run:**
+> - Decode scales cleanly with unified memory bandwidth (`75%` at 0K, `84%` at 128K vs M4 Pro `200/273 GB/s`), with flat `14 GB` RSS and zero swap growth.
+> - `NemoChonk-Nano-95B` is natively an always-thinking Mistral v15 model (`reasoning_effort ∈ {low, high, max}`); `repro_metal.py`'s `think=False` + `max_tokens=160` NIAH cap truncated inside `[THINK]` (re-tested at 32K with `max_tokens=2000`: **3/3 NIAH**).
+> - On `v0.3.01-metal.1`, hitting `max_tokens` without EOS overwrote the Turn 1 prompt-end GDP snapshot (causing `cached_tokens = 0` on Turn 2), and `usage.completion_tokens_details.reasoning_tokens` was not yet emitted.
 
 </details>
 
@@ -286,7 +303,7 @@ All new Metal kernels are verified against **double-precision (`fp64`) CPU refer
 | **Dense `simdgroup_matrix`** (`gemv_mma32` / `gemv_mma16`) | `mma32 rel L2 <= 9.6e-7`; `mma16 rel L2 <= 5.0e-4` (FP16 inputs, FP32 accum — higher precision than FP16-accum `gemv16`); **window == 1 token: bitwise** | `./build-q4-metal/mma_parity` & `--fast` (**ALL PASS**) |
 | **FP16 Routed IQ MoE** (`STRATA_METAL_MOE_F16=1`) | `h rel L2 ~6.2e-4`, `y rel L2 ~4.3e-4` across all 6 GSQ-RCO IQ formats (`IQ3_S`, `IQ3_XXS`, `IQ2_S`, `IQ2_XS`, `IQ2_XXS`, `IQ1_M`); $2^{-4}$ prescaling prevents FP16 SwiGLU overflow | `EXPERT_F16=1 QUANT_CTAB=1 ./build-q4-metal/expert_parity` (**ALL PASS**) |
 | **End-to-End Stability & Functional Quality** | Zero NaN/Inf (`STRATA_METAL_NFCHECK=1`) across all modes (`F16=0`, `DENSE_MMA=0`, `MOE_F16=0`, `HC_MMA=1`, `ARENA_GB=9.5` with cuts, corrupt-cache recovery); **240/240** exact greedy token parity between Phase 2 baseline and Sprint 1+2 default stack (`+4.67%` median A/B decode `128.56 → 134.57 tok/s`, `3/3` pairs won, `16.9 GB` footprint, `0 B` extra RAM); **3/3 PASS + `EXEC_OK`** on `LRUCache`, `merge_intervals`, and `(17^25) mod 100 = 57` (`111.93 → 127.64 tok/s`, `+14.0%` pre-EOS mean) | End-to-end suite + `./scripts/verify_metal.sh` (**5/5 PASS**) |
-| **NemoChonk-Nano-95B Kernels** (`strata-nemochonk`) | FP32 kernels `rel L2 = 0.0 .. 3.2e-7` vs `fp64`; `nc_dsa_topk_split_109k` & `all_ties`: **`2048/2048` exact indices**; `nc_gdp_step_v4` & `nc_gdp_fold_*`: **bit-exact (`0.0`)**; `nc_moe_d1_split_*`: **bit-exact**; `nc_moe_mm_*` (`T=32`, 6 types): `rel L2 <= 4.86e-4`; `gemv16_*` (`NTOK=1,4,7`): `rel L2 <= 1.14e-3` (tol `2e-3`); zero NaN/Inf (`--nfcheck`) across `0K → 128K`, **3/3 PASS** (`EXEC_OK`), **3/3 NIAH**, **100% greedy match** with `--spec 6` | `./build-q4-metal/nc_parity` (**102/102 ALL PASS**) |
+| **NemoChonk-Nano-95B Kernels** (`strata-nemochonk`) | FP32 kernels `rel L2 = 0.0 .. 3.2e-7` vs `fp64`; `nc_dsa_topk_split_109k` & `all_ties`: **`2048/2048` exact indices**; `nc_gdp_step_v4` & `nc_gdp_fold_*`: **bit-exact (`0.0`)**; `nc_moe_d1_split_*`: **bit-exact**; `nc_moe_mm_*` (`T=32`, 6 types): `rel L2 <= 4.86e-4`; `gemv16_*` (`NTOK=1,4,7`): `rel L2 <= 1.14e-3` (tol `2e-3`); zero NaN/Inf (`--nfcheck`) across `0K → 128K`, **3/3 PASS** (`EXEC_OK`), **3/3 NIAH**, **100% greedy match** with `--spec 6` | `./build-q4-metal/nc_parity` (**105/105 ALL PASS**) |
 
 **Lossless vs. REAP 16.5% (`Qwen4-35B-A3B`):**
 - **Lossless (`12.7 GB` arena, `HC_MMA=2`)** keeps all `10,240/10,240` experts unpruned with FP32 HC tiles/accumulation (`~16.5 GB` footprint, `135.3 tok/s` suite mean / `102.6 tok/s` reasoning). Recommended default on 24 GB Macs.
@@ -298,7 +315,7 @@ All new Metal kernels are verified against **double-precision (`fp64`) CPU refer
 # Full verification suite (build, moe_tile_grid_test, runtime_hello, cvec_parity, Python tests, presets, hygiene):
 ./scripts/verify_metal.sh
 
-# NemoChonk-Nano-95B kernel parity (102 tests against fp64 references):
+# NemoChonk-Nano-95B kernel parity (105 tests against fp64 references):
 ./build-q4-metal/nc_parity
 
 # Qwen4 kernel parity against double-precision CPU references:
@@ -312,7 +329,7 @@ done
 
 ### CI & Automated Releases (GitHub Actions on `macos-26`)
 - [`.github/workflows/metal-ci.yml`](.github/workflows/metal-ci.yml) — path-filtered CI on `main` & PRs with `metal-cpp` + `ccache` caching, compiling `q4_lite` `strata` + parity targets and running host C++/Python/preset/packaging checks.
-- [`.github/workflows/metal-release.yml`](.github/workflows/metal-release.yml) — builds and publishes standalone `macos-arm64-metal4` tarballs + Python wheels + SHA-256 automatically when pushing a version tag (`git tag v0.3.00-metal.1 && git push origin v0.3.00-metal.1`) or via manual `workflow_dispatch`.
+- [`.github/workflows/metal-release.yml`](.github/workflows/metal-release.yml) — builds and publishes standalone `macos-arm64-metal4` tarballs + Python wheels + SHA-256 automatically when pushing a version tag (`git tag v0.3.01-metal.1 && git push origin v0.3.01-metal.1`) or via manual `workflow_dispatch`.
 
 </details>
 
