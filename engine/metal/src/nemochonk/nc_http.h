@@ -24,6 +24,12 @@
 
 namespace nc {
 
+struct ServeDefaults {
+    float temp = 1.0f;
+    float top_p = 1.0f;
+    float min_p = 0.005f;
+};
+
 namespace http_detail {
 
 inline std::string json_escape(const std::string& s) {
@@ -288,9 +294,11 @@ struct ChatRequest {
     std::string tools_json;       // Mistral v15 normalized JSON array string (empty if no tools)
     std::string reasoning_effort = "high";
     int max_tokens = 4096;
-    float temp = 0.0f;
-    float top_p = 0.95f;
-    uint64_t seed = 42;
+    float temp = 1.0f;
+    float top_p = 1.0f;
+    float min_p = 0.005f;
+    uint64_t seed = 0;
+    bool has_seed = false;
     bool stream = false;
 };
 
@@ -309,7 +317,11 @@ inline bool parse_chat_request(const std::string& body, ChatRequest& req, std::s
     }
     if (const auto* v = root.get("temperature"); v && v->type == JsonVal::Num) req.temp = (float)v->n;
     if (const auto* v = root.get("top_p"); v && v->type == JsonVal::Num) req.top_p = (float)v->n;
-    if (const auto* v = root.get("seed"); v && v->type == JsonVal::Num && v->n >= 0) req.seed = (uint64_t)v->n;
+    if (const auto* v = root.get("min_p"); v && v->type == JsonVal::Num) req.min_p = (float)v->n;
+    if (const auto* v = root.get("seed"); v && v->type == JsonVal::Num && v->n >= 0) {
+        req.seed = (uint64_t)v->n;
+        req.has_seed = true;
+    }
     if (const auto* v = root.get("stream"); v && v->type == JsonVal::Bool) req.stream = v->b;
 
     if (const auto* v = root.get("reasoning_effort"); v && v->type == JsonVal::Str) {
@@ -439,7 +451,8 @@ inline void send_all(int fd, const std::string& data) {
 
 }  // namespace http_detail
 
-inline int serve_http(Engine& eng, const std::string& host, int port, const std::string& model_id) {
+inline int serve_http(Engine& eng, const std::string& host, int port, const std::string& model_id,
+                      ServeDefaults defaults = {}) {
     const int srv = ::socket(AF_INET, SOCK_STREAM, 0);
     if (srv < 0) { std::perror("socket"); return 1; }
     int yes = 1;
@@ -527,6 +540,9 @@ inline int serve_http(Engine& eng, const std::string& host, int port, const std:
             ++req_seq;
             const int64_t created = (int64_t)std::time(nullptr);
             http_detail::ChatRequest creq;
+            creq.temp = defaults.temp;
+            creq.top_p = defaults.top_p;
+            creq.min_p = defaults.min_p;
             std::string perr;
             if (!http_detail::parse_chat_request(body, creq, perr)) {
                 std::string b = "{\"error\":\"" + http_detail::json_escape(perr) + "\"}";
@@ -542,6 +558,7 @@ inline int serve_http(Engine& eng, const std::string& host, int port, const std:
 
             enum OutMode { OUT_TEXT, OUT_THINK, OUT_TC_NAME, OUT_TC_ARGS };
             OutMode mode = OUT_TEXT;
+            int reasoning_tokens = 0;
             bool hit_eos = false;
             std::string content_acc, reason_acc;
             std::vector<ToolCall> emitted_calls;
@@ -564,8 +581,8 @@ inline int serve_http(Engine& eng, const std::string& host, int port, const std:
 
             auto on_tok = [&](int32_t id) -> bool {
                 if (id == eng.tok().eos_id) { hit_eos = true; return false; }
-                if (id == eng.tok().think_start) { mode = OUT_THINK; return true; }
-                if (id == eng.tok().think_end)   { mode = OUT_TEXT; return true; }
+                if (id == eng.tok().think_start) { mode = OUT_THINK; ++reasoning_tokens; return true; }
+                if (id == eng.tok().think_end)   { mode = OUT_TEXT; ++reasoning_tokens; return true; }
                 if (id == eng.tok().tool_calls_id) {
                     ToolCall tc;
                     tc.id = id_prefix + std::to_string(emitted_calls.size());
@@ -592,6 +609,7 @@ inline int serve_http(Engine& eng, const std::string& host, int port, const std:
                 const std::string piece = eng.tok().decode_token(id);
                 switch (mode) {
                     case OUT_THINK:
+                        ++reasoning_tokens;
                         reason_acc += piece;
                         if (creq.stream) send_sse_delta("{\"reasoning_content\":\"" + http_detail::json_escape(piece) + "\"}");
                         break;
@@ -616,7 +634,10 @@ inline int serve_http(Engine& eng, const std::string& host, int port, const std:
                 return true;
             };
 
-            eng.generate(prompt_ids, creq.max_tokens, creq.temp, creq.top_p, creq.seed, on_tok, stats, err);
+            const uint64_t req_seed = creq.has_seed
+                ? creq.seed
+                : ((uint64_t)created ^ (req_seq * 0x9E3779B97F4A7C15ull) ^ (uint64_t)std::clock());
+            eng.generate(prompt_ids, creq.max_tokens, creq.temp, creq.top_p, creq.min_p, req_seed, on_tok, stats, err);
             if (!err.empty()) {
                 if (!creq.stream) {
                     std::string b = "{\"error\":\"" + http_detail::json_escape(err) + "\"}";
@@ -646,7 +667,8 @@ inline int serve_http(Engine& eng, const std::string& host, int port, const std:
             js << "{\"usage\":{\"prompt_tokens\":" << stats.prompt_tokens
                << ",\"completion_tokens\":" << stats.completion_tokens
                << ",\"total_tokens\":" << (stats.prompt_tokens + stats.completion_tokens)
-               << ",\"prompt_tokens_details\":{\"cached_tokens\":" << stats.cached_tokens << "}}"
+               << ",\"prompt_tokens_details\":{\"cached_tokens\":" << stats.cached_tokens << "}"
+               << ",\"completion_tokens_details\":{\"reasoning_tokens\":" << reasoning_tokens << "}}"
                << ",\"timings\":{\"cache_n\":" << stats.cached_tokens
                << ",\"prompt_n\":" << stats.new_prompt_tokens
                << ",\"prompt_ms\":" << stats.prompt_ms

@@ -9,13 +9,68 @@
 #include "nc_draft.h"
 #include "nc_tekken.h"
 
+#include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <functional>
 #include <map>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace nc {
+
+inline int32_t sample_logits(const float* logits, int V, float temp, float top_p, float min_p, uint64_t& rng_state) {
+    if (V <= 0) return 0;
+    if (temp <= 0.0f || min_p >= 1.0f) {
+        int32_t best = 0;
+        float best_v = logits[0];
+        for (int i = 1; i < V; ++i) {
+            if (logits[i] > best_v) { best_v = logits[i]; best = i; }
+        }
+        return best;
+    }
+    float mx = logits[0];
+    for (int i = 1; i < V; ++i) if (logits[i] > mx) mx = logits[i];
+    std::vector<std::pair<float, int32_t>> top;
+    top.reserve(256);
+    const float inv_t = 1.0f / temp;
+    double sum = 0.0;
+    for (int i = 0; i < V; ++i) {
+        const float z = (logits[i] - mx) * inv_t;
+        if (z > -16.0f) {
+            const float p = std::exp(z);
+            if (min_p <= 0.0f || p >= min_p) {
+                sum += p;
+                top.push_back({p, i});
+            }
+        }
+    }
+    if (top.empty()) {
+        int32_t best = 0;
+        for (int i = 1; i < V; ++i) if (logits[i] > logits[best]) best = i;
+        return best;
+    }
+    std::sort(top.begin(), top.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+    double keep = 1.0;
+    size_t n_keep = top.size();
+    if (top_p > 0.0f && top_p < 1.0f) {
+        keep = 0.0;
+        n_keep = 0;
+        while (n_keep < top.size() && (keep < top_p || n_keep == 0)) {
+            keep += top[n_keep].first / sum;
+            ++n_keep;
+        }
+    }
+    rng_state ^= rng_state << 13; rng_state ^= rng_state >> 7; rng_state ^= rng_state << 17;
+    const double u = (double)(rng_state >> 11) * (1.0 / (double)(1ull << 53)) * keep;
+    double acc = 0.0;
+    for (size_t i = 0; i < n_keep; ++i) {
+        acc += top[i].first / sum;
+        if (acc >= u) return top[i].second;
+    }
+    return top[0].second;
+}
 
 struct EngineOpts {
     std::string model_path;
@@ -66,11 +121,11 @@ public:
 
     // Full generation with prefix-cache reuse (exact match on saved GDP boundary).
     std::vector<int32_t> generate(const std::vector<int32_t>& prompt, int max_new_tokens,
-                                  float temp, float top_p, uint64_t seed,
+                                  float temp, float top_p, float min_p, uint64_t seed,
                                   const std::function<bool(int32_t)>& on_token,
                                   GenStats& stats, std::string& err);
 
-    int32_t sample(const float* logits, float temp, float top_p, uint64_t& rng_state) const;
+    int32_t sample(const float* logits, float temp, float top_p, float min_p, uint64_t& rng_state) const;
 
     const Config& cfg() const { return cfg_; }
     const Tekken& tok() const { return tok_; }
@@ -125,8 +180,13 @@ private:
     const mtl::Pipeline& moe_dn_mm_pipe(int ggml_type);
     const mtl::Pipeline& emb_pipe(int ggml_type);
     void ensure_scratch(uint32_t T);
-    void save_gdp_snapshot();
-    void restore_gdp_snapshot();
+    struct GdpSnapshot {
+        std::vector<int32_t> tokens;
+        std::vector<std::vector<float>> conv;
+        std::vector<std::vector<float>> state;
+    };
+    void push_gdp_snapshot(const int32_t* toks, size_t n);
+    void restore_gdp_snapshot(const GdpSnapshot& snap);
     bool has_nonfinite(const float* p, size_t n) const;
     void run_forward_chunk(const int32_t* tokens, uint32_t T, uint32_t pos0, bool compute_logits,
                            bool commit_gdp = true, bool all_logits = false);
@@ -179,10 +239,9 @@ private:
     std::vector<int> dsa_ord_;            // layer -> 0..7
     std::vector<int> gdp_ord_;            // layer -> 0..31
 
-    // Prefix cache snapshot (saved right after prompt eval, and after assistant EOS)
+    // Prefix cache snapshots: [0]=prompt-end, [1]=optional post-decode (exact evaluated pos)
     std::vector<int32_t> cached_tokens_;
-    std::vector<std::vector<float>> snap_conv_, snap_state_;
-    int32_t snap_len_ = 0;
+    std::vector<GdpSnapshot> snaps_;
 
     // Scratch buffers (resized lazily for max T)
     uint32_t cap_T_ = 0;

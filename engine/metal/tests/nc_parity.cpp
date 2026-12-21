@@ -1316,6 +1316,45 @@ int main() {
         const bool ok_fmt = (pos == 16);
         std::printf("[%s] %-34s %zu/16 special tokens in order\n", ok_fmt ? "PASS" : "FAIL", "nc_tekken_v15_tool_format", pos);
         all_ok &= ok_fmt;
+
+        // Verify Mistral sampling defaults & explicit JSON overrides
+        {
+            nc::http_detail::ChatRequest def_req, ov_req;
+            std::string serr;
+            const bool ok_def = nc::http_detail::parse_chat_request(
+                R"({"messages":[{"role":"user","content":"hi"}]})", def_req, serr) &&
+                std::fabs(def_req.temp - 1.0f) < 1e-6f &&
+                std::fabs(def_req.top_p - 1.0f) < 1e-6f &&
+                std::fabs(def_req.min_p - 0.005f) < 1e-6f &&
+                !def_req.has_seed;
+            const bool ok_ov = nc::http_detail::parse_chat_request(
+                R"({"temperature":0,"top_p":0.9,"min_p":0.02,"seed":123,"messages":[{"role":"user","content":"hi"}]})",
+                ov_req, serr) &&
+                ov_req.temp == 0.0f &&
+                std::fabs(ov_req.top_p - 0.9f) < 1e-6f &&
+                std::fabs(ov_req.min_p - 0.02f) < 1e-6f &&
+                ov_req.has_seed && ov_req.seed == 123u;
+            const bool ok_sd = ok_def && ok_ov;
+            std::printf("[%s] %-34s %s\n", ok_sd ? "PASS" : "FAIL", "nc_http_parse_sampling_defaults", ok_sd ? "ok" : "mismatch");
+            all_ok &= ok_sd;
+        }
+
+        // Verify sample_logits min_p filtering & greedy/cutoff behavior
+        {
+            const float lg[4] = {10.0f, 9.0f, 2.0f, -5.0f};
+            uint64_t rng_s = 123456789ull;
+            int cnt[4] = {0, 0, 0, 0};
+            for (int i = 0; i < 200; ++i) {
+                const int32_t t = nc::sample_logits(lg, 4, 1.0f, 1.0f, 0.005f, rng_s);
+                if (t >= 0 && t < 4) cnt[t]++;
+            }
+            const bool ok_greedy = (nc::sample_logits(lg, 4, 0.0f, 1.0f, 0.005f, rng_s) == 0);
+            const bool ok_cut1 = (nc::sample_logits(lg, 4, 1.0f, 1.0f, 1.0f, rng_s) == 0);
+            const bool ok_mp = (cnt[2] == 0 && cnt[3] == 0 && cnt[0] > 0 && cnt[1] > 0 && ok_greedy && ok_cut1);
+            std::printf("[%s] %-34s cnt=[%d,%d,%d,%d]\n", ok_mp ? "PASS" : "FAIL",
+                        "nc_sample_min_p_filter", cnt[0], cnt[1], cnt[2], cnt[3]);
+            all_ok &= ok_mp;
+        }
     }
 
     std::printf("\nnc_parity: %s\n", all_ok ? "ALL PASS" : "FAILED");

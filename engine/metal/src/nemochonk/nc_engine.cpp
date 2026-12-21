@@ -484,8 +484,7 @@ bool Engine::init(const EngineOpts& opts, std::string& err) {
             dsa_kidx_.push_back(cx_.alloc_lazy((size_t)opts_.max_ctx * cfg_.idx_head_dim * sizeof(uint16_t)));
         }
     }
-    snap_conv_.resize(gdp_conv_.size());
-    snap_state_.resize(gdp_state_.size());
+    snaps_.clear();
     if (opts_.spec_k > 0) {
         const size_t max_vt = 8u;
         const size_t dq_v = (size_t)cfg_.ssm_n_group * cfg_.ssm_d_state;
@@ -678,24 +677,28 @@ void Engine::reset_cache() {
     for (auto& b : gdp_conv_)  std::memset(b.ptr, 0, b.bytes);
     for (auto& b : gdp_state_) std::memset(b.ptr, 0, b.bytes);
     cached_tokens_.clear();
-    snap_len_ = 0;
+    snaps_.clear();
     drafter_.reset();
 }
 
-void Engine::save_gdp_snapshot() {
+void Engine::push_gdp_snapshot(const int32_t* toks, size_t n) {
+    GdpSnapshot snap;
+    snap.tokens.assign(toks, toks + n);
+    snap.conv.resize(gdp_conv_.size());
+    snap.state.resize(gdp_state_.size());
     for (size_t i = 0; i < gdp_conv_.size(); ++i) {
         const size_t nc = gdp_conv_[i].bytes / 4;
-        snap_conv_[i].assign(gdp_conv_[i].as<float>(), gdp_conv_[i].as<float>() + nc);
+        snap.conv[i].assign(gdp_conv_[i].as<float>(), gdp_conv_[i].as<float>() + nc);
         const size_t ns = gdp_state_[i].bytes / 4;
-        snap_state_[i].assign(gdp_state_[i].as<float>(), gdp_state_[i].as<float>() + ns);
+        snap.state[i].assign(gdp_state_[i].as<float>(), gdp_state_[i].as<float>() + ns);
     }
-    snap_len_ = (int32_t)cached_tokens_.size();
+    snaps_.push_back(std::move(snap));
 }
 
-void Engine::restore_gdp_snapshot() {
+void Engine::restore_gdp_snapshot(const GdpSnapshot& snap) {
     for (size_t i = 0; i < gdp_conv_.size(); ++i) {
-        std::memcpy(gdp_conv_[i].ptr, snap_conv_[i].data(), gdp_conv_[i].bytes);
-        std::memcpy(gdp_state_[i].ptr, snap_state_[i].data(), gdp_state_[i].bytes);
+        std::memcpy(gdp_conv_[i].ptr, snap.conv[i].data(), gdp_conv_[i].bytes);
+        std::memcpy(gdp_state_[i].ptr, snap.state[i].data(), gdp_state_[i].bytes);
     }
 }
 
@@ -1504,69 +1507,35 @@ const float* Engine::forward(const int32_t* tokens, uint32_t n, uint32_t pos0, b
     return compute_logits ? b_logits_.as<float>() : nullptr;
 }
 
-int32_t Engine::sample(const float* logits, float temp, float top_p, uint64_t& rng_state) const {
-    const int V = (int)cfg_.n_vocab;
-    if (temp <= 0.0f) {
-        int32_t best = 0;
-        float best_v = logits[0];
-        for (int i = 1; i < V; ++i) {
-            if (logits[i] > best_v) { best_v = logits[i]; best = i; }
-        }
-        return best;
-    }
-    float mx = logits[0];
-    for (int i = 1; i < V; ++i) if (logits[i] > mx) mx = logits[i];
-    std::vector<std::pair<float, int32_t>> top;
-    top.reserve(256);
-    const float inv_t = 1.0f / temp;
-    double sum = 0.0;
-    for (int i = 0; i < V; ++i) {
-        const float z = (logits[i] - mx) * inv_t;
-        if (z > -16.0f) {
-            const float p = std::exp(z);
-            sum += p;
-            top.push_back({p, i});
-        }
-    }
-    std::sort(top.begin(), top.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
-    double keep = 0.0;
-    size_t n_keep = 0;
-    while (n_keep < top.size() && (keep < top_p || n_keep == 0)) {
-        keep += top[n_keep].first / sum;
-        ++n_keep;
-    }
-    rng_state ^= rng_state << 13; rng_state ^= rng_state >> 7; rng_state ^= rng_state << 17;
-    const double u = (double)(rng_state >> 11) * (1.0 / (double)(1ull << 53)) * keep;
-    double acc = 0.0;
-    for (size_t i = 0; i < n_keep; ++i) {
-        acc += top[i].first / sum;
-        if (acc >= u) return top[i].second;
-    }
-    return top[0].second;
+int32_t Engine::sample(const float* logits, float temp, float top_p, float min_p, uint64_t& rng_state) const {
+    return sample_logits(logits, (int)cfg_.n_vocab, temp, top_p, min_p, rng_state);
 }
 
 std::vector<int32_t> Engine::generate(const std::vector<int32_t>& prompt, int max_new_tokens,
-                                      float temp, float top_p, uint64_t seed,
+                                      float temp, float top_p, float min_p, uint64_t seed,
                                       const std::function<bool(int32_t)>& on_token,
                                       GenStats& stats, std::string& err) {
     stats = GenStats{};
     stats.prompt_tokens = (int)prompt.size();
     if (prompt.empty()) { err = "empty prompt"; return {}; }
 
-    // Prefix cache reuse: exact match against saved GDP snapshot boundary
+    // Prefix cache reuse: longest exact match across saved GDP snapshots
     uint32_t cached = 0;
-    if (snap_len_ > 0 && (size_t)snap_len_ < prompt.size()) {
-        bool match = true;
-        for (int32_t i = 0; i < snap_len_; ++i) {
-            if (cached_tokens_[(size_t)i] != prompt[(size_t)i]) { match = false; break; }
-        }
-        if (match) {
-            restore_gdp_snapshot();
-            cached = (uint32_t)snap_len_;
-            cached_tokens_.resize(cached);
+    const GdpSnapshot* best_snap = nullptr;
+    for (const auto& s : snaps_) {
+        if (s.tokens.empty() || s.tokens.size() >= prompt.size()) continue;
+        if (best_snap && s.tokens.size() <= best_snap->tokens.size()) continue;
+        if (std::equal(s.tokens.begin(), s.tokens.end(), prompt.begin())) {
+            best_snap = &s;
         }
     }
-    if (cached == 0) reset_cache();
+    if (best_snap) {
+        restore_gdp_snapshot(*best_snap);
+        cached = (uint32_t)best_snap->tokens.size();
+        cached_tokens_ = best_snap->tokens;
+    } else {
+        reset_cache();
+    }
 
     stats.cached_tokens = (int)cached;
     stats.new_prompt_tokens = (int)prompt.size() - (int)cached;
@@ -1578,7 +1547,8 @@ std::vector<int32_t> Engine::generate(const std::vector<int32_t>& prompt, int ma
     stats.prefill_tok_s = stats.prompt_ms > 0.0 ? (1000.0 * stats.new_prompt_tokens / stats.prompt_ms) : 0.0;
 
     cached_tokens_ = prompt;
-    save_gdp_snapshot();
+    snaps_.clear();
+    push_gdp_snapshot(prompt.data(), prompt.size());
 
     std::vector<int32_t> gen;
     gen.reserve((size_t)std::max(1, max_new_tokens));
@@ -1589,7 +1559,7 @@ std::vector<int32_t> Engine::generate(const std::vector<int32_t>& prompt, int ma
     const double td0 = now_ms();
     if (!use_spec) {
         for (int step = 0; step < max_new_tokens; ++step) {
-            const int32_t tok = sample(logits, temp, top_p, rng);
+            const int32_t tok = sample(logits, temp, top_p, min_p, rng);
             gen.push_back(tok);
             cached_tokens_.push_back(tok);
             if (on_token && !on_token(tok)) break;
@@ -1600,7 +1570,7 @@ std::vector<int32_t> Engine::generate(const std::vector<int32_t>& prompt, int ma
         }
     } else {
         drafter_.sync(cached_tokens_);
-        int32_t next_tok = sample(logits, 0.0f, top_p, rng);
+        int32_t next_tok = sample(logits, 0.0f, top_p, 0.0f, rng);
         std::vector<int32_t> verify_toks;
         verify_toks.reserve(8);
         bool stopped = false;
@@ -1620,7 +1590,7 @@ std::vector<int32_t> Engine::generate(const std::vector<int32_t>& prompt, int ma
             if (K == 0u) {
                 logits = forward(&next_tok, 1, pos++, true, err);
                 if (!logits) return gen;
-                next_tok = sample(logits, 0.0f, top_p, rng);
+                next_tok = sample(logits, 0.0f, top_p, 0.0f, rng);
             } else {
                 const uint32_t T = (uint32_t)(1u + K);
                 verify_toks.resize(T);
@@ -1637,7 +1607,7 @@ std::vector<int32_t> Engine::generate(const std::vector<int32_t>& prompt, int ma
                 size_t accepted = 0;
                 int32_t bonus = 0;
                 for (size_t i = 0; i < (size_t)T; ++i) {
-                    const int32_t pred = sample(L + i * cfg_.n_vocab, 0.0f, top_p, rng);
+                    const int32_t pred = sample(L + i * cfg_.n_vocab, 0.0f, top_p, 0.0f, rng);
                     if (i < K) {
                         if (pred == draft_buf_[i]) ++accepted;
                         else { bonus = pred; break; }
@@ -1670,7 +1640,10 @@ std::vector<int32_t> Engine::generate(const std::vector<int32_t>& prompt, int ma
     stats.decode_ms = now_ms() - td0;
     stats.completion_tokens = (int)gen.size();
     stats.decode_tok_s = stats.decode_ms > 0.0 ? (1000.0 * stats.completion_tokens / stats.decode_ms) : 0.0;
-    if (gen.empty() || gen.back() != tok_.eos_id) save_gdp_snapshot();
+    // Save optional post-decode snapshot at exact evaluated token count `pos`, keeping snaps_[0] (prompt-end) intact.
+    if (pos > (uint32_t)prompt.size() && pos <= (uint32_t)cached_tokens_.size()) {
+        push_gdp_snapshot(cached_tokens_.data(), pos);
+    }
     return gen;
 }
 

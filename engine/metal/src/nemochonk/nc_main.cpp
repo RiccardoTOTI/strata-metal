@@ -27,8 +27,10 @@ void usage() {
         "  --tokens CSV         Raw comma-separated token IDs (parity testing)\n"
         "  --dump-tokens        Print tokenized prompt IDs and exit\n"
         "  -n, --max-tokens N   Max generated tokens (default: 256)\n"
-        "  --temp F             Sampling temperature (0 = greedy)\n"
-        "  --top-p F            Top-p nucleus sampling (default: 0.95)\n"
+        "  --temp F             Sampling temperature (default: 1.0, 0 = greedy)\n"
+        "  --top-p F            Top-p nucleus sampling (default: 1.0)\n"
+        "  --min-p F            Min-p relative probability filter (default: 0.005)\n"
+        "  --seed N             RNG seed for CLI sampling (default: 42)\n"
         "  --host HOST          HTTP bind host (default: 127.0.0.1)\n"
         "  --port PORT          Start OpenAI-compatible HTTP server on PORT\n"
         "  --profile            Print per-run Metal & ExpertStream timing stats\n"
@@ -51,7 +53,8 @@ int main(int argc, char** argv) {
     nc::EngineOpts opts;
     std::string prompt, raw_tokens, pack_out, host = "127.0.0.1";
     int port = 0, max_new = 256;
-    float temp = 0.0f, top_p = 0.95f;
+    float temp = 1.0f, top_p = 1.0f, min_p = 0.005f;
+    uint64_t seed = 42;
     bool dump_tokens = false;
 
     for (int i = 1; i < argc; ++i) {
@@ -75,6 +78,8 @@ int main(int argc, char** argv) {
         else if (!std::strcmp(a, "-n") || !std::strcmp(a, "--max-tokens")) max_new = std::atoi(next());
         else if (!std::strcmp(a, "--temp")) temp = (float)std::atof(next());
         else if (!std::strcmp(a, "--top-p")) top_p = (float)std::atof(next());
+        else if (!std::strcmp(a, "--min-p")) min_p = (float)std::atof(next());
+        else if (!std::strcmp(a, "--seed")) seed = (uint64_t)std::strtoull(next(), nullptr, 10);
         else if (!std::strcmp(a, "--host")) host = next();
         else if (!std::strcmp(a, "--port")) port = std::atoi(next());
         else if (!std::strcmp(a, "--profile")) opts.profile = true;
@@ -102,7 +107,7 @@ int main(int argc, char** argv) {
     }
 
     if (port > 0) {
-        return nc::serve_http(eng, host, port, "NemoChonk-Nano-95B-Metal");
+        return nc::serve_http(eng, host, port, "NemoChonk-Nano-95B-Metal", nc::ServeDefaults{temp, top_p, min_p});
     }
 
     std::vector<int32_t> ids;
@@ -125,7 +130,7 @@ int main(int argc, char** argv) {
         std::fflush(stdout);
         return true;
     };
-    const auto gen = eng.generate(ids, max_new, temp, top_p, 42, on_tok, stats, err);
+    const auto gen = eng.generate(ids, max_new, temp, top_p, min_p, seed, on_tok, stats, err);
     std::printf("\n[ Prompt: %d tok @ %.1f t/s (%.1f ms) | Generation: %d tok @ %.1f t/s (%.1f ms) ]\n",
         stats.prompt_tokens, stats.prefill_tok_s, stats.prompt_ms,
         stats.completion_tokens, stats.decode_tok_s, stats.decode_ms);
