@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="ui/static/favicon.svg" alt="Strata-Metal logo" width="64" height="64" />
+</p>
+
 <h1 align="center">Strata-Metal</h1>
 
 <p align="center">
@@ -12,13 +16,13 @@
   <a href="https://github.com/RiccardoTOTI/strata-metal/releases"><img alt="Downloads" src="https://img.shields.io/github/downloads/RiccardoTOTI/strata-metal/total?label=downloads&color=4c1" /></a>
   <img alt="Apple Silicon arm64" src="https://img.shields.io/badge/Apple_Silicon-arm64-111111?logo=apple&logoColor=white" />
   <img alt="macOS 26+ Metal 4" src="https://img.shields.io/badge/macOS-26%2B_%C2%B7_Metal_4-0071E3?logo=apple&logoColor=white" />
-  <a href="https://github.com/RiccardoTOTI/QwenSpark"><img alt="Companion UI QwenSpark" src="https://img.shields.io/badge/menu_bar_UI-QwenSpark-EC4899" /></a>
+  <a href="#built-in-web-ui"><img alt="Built-in Web UI" src="https://img.shields.io/badge/web_UI-strata--ui-38BDF8" /></a>
 </p>
 
 <p align="center">
   <a href="#at-a-glance"><img alt="Qwen4 135-163 tok/s" src="https://img.shields.io/badge/Qwen4_35B-135--163_tok%2Fs-0EA5E9" /></a>
   <a href="#at-a-glance"><img alt="NemoChonk 95B 285 prefill 23 decode" src="https://img.shields.io/badge/NemoChonk_95B_128K-285_prefill_%C2%B7_23_decode-9333EA" /></a>
-  <a href="#at-a-glance"><img alt="Muse-Glimmer 30B 36.5 tok/s" src="https://img.shields.io/badge/Muse--Glimmer_30B_128K-36.5_tok%2Fs_%C2%B7_DFlash--2-F59E0B" /></a>
+  <a href="#at-a-glance"><img alt="Muse-Glimmer 30B 43.1 tok/s" src="https://img.shields.io/badge/Muse--Glimmer_30B_128K-43.1_tok%2Fs_%C2%B7_DFlash--2-F97316" /></a>
   <a href="#technical-details--benchmarks"><img alt="Context 512K MFlashKV" src="https://img.shields.io/badge/context-512K_%2F_128K-14B8A6" /></a>
   <a href="#technical-details--benchmarks"><img alt="Zero-Cut Flat Dispatch" src="https://img.shields.io/badge/M4_Pro_24GB_%26_M2_Pro_32GB-verified-10B981?logo=apple&logoColor=white" /></a>
 </p>
@@ -27,7 +31,7 @@
 
 ## At a Glance
 
-Three standalone Metal 4 binaries inside one release — optimized to run large MoE and hybrid models locally on **Apple Silicon (`arm64`)**, **macOS 26+ (Metal 4)**, **24 GB+ Unified Memory**. Prefer a GUI? Try the companion menu bar app **[QwenSpark](https://github.com/RiccardoTOTI/QwenSpark)**.
+Three standalone Metal 4 binaries inside one release — optimized to run large MoE and hybrid models locally on **Apple Silicon (`arm64`)**, **macOS 26+ (Metal 4)**, **24 GB+ Unified Memory**. Prefer a GUI? Launch the built-in **[Web UI](#built-in-web-ui)** (`./scripts/strata-ui`).
 
 | Model | Binary | Max Context | Decode (M4 Pro 24 GB) | Prefill | RAM Footprint |
 |:---|:---|:---:|:---|:---|:---:|
@@ -39,6 +43,26 @@ Three standalone Metal 4 binaries inside one release — optimized to run large 
 
 ---
 
+## Built-in Web UI
+
+<p align="center">
+  <img src="docs/images/strata-metal-ui.png" alt="Strata-Metal Web UI showing live Muse-Glimmer 30B telemetry, DFlash acceptance, throughput, and unified memory charts" width="100%" />
+</p>
+
+Launch the minimal, zero-dependency local web console (Python 3 stdlib only, dark & light themes):
+
+```bash
+./scripts/strata-ui --strata-dir <path_to_strata_metal>   # opens http://127.0.0.1:8090/
+```
+
+*(Pass `--ui-port <PORT>` to change the dashboard port, or omit `--strata-dir` when running inside an extracted release folder.)*
+
+- **One-click engine switching:** start, stop, and configure `Qwen4-35B` (`T=1` / `T=3`), `NemoChonk-Nano-95B`, and `Muse-Glimmer-1.5-30B` (options persist in `~/.config/strata-metal/ui.json`).
+- **Real-time SSE telemetry:** live decode/prefill `tok/s`, DFlash acceptance & `tok/step`, KV context usage, rolling 2-minute throughput and macOS Unified Memory / swap charts.
+- **Built-in tooling:** streaming **Quick Test** prompt box (with collapsible reasoning), live **Logs**, and **Models & Binaries** status with resumable curated downloads (**ISTA-DASLab → Unsloth**).
+
+---
+
 ## Quick Start
 
 ### 1. Download the Prebuilt Release (Zero Build)
@@ -46,7 +70,7 @@ Three standalone Metal 4 binaries inside one release — optimized to run large 
 Every version tag ships `bin/strata`, `bin/strata-nemochonk`, and `bin/strata-muse` with relocatable `bin/metal/` MSL kernels — no Xcode or CMake required.
 
 ```bash
-VERSION=v0.3.10-metal.1
+VERSION=v0.3.13-metal.1
 curl -fL "https://github.com/RiccardoTOTI/strata-metal/releases/download/${VERSION}/strata-metal-${VERSION}-macos-arm64-metal4.tar.gz" -o strata-metal.tar.gz
 tar -xzf strata-metal.tar.gz
 cd "strata-metal-${VERSION}-macos-arm64-metal4"
@@ -412,7 +436,7 @@ done
 
 ### CI & Automated Releases (GitHub Actions on `macos-26`)
 - [`.github/workflows/metal-ci.yml`](.github/workflows/metal-ci.yml) — path-filtered CI on `main` & PRs with `metal-cpp` + `ccache` caching, compiling `q4_lite` `strata` + parity targets and running host C++/Python/preset/packaging checks.
-- [`.github/workflows/metal-release.yml`](.github/workflows/metal-release.yml) — builds and publishes standalone `macos-arm64-metal4` tarballs + Python wheels + SHA-256 automatically when pushing a version tag (`git tag v0.3.10-metal.1 && git push origin v0.3.10-metal.1`) or via manual `workflow_dispatch`.
+- [`.github/workflows/metal-release.yml`](.github/workflows/metal-release.yml) — builds and publishes standalone `macos-arm64-metal4` tarballs + Python wheels + SHA-256 automatically when pushing a version tag (`git tag v0.3.13-metal.1 && git push origin v0.3.13-metal.1`) or via manual `workflow_dispatch`.
 
 </details>
 
