@@ -40,7 +40,94 @@ DEFAULT_UI_PORT = 8090
 DEFAULT_API_PORT = 8080
 MAX_HISTORY_SAMPLES = 120
 MAX_LOG_LINES = 250
+MAX_REQUEST_RECORDS = 60
 POLL_INTERVAL_S = 1.0
+
+_MUSE_REQ_RE = re.compile(
+    r"strata-muse:\s*req\s+#(?P<id>\d+)\s+stream=(?P<stream>\d+)\s+"
+    r"prompt=(?P<prompt>\d+)\s+\(cached=(?P<cached>\d+)\)\s+gen=(?P<gen>\d+)\s+"
+    r"(?:aborted=(?P<aborted>\d+)\s+)?(?:tools=\d+\s+finish=(?P<finish>\S+)\s+)?"
+    r"(?:effort=(?P<effort>\S+)\s+)?pref=(?P<pref>[0-9.]+)t/s\s+dec=(?P<dec>[0-9.]+)t/s"
+)
+
+
+def parse_muse_req_log_line(line: str, ts: float | None = None) -> dict[str, Any] | None:
+    """Parse a `strata-muse: req #...` stderr line into a unified request record."""
+    m = _MUSE_REQ_RE.search(line or "")
+    if not m:
+        return None
+    req_num = m.group("id")
+    aborted = m.group("aborted") == "1"
+    finish = "aborted" if aborted else (m.group("finish") or "stop")
+    return {
+        "id": f"muse-{req_num}",
+        "ts": round(ts if ts is not None else time.time(), 2),
+        "engine": "muse",
+        "source": "engine",
+        "prompt_tokens": int(m.group("prompt")),
+        "cached_tokens": int(m.group("cached")),
+        "output_tokens": int(m.group("gen")),
+        "ttft_s": None,
+        "wall_s": None,
+        "prefill_tok_s": round(float(m.group("pref")), 1),
+        "decode_tok_s": round(float(m.group("dec")), 1),
+        "finish": finish,
+    }
+
+
+def build_chat_payload(body: dict[str, Any]) -> dict[str, Any]:
+    """Build an OpenAI `/v1/chat/completions` streaming payload from a UI chat request."""
+    raw_messages = body.get("messages")
+    messages: list[dict[str, Any]] = []
+    if isinstance(raw_messages, list) and raw_messages:
+        for msg in raw_messages:
+            if not isinstance(msg, dict):
+                continue
+            role = str(msg.get("role", "")).strip()
+            if role not in ("system", "developer", "user", "assistant"):
+                continue
+            content = msg.get("content")
+            if isinstance(content, (str, list)):
+                messages.append({"role": role, "content": content})
+    else:
+        prompt = str(body.get("prompt", "")).strip()
+        if prompt:
+            messages = [{"role": "user", "content": prompt}]
+
+    if not messages:
+        raise ValueError("messages or prompt is required")
+
+    system_prompt = str(body.get("system_prompt", "") or "").strip()
+    if system_prompt and messages[0].get("role") not in ("system", "developer"):
+        messages.insert(0, {"role": "system", "content": system_prompt})
+
+    try:
+        max_tokens = max(1, min(int(body.get("max_tokens", 512)), 16384))
+    except (TypeError, ValueError):
+        max_tokens = 512
+
+    payload: dict[str, Any] = {
+        "messages": messages,
+        "max_tokens": max_tokens,
+        "stream": True,
+    }
+
+    temp_raw = body.get("temperature")
+    if temp_raw is not None and temp_raw != "" and temp_raw != "auto":
+        try:
+            payload["temperature"] = max(0.0, min(float(temp_raw), 2.0))
+        except (TypeError, ValueError):
+            pass
+
+    thinking = str(body.get("thinking", "auto") or "auto").strip().lower()
+    if thinking == "off":
+        payload["enable_thinking"] = False
+        payload["reasoning_effort"] = "none"
+    elif thinking in ("low", "medium", "high", "xhigh"):
+        payload["enable_thinking"] = True
+        payload["reasoning_effort"] = thinking
+
+    return payload
 
 SCRIPT_DIR = pathlib.Path(__file__).resolve().parent
 STATIC_DIR = SCRIPT_DIR / "static"
@@ -1500,6 +1587,8 @@ class EngineController:
         self._started_at: float | None = None
         self._log_lines: collections.deque[str] = collections.deque(maxlen=MAX_LOG_LINES)
         self._history: collections.deque[dict[str, Any]] = collections.deque(maxlen=MAX_HISTORY_SAMPLES)
+        self._requests: collections.deque[dict[str, Any]] = collections.deque(maxlen=MAX_REQUEST_RECORDS)
+        self._request_ids: set[str] = set()
         self._metrics: dict[str, Any] = normalize_metrics(None)
         self._sys_mem: dict[str, int | float] = sample_system_memory(self.total_memory_bytes)
         self._model_bytes: int = 0
@@ -1547,6 +1636,63 @@ class EngineController:
         with self._lock:
             self._log_lines.append(line.rstrip("\r\n"))
 
+    def record_request(self, rec: dict[str, Any]) -> None:
+        rid = str(rec.get("id") or "")
+        with self._lock:
+            if rid and rid in self._request_ids:
+                return
+            if len(self._requests) >= MAX_REQUEST_RECORDS:
+                evicted = self._requests.popleft()
+                evicted_id = str(evicted.get("id") or "")
+                self._request_ids.discard(evicted_id)
+            self._requests.append(rec)
+            if rid:
+                self._request_ids.add(rid)
+
+    def clear_requests(self) -> dict[str, Any]:
+        with self._lock:
+            self._requests.clear()
+            self._request_ids.clear()
+        return self.snapshot()
+
+    def _merge_qwen4_requests(self, raw_metrics: dict[str, Any] | None) -> None:
+        if not isinstance(raw_metrics, dict):
+            return
+        reqs = raw_metrics.get("requests")
+        if not isinstance(reqs, list):
+            return
+        for item in reversed(reqs[:25]):
+            if not isinstance(item, dict):
+                continue
+            raw_id = item.get("id") or item.get("request_id")
+            pt = _int(item.get("prompt_total", item.get("prompt_read", 0)))
+            pr_read = _num(item.get("prompt_read", 0.0))
+            pr_ms = _num(item.get("prompt_ms", 0.0))
+            out_tok = _int(item.get("output_tokens", item.get("completion_tokens", 0)))
+            dec = _num(item.get("decode_tok_s", 0.0))
+            cached = _int(item.get("cached_tokens", item.get("prompt_cached", 0)))
+            ts_val = _num(item.get("ended", item.get("ts", 0.0))) or time.time()
+            rid = f"qwen4-{raw_id}" if raw_id is not None else f"qwen4-{round(ts_val, 1)}-{pt}-{out_tok}"
+            pref = round(pr_read / (pr_ms / 1000.0), 1) if pr_read > 0 and pr_ms > 0 else 0.0
+            first_ms = _num(item.get("first_token_ms", item.get("ttft_ms", 0.0)))
+            wall_ms = _num(item.get("wall_ms", item.get("elapsed_ms", 0.0)))
+            self.record_request(
+                {
+                    "id": rid,
+                    "ts": round(ts_val, 2),
+                    "engine": "qwen4",
+                    "source": "engine",
+                    "prompt_tokens": pt,
+                    "cached_tokens": cached,
+                    "output_tokens": out_tok,
+                    "ttft_s": round(first_ms / 1000.0, 2) if first_ms > 0 else None,
+                    "wall_s": round(wall_ms / 1000.0, 2) if wall_ms > 0 else None,
+                    "prefill_tok_s": pref,
+                    "decode_tok_s": round(dec, 1),
+                    "finish": str(item.get("finish_reason", item.get("status", "stop"))),
+                }
+            )
+
     def _stream_logs(self, proc: subprocess.Popen[str], log_path: pathlib.Path) -> None:
         fh = None
         try:
@@ -1554,6 +1700,9 @@ class EngineController:
             if proc.stdout is not None:
                 for line in proc.stdout:
                     self._append_log(line)
+                    parsed = parse_muse_req_log_line(line)
+                    if parsed is not None:
+                        self.record_request(parsed)
                     fh.write(line)
                     fh.flush()
         except OSError:
@@ -1727,6 +1876,8 @@ class EngineController:
         healthy = bool(health and (health.get("status") == "ok" or health.get("ok") is True))
         metrics_raw = _http_get_json(f"http://127.0.0.1:{api_port}/metrics", timeout=1.2) if healthy else None
         norm = normalize_metrics(metrics_raw) if metrics_raw else None
+        if metrics_raw is not None:
+            self._merge_qwen4_requests(metrics_raw)
 
         ext_pid: int | None = None
         if not managed_alive and healthy:
@@ -1804,6 +1955,7 @@ class EngineController:
                 "system_memory": copy.deepcopy(self._sys_mem),
                 "model_bytes": self._model_bytes,
                 "history": list(self._history),
+                "requests": list(reversed(self._requests))[:50],
                 "download": dl_snap,
                 "update": up_snap,
             }
@@ -1961,6 +2113,10 @@ def _make_handler(controller: EngineController):
                     self._send_json(400, {"error": str(exc)})
                 return
 
+            if path == "/api/requests/clear":
+                self._send_json(200, controller.clear_requests())
+                return
+
             if path == "/api/chat":
                 self._proxy_chat(body)
                 return
@@ -1970,27 +2126,12 @@ def _make_handler(controller: EngineController):
         def _proxy_chat(self, body: dict[str, Any]) -> None:
             snap = controller.snapshot()
             api_port = snap["api_port"]
-            prompt = str(body.get("prompt", "")).strip()
-            if not prompt:
-                self._send_json(400, {"error": "prompt is required"})
-                return
+            engine_name = snap.get("active_engine") or snap["metrics"].get("engine_name") or "engine"
             try:
-                max_tokens = max(1, min(int(body.get("max_tokens", 256)), 8192))
-            except (TypeError, ValueError):
-                max_tokens = 256
-            messages = body.get("messages")
-            if not isinstance(messages, list) or not messages:
-                messages = [{"role": "user", "content": prompt}]
-            payload: dict[str, Any] = {
-                "messages": messages,
-                "max_tokens": max_tokens,
-                "stream": True,
-            }
-            if "temperature" in body:
-                try:
-                    payload["temperature"] = float(body["temperature"])
-                except (TypeError, ValueError):
-                    pass
+                payload = build_chat_payload(body)
+            except ValueError as exc:
+                self._send_json(400, {"error": str(exc)})
+                return
 
             req = urllib.request.Request(
                 f"http://127.0.0.1:{api_port}/v1/chat/completions",
@@ -1998,6 +2139,7 @@ def _make_handler(controller: EngineController):
                 headers={"Content-Type": "application/json"},
                 method="POST",
             )
+            t0 = time.monotonic()
             try:
                 upstream = urllib.request.urlopen(req, timeout=600)
             except urllib.error.HTTPError as exc:
@@ -2013,13 +2155,68 @@ def _make_handler(controller: EngineController):
             self.send_header("Cache-Control", "no-cache")
             self.send_header("Connection", "close")
             self.end_headers()
+
+            ttft_s: float | None = None
+            last_usage: dict[str, Any] = {}
+            last_timings: dict[str, Any] = {}
+            finish = "stop"
+            stream_tokens = 0
             try:
                 with upstream:
-                    for line in upstream:
-                        self.wfile.write(line)
+                    for raw_line in upstream:
+                        self.wfile.write(raw_line)
                         self.wfile.flush()
+                        line = raw_line.decode("utf-8", errors="replace").strip()
+                        if not line.startswith("data:"):
+                            continue
+                        data_str = line[5:].strip()
+                        if not data_str or data_str == "[DONE]":
+                            continue
+                        try:
+                            obj = json.loads(data_str)
+                        except json.JSONDecodeError:
+                            continue
+                        choices = obj.get("choices")
+                        if isinstance(choices, list) and choices:
+                            c0 = choices[0]
+                            delta = c0.get("delta") or {}
+                            if delta.get("content") or delta.get("reasoning_content"):
+                                if ttft_s is None:
+                                    ttft_s = time.monotonic() - t0
+                                stream_tokens += 1
+                            if c0.get("finish_reason"):
+                                finish = str(c0["finish_reason"])
+                        if isinstance(obj.get("usage"), dict):
+                            last_usage = obj["usage"]
+                        if isinstance(obj.get("timings"), dict):
+                            last_timings = obj["timings"]
             except (OSError, BrokenPipeError, ConnectionResetError):
-                return
+                finish = "aborted"
+            finally:
+                wall_s = time.monotonic() - t0
+                pt = _int(last_usage.get("prompt_tokens", last_timings.get("prompt_n", 0)))
+                pt_details = last_usage.get("prompt_tokens_details") if isinstance(last_usage.get("prompt_tokens_details"), dict) else {}
+                cached = _int(pt_details.get("cached_tokens", last_timings.get("cache_n", 0)))
+                out_tok = _int(last_usage.get("completion_tokens", last_timings.get("predicted_n", stream_tokens)))
+                pref = round(_num(last_timings.get("prompt_per_second", 0.0)), 1)
+                dec = round(_num(last_timings.get("predicted_per_second", 0.0)), 1)
+                if pt > 0 or out_tok > 0:
+                    controller.record_request(
+                        {
+                            "id": f"ui-{int(time.time() * 1000)}",
+                            "ts": round(time.time(), 2),
+                            "engine": engine_name,
+                            "source": "ui",
+                            "prompt_tokens": pt,
+                            "cached_tokens": cached,
+                            "output_tokens": out_tok,
+                            "ttft_s": round(ttft_s, 2) if ttft_s is not None else None,
+                            "wall_s": round(wall_s, 2),
+                            "prefill_tok_s": pref,
+                            "decode_tok_s": dec,
+                            "finish": finish,
+                        }
+                    )
 
     return Handler
 

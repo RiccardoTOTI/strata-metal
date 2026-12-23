@@ -51,11 +51,12 @@
     document.querySelectorAll(".tab").forEach((b) => {
       b.setAttribute("aria-selected", String(b.dataset.tab === name));
     });
-    ["chat", "logs", "models"].forEach((tabName) => {
+    ["chat", "requests", "logs", "models"].forEach((tabName) => {
       $("tab-" + tabName).hidden = tabName !== activeTab;
     });
     if (activeTab === "logs") fetchLogs();
     if (activeTab === "models" && latestState) renderAssets(latestState);
+    if (activeTab === "requests" && latestState) renderRequests(latestState.requests || []);
   }
 
   // Tabs
@@ -591,6 +592,7 @@
     ], Math.max(4, totalGB), 0.85);
 
     renderUpdate(state);
+    renderRequests(state.requests || []);
     if (activeTab === "models") renderAssets(state);
     $("updated-label").textContent = `Updated ${new Date().toLocaleTimeString()}`;
   }
@@ -653,33 +655,291 @@
     } catch (err) { showError(err.message); }
   });
 
-  // Quick Test streaming chat
+  // --- Requests table ---
+  function renderRequests(reqs) {
+    const badge = $("req-count-badge");
+    if (reqs.length > 0) {
+      badge.textContent = String(reqs.length);
+      badge.hidden = false;
+    } else {
+      badge.hidden = true;
+    }
+    const tbody = $("req-tbody");
+    if (!reqs.length) {
+      tbody.innerHTML = `<tr><td colspan="8" class="req-empty">No requests recorded yet.</td></tr>`;
+      return;
+    }
+    tbody.innerHTML = reqs.map((r) => {
+      const ts = r.ts ? new Date(r.ts * 1000).toLocaleTimeString() : "—";
+      const cached = r.cached_tokens ? ` <span style="color:var(--accent-text)">(${r.cached_tokens}c)</span>` : "";
+      const ttft = r.ttft_s != null ? `${r.ttft_s.toFixed(2)}s` : "—";
+      const pref = r.prefill_tok_s > 0 ? `${r.prefill_tok_s.toFixed(1)} t/s` : "—";
+      const dec = r.decode_tok_s > 0 ? `${r.decode_tok_s.toFixed(1)} t/s` : "—";
+      const fin = `${esc(r.finish || "stop")} · ${esc(r.source || "api")}`;
+      return `<tr>
+        <td>${esc(ts)}</td>
+        <td>${esc(r.engine || "—")}</td>
+        <td>${fmtNum(r.prompt_tokens)}${cached}</td>
+        <td>${fmtNum(r.output_tokens)}</td>
+        <td>${ttft}</td>
+        <td>${pref}</td>
+        <td>${dec}</td>
+        <td>${fin}</td>
+      </tr>`;
+    }).join("");
+  }
+
+  $("req-clear-btn").addEventListener("click", async () => {
+    try {
+      const snap = await postJson("/api/requests/clear");
+      render(snap);
+    } catch (err) { showError(err.message); }
+  });
+
+  // --- Safe zero-dependency Markdown renderer ---
+  function renderInlineMd(s) {
+    let out = esc(s);
+    out = out.replace(/`([^`\n]+)`/g, "<code>$1</code>");
+    out = out.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
+    out = out.replace(/\*([^*\n]+)\*/g, "<em>$1</em>");
+    return out;
+  }
+
+  function renderMarkdown(raw) {
+    const src = String(raw || "");
+    const parts = [];
+    const fenceRe = /```([^\n`]*)\n([\s\S]*?)```/g;
+    let last = 0;
+    let m;
+    while ((m = fenceRe.exec(src)) !== null) {
+      if (m.index > last) parts.push({ kind: "text", val: src.slice(last, m.index) });
+      parts.push({ kind: "code", lang: (m[1] || "").trim() || "code", val: m[2] });
+      last = fenceRe.lastIndex;
+    }
+    if (last < src.length) parts.push({ kind: "text", val: src.slice(last) });
+
+    return parts.map((p) => {
+      if (p.kind === "code") {
+        const codeId = "code-" + Math.random().toString(36).slice(2, 9);
+        return `<div class="code-block"><div class="code-head"><span>${esc(p.lang)}</span><button type="button" class="sm" data-copy-id="${codeId}">Copy</button></div><pre><code id="${codeId}">${esc(p.val)}</code></pre></div>`;
+      }
+      const lines = p.val.split("\n");
+      const html = [];
+      let inList = false;
+      for (const line of lines) {
+        const trimmed = line.trim();
+        if (!trimmed) {
+          if (inList) { html.push("</ul>"); inList = false; }
+          continue;
+        }
+        const hm = trimmed.match(/^(#{1,3})\s+(.+)$/);
+        if (hm) {
+          if (inList) { html.push("</ul>"); inList = false; }
+          const lvl = hm[1].length;
+          html.push(`<h${lvl}>${renderInlineMd(hm[2])}</h${lvl}>`);
+          continue;
+        }
+        const lm = trimmed.match(/^[-*]\s+(.+)$/);
+        if (lm) {
+          if (!inList) { html.push("<ul>"); inList = true; }
+          html.push(`<li>${renderInlineMd(lm[1])}</li>`);
+          continue;
+        }
+        if (inList) { html.push("</ul>"); inList = false; }
+        html.push(`<p>${renderInlineMd(trimmed)}</p>`);
+      }
+      if (inList) html.push("</ul>");
+      return html.join("");
+    }).join("");
+  }
+
+  // --- Multi-turn Chat (localStorage persisted) ---
+  const CHAT_KEY = "strata-ui-chat-v1";
+  const SYS_KEY = "strata-ui-sys-v1";
+  let chatHistory = [];
+  let pendingImages = []; // [{name, dataUrl}]
+
+  try {
+    const saved = JSON.parse(localStorage.getItem(CHAT_KEY) || "[]");
+    if (Array.isArray(saved)) chatHistory = saved;
+    $("chat-system-prompt").value = localStorage.getItem(SYS_KEY) || "";
+  } catch { chatHistory = []; }
+
+  function saveChat() {
+    try {
+      // Strip inline base64 data URLs before persisting to avoid localStorage quota issues
+      const compact = chatHistory.slice(-40).map((m) => ({
+        role: m.role,
+        text: m.text || "",
+        reasoning: m.reasoning || "",
+        timingsText: m.timingsText || "",
+        imageNames: m.imageNames || [],
+      }));
+      localStorage.setItem(CHAT_KEY, JSON.stringify(compact));
+      localStorage.setItem(SYS_KEY, $("chat-system-prompt").value || "");
+    } catch { /* ignore */ }
+  }
+
+  function formatTimings(timings) {
+    if (!timings) return "";
+    const parts = [];
+    if (timings.prompt_per_second) parts.push(`prefill ${timings.prompt_per_second.toFixed(1)} tok/s`);
+    if (timings.predicted_per_second) parts.push(`decode ${timings.predicted_per_second.toFixed(1)} tok/s`);
+    if (timings.cache_n) parts.push(`cached ${timings.cache_n}`);
+    if (timings.draft_n > 0) parts.push(`DFlash ${timings.draft_n_accepted}/${timings.draft_n}`);
+    return parts.join(" · ");
+  }
+
+  function renderAttachments() {
+    const wrap = $("chat-attachments");
+    if (!pendingImages.length) {
+      wrap.hidden = true;
+      wrap.innerHTML = "";
+      return;
+    }
+    wrap.hidden = false;
+    wrap.innerHTML = pendingImages.map((img, i) => `
+      <span class="attach-chip">
+        <img src="${esc(img.dataUrl)}" alt="">
+        <span>${esc(img.name)}</span>
+        <button type="button" data-rm-img="${i}" aria-label="Remove image">×</button>
+      </span>
+    `).join("");
+    wrap.querySelectorAll("[data-rm-img]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        pendingImages.splice(parseInt(btn.dataset.rmImg, 10), 1);
+        renderAttachments();
+      });
+    });
+  }
+
+  function renderChatThread() {
+    const el = $("chat-thread");
+    if (!chatHistory.length) {
+      el.innerHTML = `<div class="chat-empty">Start a conversation below — supports Markdown, code copy, thinking controls, and images (Qwen4 Vision).</div>`;
+      return;
+    }
+    el.innerHTML = chatHistory.map((m, idx) => {
+      const roleLabel = m.role === "user" ? "You" : "Assistant";
+      const imgNote = (m.imageNames && m.imageNames.length)
+        ? `<div class="msg-img-note">[image: ${esc(m.imageNames.join(", "))}]</div>`
+        : "";
+      const reasoningHtml = m.reasoning
+        ? `<details class="chat-reasoning"${m.streaming && !m.text ? " open" : ""}><summary>Reasoning</summary><pre>${esc(m.reasoning)}</pre></details>`
+        : "";
+      const bodyHtml = m.role === "assistant"
+        ? (m.text ? renderMarkdown(m.text) : (m.streaming ? "…" : (m.reasoning ? "<em>(Reasoning only — increase Max tokens.)</em>" : "")))
+        : esc(m.text).replace(/\n/g, "<br>");
+      const timingHtml = m.timingsText ? `<div class="chat-timings">${esc(m.timingsText)}</div>` : "";
+      return `<div class="msg ${esc(m.role)}" data-idx="${idx}">
+        <span class="msg-role">${roleLabel}</span>
+        ${imgNote}
+        ${reasoningHtml}
+        <div class="msg-body">${bodyHtml}</div>
+        ${timingHtml}
+      </div>`;
+    }).join("");
+    el.querySelectorAll("[data-copy-id]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const codeEl = document.getElementById(btn.dataset.copyId);
+        if (!codeEl) return;
+        try {
+          await navigator.clipboard.writeText(codeEl.textContent);
+          btn.textContent = "Copied";
+          setTimeout(() => { btn.textContent = "Copy"; }, 900);
+        } catch { /* ignore */ }
+      });
+    });
+    el.scrollTop = el.scrollHeight;
+  }
+
+  $("sys-prompt-toggle").addEventListener("click", () => {
+    $("sys-prompt-wrap").hidden = !$("sys-prompt-wrap").hidden;
+  });
+  $("chat-system-prompt").addEventListener("change", saveChat);
+  $("chat-new-btn").addEventListener("click", () => {
+    if (chatAbort) chatAbort.abort();
+    chatHistory = [];
+    pendingImages = [];
+    renderAttachments();
+    saveChat();
+    renderChatThread();
+  });
+  $("chat-image-btn").addEventListener("click", () => $("chat-image-input").click());
+  $("chat-image-input").addEventListener("change", (e) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = () => {
+      pendingImages.push({ name: file.name, dataUrl: String(reader.result) });
+      renderAttachments();
+    };
+    reader.readAsDataURL(file);
+    e.target.value = "";
+  });
+  $("chat-prompt").addEventListener("keydown", (e) => {
+    if (e.key === "Enter" && !e.shiftKey) {
+      e.preventDefault();
+      $("chat-form").requestSubmit();
+    }
+  });
+
+  renderChatThread();
+
   $("chat-form").addEventListener("submit", async (e) => {
     e.preventDefault();
     const prompt = $("chat-prompt").value.trim();
-    if (!prompt) return;
-    const maxTokens = parseInt($("chat-max-tokens").value || "256", 10);
+    if (!prompt && !pendingImages.length) return;
+
+    const imgs = pendingImages.slice();
+    pendingImages = [];
+    renderAttachments();
+    $("chat-prompt").value = "";
+
+    const apiMessages = chatHistory
+      .filter((m) => m.role === "user" || (m.role === "assistant" && m.text))
+      .map((m) => ({ role: m.role, content: m.text }));
+
+    const userApiContent = imgs.length
+      ? [
+          ...(prompt ? [{ type: "text", text: prompt }] : []),
+          ...imgs.map((img) => ({ type: "image_url", image_url: { url: img.dataUrl } })),
+        ]
+      : prompt;
+    apiMessages.push({ role: "user", content: userApiContent });
+
+    chatHistory.push({
+      role: "user",
+      text: prompt,
+      imageNames: imgs.map((i) => i.name),
+    });
+    const assistantMsg = { role: "assistant", text: "", reasoning: "", timingsText: "", streaming: true };
+    chatHistory.push(assistantMsg);
+    renderChatThread();
+
+    const maxTokens = parseInt($("chat-max-tokens").value || "512", 10);
+    const tempSel = $("chat-temp").value;
+    const thinkingSel = $("chat-thinking").value;
+    const systemPrompt = $("chat-system-prompt").value.trim();
 
     if (chatAbort) chatAbort.abort();
     chatAbort = new AbortController();
 
     $("chat-send").disabled = true;
     $("chat-stop").hidden = false;
-    $("chat-output").hidden = false;
-    $("chat-output").textContent = "";
-    $("chat-reasoning").textContent = "";
-    $("chat-reasoning-wrap").hidden = true;
-    $("chat-timings").hidden = true;
 
-    let content = "";
-    let reasoning = "";
     let timings = null;
-
     try {
       const res = await fetch("/api/chat", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ prompt, max_tokens: maxTokens }),
+        body: JSON.stringify({
+          messages: apiMessages,
+          system_prompt: systemPrompt,
+          max_tokens: maxTokens,
+          temperature: tempSel === "auto" ? null : parseFloat(tempSel),
+          thinking: thinkingSel,
+        }),
         signal: chatAbort.signal,
       });
       if (!res.ok) {
@@ -696,6 +956,7 @@
         buf += decoder.decode(value, { stream: true });
         const lines = buf.split("\n");
         buf = lines.pop() || "";
+        let dirty = false;
         for (const rawLine of lines) {
           const line = rawLine.trim();
           if (!line.startsWith("data:")) continue;
@@ -705,38 +966,30 @@
             const obj = JSON.parse(payload);
             const delta = obj.choices?.[0]?.delta;
             if (delta?.reasoning_content) {
-              reasoning += delta.reasoning_content;
-              $("chat-reasoning-wrap").hidden = false;
-              $("chat-reasoning").textContent = reasoning;
+              assistantMsg.reasoning += delta.reasoning_content;
+              dirty = true;
             }
             if (delta?.content) {
-              content += delta.content;
-              $("chat-output").textContent = content;
+              assistantMsg.text += delta.content;
+              dirty = true;
             }
             if (obj.timings) timings = obj.timings;
           } catch { /* ignore malformed chunk */ }
         }
+        if (dirty) renderChatThread();
       }
-      if (!content && reasoning) {
-        $("chat-output").textContent = "(Reasoning only — increase max_tokens for final answer.)";
-      }
-      if (timings) {
-        const parts = [];
-        if (timings.prompt_per_second) parts.push(`prefill ${timings.prompt_per_second.toFixed(1)} tok/s`);
-        if (timings.predicted_per_second) parts.push(`decode ${timings.predicted_per_second.toFixed(1)} tok/s`);
-        if (timings.cache_n) parts.push(`cached ${timings.cache_n}`);
-        if (timings.draft_n > 0) parts.push(`DFlash ${timings.draft_n_accepted}/${timings.draft_n}`);
-        $("chat-timings").textContent = parts.join(" · ");
-        $("chat-timings").hidden = !parts.length;
-      }
+      assistantMsg.timingsText = formatTimings(timings);
     } catch (err) {
       if (err.name !== "AbortError") {
-        $("chat-output").textContent = `Error: ${err.message}`;
+        assistantMsg.text = `Error: ${err.message}`;
       }
     } finally {
+      assistantMsg.streaming = false;
       $("chat-send").disabled = false;
       $("chat-stop").hidden = true;
       chatAbort = null;
+      saveChat();
+      renderChatThread();
     }
   });
 
