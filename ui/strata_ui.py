@@ -928,12 +928,24 @@ def _prepare_qwen4_runtime_config(
     return out_path
 
 
+def _resolve_terminal_dir(strata_dir: pathlib.Path, bundle_dir: pathlib.Path | None = None) -> pathlib.Path:
+    for base in (
+        strata_dir / "terminal",
+        (bundle_dir / "terminal") if bundle_dir is not None else None,
+        pathlib.Path.home() / "Desktop" / "strata-metal" / "terminal",
+    ):
+        if base is not None and (base / "serve" / "server.py").is_file():
+            return base
+    return strata_dir / "terminal"
+
+
 def build_launch_command(
     engine_id: str,
     strata_dir: pathlib.Path,
     settings: dict[str, Any],
     assets: dict[str, Any],
     runtime_cfg_dir: pathlib.Path = pathlib.Path("/tmp"),
+    bundle_dir: pathlib.Path | None = None,
 ) -> tuple[list[str], dict[str, str]]:
     """Build `(argv, env)` to launch the requested engine."""
     cfg = sanitize_settings(settings)
@@ -1001,7 +1013,7 @@ def build_launch_command(
         if not ea.get("config"):
             raise RuntimeError(f"Missing Qwen4 config-{mode}.json")
         runtime_cfg = _prepare_qwen4_runtime_config(mode, strata_dir, cfg, assets, out_dir=runtime_cfg_dir)
-        env["PYTHONPATH"] = str(strata_dir / "terminal")
+        env["PYTHONPATH"] = str(_resolve_terminal_dir(strata_dir, bundle_dir=bundle_dir))
         cmd = [
             ea["python"],
             "-m", "serve.server",
@@ -1034,7 +1046,7 @@ class DownloadManager:
 
     def __init__(self, strata_dir: pathlib.Path) -> None:
         self.strata_dir = strata_dir
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
         self._proc: subprocess.Popen[bytes] | None = None
         self._cancelled = False
         self._state: dict[str, Any] = {
@@ -1200,7 +1212,10 @@ def safe_extract_tar(tar_path: pathlib.Path, dest_dir: pathlib.Path) -> None:
             target = (dest_resolved / member.name).resolve()
             if target != dest_resolved and dest_resolved not in target.parents:
                 raise RuntimeError(f"Archive path escapes destination: {member.name}")
-        tf.extractall(dest_resolved, members=members)
+        if hasattr(tarfile, "data_filter"):
+            tf.extractall(dest_resolved, members=members, filter="data")
+        else:
+            tf.extractall(dest_resolved, members=members)
 
 
 def _replace_dir_clean(src: pathlib.Path, dst: pathlib.Path) -> None:
@@ -1216,7 +1231,7 @@ class UpdateManager:
     def __init__(self, strata_dir: pathlib.Path, repo_slug: str | None = None) -> None:
         self.strata_dir = strata_dir
         self.repo_slug = (repo_slug or os.environ.get("STRATA_METAL_REPO") or "RiccardoTOTI/strata-metal").strip()
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
         self._state: dict[str, Any] = {
             "checking": False,
             "updating": False,
@@ -1235,12 +1250,15 @@ class UpdateManager:
             "sha_url_override": None,
         }
 
+    def _snapshot_locked(self) -> dict[str, Any]:
+        out = dict(self._state)
+        out.pop("tar_url_override", None)
+        out.pop("sha_url_override", None)
+        return out
+
     def snapshot(self) -> dict[str, Any]:
         with self._lock:
-            out = dict(self._state)
-            out.pop("tar_url_override", None)
-            out.pop("sha_url_override", None)
-            return out
+            return self._snapshot_locked()
 
     def _fetch_latest_via_redirect(self) -> tuple[str, str]:
         url = f"https://github.com/{self.repo_slug}/releases/latest"
@@ -1255,7 +1273,7 @@ class UpdateManager:
     def check(self, installed_tag: str | None) -> dict[str, Any]:
         with self._lock:
             if self._state["checking"] or self._state["updating"]:
-                return self.snapshot()
+                return self._snapshot_locked()
             self._state["checking"] = True
             self._state["stage"] = "checking"
             self._state["error"] = None
@@ -1298,7 +1316,7 @@ class UpdateManager:
                 self._state["published_at"] = published_at
             self._state["available"] = available
             self._state["checked_at"] = time.time()
-            return self.snapshot()
+            return self._snapshot_locked()
 
     def apply(
         self,
@@ -1582,7 +1600,9 @@ class EngineController:
                     return self.snapshot()
                 self._terminate_managed_locked()
 
-            cmd, env = build_launch_command(target, self.strata_dir, self.settings, self.assets)
+            cmd, env = build_launch_command(
+                target, self.strata_dir, self.settings, self.assets, bundle_dir=self.bundle_dir
+            )
             log_path = pathlib.Path(f"/tmp/strata-ui-{target}.log")
             self._log_lines.clear()
             self._append_log(f"[strata-ui] starting {target}: {' '.join(cmd)}")
@@ -1748,6 +1768,9 @@ class EngineController:
             return list(self._log_lines)
 
     def snapshot(self) -> dict[str, Any]:
+        # Sample child manager snapshots outside self._lock to prevent cross-lock nesting.
+        dl_snap = self.downloads.snapshot()
+        up_snap = self.updater.snapshot()
         with self._lock:
             api_port = int(self.settings["api_port"])
             return {
@@ -1766,8 +1789,8 @@ class EngineController:
                 "system_memory": copy.deepcopy(self._sys_mem),
                 "model_bytes": self._model_bytes,
                 "history": list(self._history),
-                "download": self.downloads.snapshot(),
-                "update": self.updater.snapshot(),
+                "download": dl_snap,
+                "update": up_snap,
             }
 
 

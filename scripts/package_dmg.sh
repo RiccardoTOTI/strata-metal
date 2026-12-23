@@ -62,6 +62,19 @@ cp -p "$REPO_ROOT/ui/static/"* "$SM_DIR/ui/static/"
 cp -p "$REPO_ROOT/scripts/strata-ui" "$SM_DIR/scripts/"
 chmod +x "$SM_DIR/scripts/strata-ui"
 cp -R "$REPO_ROOT/presets" "$SM_DIR/presets"
+if [[ -d "$REPO_ROOT/terminal/serve" ]]; then
+  mkdir -p "$SM_DIR/terminal/tools"
+  rsync -a \
+    --exclude '__pycache__' \
+    --exclude 'fixtures' \
+    --exclude 'test_*' \
+    --exclude 'mcp_fake_server.py' \
+    --exclude '*.pyc' \
+    "$REPO_ROOT/terminal/serve" "$SM_DIR/terminal/"
+  if [[ -f "$REPO_ROOT/terminal/tools/strata_tokenizer.py" ]]; then
+    cp -p "$REPO_ROOT/terminal/tools/strata_tokenizer.py" "$SM_DIR/terminal/tools/"
+  fi
+fi
 cp -p "$REPO_ROOT/LICENSE" "$REPO_ROOT/THIRD_PARTY_NOTICES.md" "$SM_DIR/"
 
 GIT_SHA="$(git -C "$REPO_ROOT" rev-parse --short=12 HEAD 2>/dev/null || echo unknown)"
@@ -102,6 +115,8 @@ cat > "$APP_DIR/Contents/Info.plist" <<EOF
   <string>14.0</string>
   <key>NSHighResolutionCapable</key>
   <true/>
+  <key>NSDesktopFolderUsageDescription</key>
+  <string>Strata-Metal checks ~/Desktop/strata-metal/models to detect existing downloaded GGUF models.</string>
   <key>NSAppTransportSecurity</key>
   <dict>
     <key>NSAllowsLocalNetworking</key>
