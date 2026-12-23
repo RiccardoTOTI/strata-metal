@@ -1,0 +1,172 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Strata-Metal</title>
+  <link rel="icon" href="/static/favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <img src="/static/favicon.svg" alt="Strata-Metal" width="28" height="28">
+      <span class="brand-name">Strata-<span class="brand-metal">Metal</span></span>
+      <span id="installed-tag" class="brand-tag" hidden></span>
+    </div>
+    <div class="top-right">
+      <button id="endpoint-btn" class="endpoint-pill" title="Copy API base URL">http://127.0.0.1:8080/v1</button>
+      <span id="status-pill" class="status-pill stopped">
+        <span class="dot"></span>
+        <span id="status-text">Stopped</span>
+      </span>
+      <button id="theme-btn" class="sm" aria-label="Toggle light or dark theme">Light / Dark</button>
+    </div>
+  </header>
+
+  <main class="container">
+    <div id="error-banner" class="banner error" role="alert" hidden></div>
+
+    <section class="engine-bar" aria-label="Engine selector">
+      <div id="engine-cards" class="engine-cards"></div>
+      <div class="engine-actions">
+        <button id="start-stop-btn" class="primary">Start</button>
+        <button id="options-toggle" aria-expanded="false">Options</button>
+      </div>
+    </section>
+
+    <section id="options-drawer" class="drawer" hidden>
+      <div id="options-fields" class="drawer-grid"></div>
+      <div class="drawer-foot">
+        <span class="drawer-note">Changes are saved locally to <code>~/.config/strata-metal/ui.json</code>.</span>
+        <div style="display:flex;gap:8px;">
+          <button id="options-save">Save</button>
+          <button id="options-apply" class="primary">Apply &amp; Restart</button>
+        </div>
+      </div>
+    </section>
+
+    <section class="kpi-row" aria-label="Live metrics">
+      <div class="kpi-card">
+        <div class="kpi-label">Decode</div>
+        <div class="kpi-value"><span id="kpi-decode">0.0</span><span class="kpi-unit">tok/s</span></div>
+        <div id="kpi-decode-meta" class="kpi-meta">Idle</div>
+        <span id="kpi-dflash-chip" class="chip copper" hidden></span>
+      </div>
+
+      <div class="kpi-card">
+        <div class="kpi-label">Prefill</div>
+        <div class="kpi-value"><span id="kpi-prefill">0.0</span><span class="kpi-unit">tok/s</span></div>
+        <div id="kpi-prefill-meta" class="kpi-meta">Waiting for prompt</div>
+        <div id="prefill-bar-wrap" class="progress-track" hidden>
+          <div id="prefill-bar" class="progress-fill info"></div>
+        </div>
+      </div>
+
+      <div class="kpi-card">
+        <div class="kpi-label">KV Context</div>
+        <div class="kpi-value"><span id="kpi-kv-pct">0</span><span class="kpi-unit">%</span></div>
+        <div id="kpi-kv-meta" class="kpi-meta">0 / 0 tokens</div>
+        <div class="progress-track">
+          <div id="kv-bar" class="progress-fill"></div>
+        </div>
+      </div>
+
+      <div class="kpi-card">
+        <div class="kpi-label">Unified Memory</div>
+        <div class="kpi-value"><span id="kpi-mem-sys">—</span><span class="kpi-unit" id="kpi-mem-total"></span></div>
+        <div id="kpi-mem-meta" class="kpi-meta">Model —</div>
+        <span id="kpi-mem-chip" class="chip" hidden></span>
+      </div>
+    </section>
+
+    <section class="charts-row" aria-label="Real-time charts">
+      <div class="chart-card">
+        <div class="chart-head">
+          <h2>Throughput (tok/s · last 2 min)</h2>
+          <div class="legend">
+            <span class="legend-item"><span class="swatch accent"></span>Decode</span>
+            <span class="legend-item"><span class="swatch info"></span>Prefill</span>
+          </div>
+        </div>
+        <svg id="chart-tps" class="chart-svg" viewBox="0 0 600 150" preserveAspectRatio="none"></svg>
+      </div>
+
+      <div class="chart-card">
+        <div class="chart-head">
+          <h2>Unified Memory (GB · last 2 min)</h2>
+          <div class="legend">
+            <span class="legend-item"><span class="swatch copper"></span>System</span>
+            <span class="legend-item"><span class="swatch accent"></span>Model RSS</span>
+          </div>
+        </div>
+        <svg id="chart-mem" class="chart-svg" viewBox="0 0 600 150" preserveAspectRatio="none"></svg>
+      </div>
+    </section>
+
+    <section class="panel">
+      <div class="tabs" role="tablist">
+        <button class="tab" role="tab" data-tab="chat" aria-selected="true">Quick Test</button>
+        <button class="tab" role="tab" data-tab="logs" aria-selected="false">Logs</button>
+        <button class="tab" role="tab" data-tab="models" aria-selected="false">Models &amp; Binaries</button>
+      </div>
+
+      <div id="tab-chat" class="tab-body">
+        <form id="chat-form" class="chat-form">
+          <textarea id="chat-prompt" placeholder="Ask a quick prompt to test latency and throughput…"></textarea>
+          <div class="chat-controls">
+            <div class="chat-controls-left">
+              <label for="chat-max-tokens">Max tokens</label>
+              <input id="chat-max-tokens" type="number" min="1" max="8192" value="256">
+            </div>
+            <div style="display:flex;gap:8px;">
+              <button id="chat-stop" type="button" class="sm" hidden>Stop</button>
+              <button id="chat-send" type="submit" class="primary">Send</button>
+            </div>
+          </div>
+        </form>
+        <details id="chat-reasoning-wrap" class="chat-reasoning" hidden>
+          <summary>Reasoning</summary>
+          <pre id="chat-reasoning"></pre>
+        </details>
+        <div id="chat-output" class="chat-output" hidden></div>
+        <div id="chat-timings" class="chat-timings" hidden></div>
+      </div>
+
+      <div id="tab-logs" class="tab-body" hidden>
+        <div class="log-toolbar">
+          <label style="display:inline-flex;align-items:center;gap:6px;font-size:12px;color:var(--ink-muted);cursor:pointer;">
+            <input id="log-autoscroll" type="checkbox" checked> Auto-scroll
+          </label>
+          <button id="log-copy" class="sm">Copy logs</button>
+        </div>
+        <pre id="log-box" class="log-box">No logs yet.</pre>
+      </div>
+
+      <div id="tab-models" class="tab-body" hidden>
+        <div id="download-box" class="download-box" hidden>
+          <div class="download-row">
+            <span id="download-label">Downloading…</span>
+            <button id="download-cancel" class="sm danger">Cancel</button>
+          </div>
+          <div class="progress-track">
+            <div id="download-bar" class="progress-fill"></div>
+          </div>
+        </div>
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;">
+          <span id="strata-dir-label" class="asset-path"></span>
+          <button id="refresh-assets" class="sm">Rescan</button>
+        </div>
+        <div id="asset-list" class="asset-list"></div>
+      </div>
+    </section>
+
+    <footer class="footer">
+      <span>Local-only control center · Zero external dependencies</span>
+      <span id="updated-label">Connecting…</span>
+    </footer>
+  </main>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>

@@ -1,0 +1,1607 @@
+#!/usr/bin/env python3
+"""Minimal, zero-dependency local web control center for Strata-Metal.
+
+Manages lifecycle, options, curated downloads, streaming test chat, logs, and
+real-time telemetry (tok/s, KV context, DFlash, unified memory & swap) across:
+  - Qwen4-35B-A3B (`strata` via `serve.server`, T=1 and Looped T=3)
+  - NemoChonk-Nano-95B-A7B (`strata-nemochonk`)
+  - Muse-Glimmer-1.5-30B (`strata-muse` + DFlash-2)
+"""
+
+from __future__ import annotations
+
+import argparse
+import collections
+import copy
+import http.server
+import json
+import os
+import pathlib
+import re
+import signal
+import subprocess
+import sys
+import threading
+import time
+import urllib.error
+import urllib.request
+import webbrowser
+from typing import Any
+
+UI_VERSION = "0.1.0"
+DEFAULT_UI_HOST = "127.0.0.1"
+DEFAULT_UI_PORT = 8090
+DEFAULT_API_PORT = 8080
+MAX_HISTORY_SAMPLES = 120
+MAX_LOG_LINES = 250
+POLL_INTERVAL_S = 1.0
+
+SCRIPT_DIR = pathlib.Path(__file__).resolve().parent
+STATIC_DIR = SCRIPT_DIR / "static"
+CONFIG_PATH = pathlib.Path.home() / ".config" / "strata-metal" / "ui.json"
+
+ALLOWED_STATIC_FILES: dict[str, str] = {
+    "style.css": "text/css; charset=utf-8",
+    "app.js": "application/javascript; charset=utf-8",
+    "favicon.svg": "image/svg+xml; charset=utf-8",
+}
+
+ENGINE_IDS = ("qwen4-t1", "qwen4-t3", "nemochonk", "muse")
+
+# Curated model catalog (policy: ISTA-DASLab -> Unsloth -> Gyro -> others).
+MODEL_CATALOG: dict[str, dict[str, Any]] = {
+    "muse": {
+        "label": "Muse-Glimmer-1.5-30B (ISTA-DASLab GSQ-RCO-IQ3_S + DFlash-2 Q4_K)",
+        "target_subdir": "models/muse-glimmer-1.5-30b-gsq-rco",
+        "files": [
+            {
+                "role": "model",
+                "filename": "Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_S.gguf",
+                "url": "https://huggingface.co/ISTA-DASLab/Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF/resolve/main/Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_S.gguf",
+                "expected_bytes": 13_440_000_000,
+            },
+            {
+                "role": "draft",
+                "filename": "dflash-Muse-Glimmer-1.5-30B-Q4_K.gguf",
+                "url": "https://huggingface.co/ISTA-DASLab/Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF/resolve/main/dflash-Muse-Glimmer-1.5-30B-Q4_K.gguf",
+                "expected_bytes": 1_880_000_000,
+            },
+        ],
+    },
+    "nemochonk": {
+        "label": "NemoChonk-Nano-95B-A7B-Preview (Unsloth UD-IQ2_XXS)",
+        "target_subdir": "models/nemochonk-nano-95b-ud-iq2xxs",
+        "files": [
+            {
+                "role": "model",
+                "filename": "NemoChonk-Nano-95B-A7B-Preview-UD-IQ2_XXS.gguf",
+                "url": "https://huggingface.co/unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF/resolve/main/NemoChonk-Nano-95B-A7B-Preview-UD-IQ2_XXS.gguf",
+                "expected_bytes": 25_000_000_000,
+            },
+        ],
+    },
+}
+
+DEFAULT_SETTINGS: dict[str, Any] = {
+    "selected_engine": "qwen4-t1",
+    "api_port": DEFAULT_API_PORT,
+    "qwen4": {
+        "boost": True,
+        "arena": "12.7",
+        "vision": "off",
+    },
+    "nemochonk": {
+        "context": 131072,
+        "arena": "11.0",
+        "spec": False,
+        "custom_model": "",
+    },
+    "muse": {
+        "context": 131072,
+        "kv_type": "q4_1",
+        "spec": 7,
+        "reasoning_effort": "xhigh",
+        "custom_model": "",
+        "custom_draft": "",
+    },
+}
+
+
+def deep_merge(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any]:
+    out = copy.deepcopy(base)
+    for key, value in override.items():
+        if isinstance(value, dict) and isinstance(out.get(key), dict):
+            out[key] = deep_merge(out[key], value)
+        else:
+            out[key] = value
+    return out
+
+
+def sanitize_settings(raw: dict[str, Any]) -> dict[str, Any]:
+    cfg = deep_merge(DEFAULT_SETTINGS, raw if isinstance(raw, dict) else {})
+    if cfg.get("selected_engine") not in ENGINE_IDS:
+        cfg["selected_engine"] = "qwen4-t1"
+    try:
+        port = int(cfg.get("api_port", DEFAULT_API_PORT))
+    except (TypeError, ValueError):
+        port = DEFAULT_API_PORT
+    cfg["api_port"] = port if 1024 <= port <= 65535 else DEFAULT_API_PORT
+
+    q4 = cfg["qwen4"]
+    q4["boost"] = bool(q4.get("boost", True))
+    q4["arena"] = str(q4.get("arena", "12.7"))
+    if q4["arena"] not in ("12.7", "9.5"):
+        q4["arena"] = "12.7"
+    if q4.get("vision") not in ("off", "gpu", "cpu"):
+        q4["vision"] = "off"
+
+    nc = cfg["nemochonk"]
+    try:
+        nc_ctx = int(nc.get("context", 131072))
+    except (TypeError, ValueError):
+        nc_ctx = 131072
+    nc["context"] = nc_ctx if nc_ctx in (32768, 65536, 131072) else 131072
+    nc_arena = str(nc.get("arena", "11.0"))
+    nc["arena"] = nc_arena if nc_arena in ("11.0", "8.0", "auto") else "11.0"
+    nc["spec"] = bool(nc.get("spec", False))
+    nc["custom_model"] = str(nc.get("custom_model", "") or "").strip()
+
+    mu = cfg["muse"]
+    try:
+        mu_ctx = int(mu.get("context", 131072))
+    except (TypeError, ValueError):
+        mu_ctx = 131072
+    mu["context"] = mu_ctx if mu_ctx in (32768, 65536, 131072) else 131072
+    mu["kv_type"] = str(mu.get("kv_type", "q4_1"))
+    if mu["kv_type"] not in ("q4_1", "f16"):
+        mu["kv_type"] = "q4_1"
+    try:
+        mu_spec = int(mu.get("spec", 7))
+    except (TypeError, ValueError):
+        mu_spec = 7
+    mu["spec"] = mu_spec if 0 <= mu_spec <= 7 else 7
+    mu["reasoning_effort"] = str(mu.get("reasoning_effort", "xhigh"))
+    if mu["reasoning_effort"] not in ("low", "medium", "high", "xhigh"):
+        mu["reasoning_effort"] = "xhigh"
+    mu["custom_model"] = str(mu.get("custom_model", "") or "").strip()
+    mu["custom_draft"] = str(mu.get("custom_draft", "") or "").strip()
+    return cfg
+
+
+def load_settings(path: pathlib.Path = CONFIG_PATH) -> tuple[dict[str, Any], bool]:
+    if not path.is_file():
+        return copy.deepcopy(DEFAULT_SETTINGS), False
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return sanitize_settings(data), True
+    except (OSError, json.JSONDecodeError):
+        return copy.deepcopy(DEFAULT_SETTINGS), False
+
+
+def save_settings(settings: dict[str, Any], path: pathlib.Path = CONFIG_PATH) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(settings, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    tmp.replace(path)
+
+
+def _has_strata_bins(directory: pathlib.Path) -> bool:
+    for rel in ("bin/strata", "bin/strata-muse", "bin/strata-nemochonk", "build-q4-metal/strata", "build-q4-metal/strata-muse"):
+        p = directory / rel
+        if p.is_file() and os.access(p, os.X_OK):
+            return True
+    return False
+
+
+def resolve_strata_dir(explicit: str | None = None) -> pathlib.Path:
+    if explicit:
+        return pathlib.Path(explicit).expanduser().resolve()
+    env_dir = os.environ.get("STRATA_METAL_DIR", "").strip()
+    if env_dir:
+        return pathlib.Path(env_dir).expanduser().resolve()
+    repo_root = SCRIPT_DIR.parent
+    if _has_strata_bins(repo_root):
+        return repo_root
+    desktop_dir = pathlib.Path.home() / "Desktop" / "strata-metal"
+    if desktop_dir.is_dir():
+        return desktop_dir.resolve()
+    return repo_root
+
+
+def _newest_executable(candidates: list[pathlib.Path]) -> pathlib.Path | None:
+    found = [p for p in candidates if p.is_file() and os.access(p, os.X_OK)]
+    if not found:
+        return None
+    if len(found) == 1:
+        return found[0]
+    return max(found, key=lambda p: p.stat().st_mtime)
+
+
+def _non_empty_file(path: pathlib.Path | None) -> bool:
+    if path is None:
+        return False
+    try:
+        resolved = path.resolve()
+        return resolved.is_file() and resolved.stat().st_size > 0
+    except OSError:
+        return False
+
+
+def _file_info(path: pathlib.Path | None) -> dict[str, Any] | None:
+    if path is None or not _non_empty_file(path):
+        return None
+    try:
+        size = path.resolve().stat().st_size
+    except OSError:
+        return None
+    return {
+        "path": str(path),
+        "name": path.name,
+        "size_bytes": size,
+        "size_gb": round(size / (1024**3), 2),
+    }
+
+
+def _scan_ggufs(roots: list[pathlib.Path], predicate) -> list[pathlib.Path]:
+    matches: list[pathlib.Path] = []
+    seen: set[str] = set()
+    for root in roots:
+        if not root.is_dir():
+            continue
+        try:
+            entries = sorted(root.iterdir(), key=lambda p: p.name.lower())
+        except OSError:
+            continue
+        for entry in entries:
+            lower = entry.name.lower()
+            if entry.is_file() and lower.endswith(".gguf") and not lower.endswith(".part"):
+                if predicate(lower) and _non_empty_file(entry):
+                    key = str(entry.resolve())
+                    if key not in seen:
+                        seen.add(key)
+                        matches.append(entry)
+            elif entry.is_dir():
+                try:
+                    subs = sorted(entry.iterdir(), key=lambda p: p.name.lower())
+                except OSError:
+                    continue
+                for sub in subs:
+                    sub_lower = sub.name.lower()
+                    if sub.is_file() and sub_lower.endswith(".gguf") and not sub_lower.endswith(".part"):
+                        if predicate(sub_lower) and _non_empty_file(sub):
+                            key = str(sub.resolve())
+                            if key not in seen:
+                                seen.add(key)
+                                matches.append(sub)
+    return matches
+
+
+def _pick_by_priority(paths: list[pathlib.Path], tokens: tuple[str, ...]) -> pathlib.Path | None:
+    if not paths:
+        return None
+    for tok in tokens:
+        for p in paths:
+            if tok in p.name.lower():
+                return p
+    return paths[0]
+
+
+def _read_installed_tag(strata_dir: pathlib.Path) -> str | None:
+    marker = strata_dir / "bin" / ".strata-release"
+    if marker.is_file():
+        try:
+            val = marker.read_text(encoding="utf-8").strip()
+            if val:
+                return val
+        except OSError:
+            pass
+    if (strata_dir / ".git").exists():
+        try:
+            res = subprocess.run(
+                ["git", "-C", str(strata_dir), "describe", "--tags", "--always"],
+                capture_output=True,
+                text=True,
+                timeout=1.5,
+                check=False,
+            )
+            if res.returncode == 0 and res.stdout.strip():
+                return res.stdout.strip()
+        except (OSError, subprocess.SubprocessError):
+            pass
+    return None
+
+
+def _qwen4_models_dir(strata_dir: pathlib.Path) -> pathlib.Path:
+    env_dir = os.environ.get("LOCAL_LLM_MODELS_DIR", "").strip()
+    if env_dir:
+        return pathlib.Path(env_dir).expanduser()
+    primary = strata_dir / "models" / "qwen4-gsq-iq3xxs"
+    if primary.is_dir():
+        return primary
+    return pathlib.Path.home() / ".local" / "share" / "local-llm" / "models" / "qwen4-35b-a3b"
+
+
+def discover_assets(strata_dir: pathlib.Path, settings: dict[str, Any] | None = None) -> dict[str, Any]:
+    cfg = sanitize_settings(settings or DEFAULT_SETTINGS)
+    scan_roots = [
+        strata_dir / "models",
+        pathlib.Path.home() / ".local" / "share" / "local-llm" / "models",
+    ]
+
+    strata_bin = _newest_executable([strata_dir / "bin" / "strata", strata_dir / "build-q4-metal" / "strata"])
+    nc_bin = _newest_executable([strata_dir / "bin" / "strata-nemochonk", strata_dir / "build-q4-metal" / "strata-nemochonk"])
+    muse_bin = _newest_executable([strata_dir / "bin" / "strata-muse", strata_dir / "build-q4-metal" / "strata-muse"])
+    vision_bin = _newest_executable([strata_dir / "bin" / "strata-vision", strata_dir / "build-vision" / "bin" / "strata-vision"])
+
+    venv_py = strata_dir / ".venv" / "bin" / "python"
+    q4_dir = strata_dir / "models" / "qwen4-gsq-iq3xxs"
+    q4_cfg_t1 = q4_dir / "configs" / "config-t1.json"
+    q4_cfg_t3 = q4_dir / "configs" / "config-t3.json"
+    mmproj_candidates = _scan_ggufs([q4_dir, _qwen4_models_dir(strata_dir)], lambda n: n.startswith("mmproj"))
+    mmproj = _pick_by_priority(mmproj_candidates, ("mmproj-f16.gguf", "mmproj"))
+
+    # NemoChonk model discovery
+    nc_model: pathlib.Path | None = None
+    nc_custom = cfg["nemochonk"].get("custom_model") or os.environ.get("STRATA_NEMOCHONK_MODEL", "").strip()
+    if nc_custom:
+        cand = pathlib.Path(nc_custom).expanduser()
+        if _non_empty_file(cand):
+            nc_model = cand
+    if nc_model is None:
+        nc_all = _scan_ggufs(scan_roots, lambda n: "nemochonk" in n)
+        nc_model = _pick_by_priority(nc_all, ("ud-iq2_xxs", "iq2_xxs"))
+    nc_experts = pathlib.Path(str(nc_model) + ".experts") if nc_model else None
+    nc_profile = (nc_model.parent / "nc_profile.bin") if nc_model else None
+
+    # Muse-Glimmer model discovery (prioritize ISTA-DASLab GSQ-RCO over Unsloth)
+    muse_model: pathlib.Path | None = None
+    mu_custom = cfg["muse"].get("custom_model") or os.environ.get("STRATA_MUSE_MODEL", "").strip()
+    if mu_custom:
+        cand = pathlib.Path(mu_custom).expanduser()
+        if _non_empty_file(cand):
+            muse_model = cand
+    if muse_model is None:
+        muse_all = _scan_ggufs(scan_roots, lambda n: "muse" in n and "dflash" not in n)
+        muse_model = _pick_by_priority(
+            muse_all,
+            ("gsq-rco-iq3_s", "gsq-rco-iq3_xxs", "gsq-rco", "ud-iq3_m"),
+        )
+
+    # Muse DFlash-2 draft discovery (prefer same dir as selected model first)
+    muse_draft: pathlib.Path | None = None
+    mu_draft_custom = cfg["muse"].get("custom_draft") or os.environ.get("STRATA_MUSE_DRAFT", "").strip()
+    if mu_draft_custom:
+        cand = pathlib.Path(mu_draft_custom).expanduser()
+        if _non_empty_file(cand):
+            muse_draft = cand
+    if muse_draft is None and muse_model is not None:
+        local_drafts = _scan_ggufs([muse_model.parent], lambda n: "dflash" in n)
+        muse_draft = _pick_by_priority(local_drafts, ("q4_k", "dflash"))
+    if muse_draft is None:
+        global_drafts = _scan_ggufs(scan_roots, lambda n: "dflash" in n and ("muse" in n or "glimmer" in n))
+        muse_draft = _pick_by_priority(global_drafts, ("q4_k", "dflash"))
+
+    q4_py_ok = _non_empty_file(venv_py) and os.access(venv_py, os.X_OK)
+    q4_t1_ready = bool(strata_bin and q4_py_ok and q4_cfg_t1.is_file())
+    q4_t3_ready = bool(strata_bin and q4_py_ok and q4_cfg_t3.is_file())
+    nc_ready = bool(nc_bin and muse_model_or_none(nc_model))
+    muse_ready = bool(muse_bin and muse_model_or_none(muse_model))
+
+    return {
+        "installed_tag": _read_installed_tag(strata_dir),
+        "qwen4-t1": {
+            "id": "qwen4-t1",
+            "label": "Qwen4-35B T=1",
+            "subtitle": "512K · Lossless · Zero-Cut",
+            "ready": q4_t1_ready,
+            "binary": _file_info(strata_bin),
+            "python": str(venv_py) if q4_py_ok else None,
+            "config": _file_info(q4_cfg_t1) if q4_cfg_t1.is_file() else None,
+            "vision_binary": _file_info(vision_bin),
+            "mmproj": _file_info(mmproj),
+            "downloadable": False,
+        },
+        "qwen4-t3": {
+            "id": "qwen4-t3",
+            "label": "Qwen4-35B T=3",
+            "subtitle": "512K · Looped · Low RAM",
+            "ready": q4_t3_ready,
+            "binary": _file_info(strata_bin),
+            "python": str(venv_py) if q4_py_ok else None,
+            "config": _file_info(q4_cfg_t3) if q4_cfg_t3.is_file() else None,
+            "vision_binary": _file_info(vision_bin),
+            "mmproj": _file_info(mmproj),
+            "downloadable": False,
+        },
+        "nemochonk": {
+            "id": "nemochonk",
+            "label": "NemoChonk 95B",
+            "subtitle": "128K · SSD Stream · MoE",
+            "ready": nc_ready,
+            "binary": _file_info(nc_bin),
+            "model": _file_info(nc_model),
+            "experts_pack": _file_info(nc_experts) if _non_empty_file(nc_experts) else None,
+            "profile": _file_info(nc_profile) if _non_empty_file(nc_profile) else None,
+            "downloadable": True,
+            "catalog": MODEL_CATALOG["nemochonk"],
+        },
+        "muse": {
+            "id": "muse",
+            "label": "Muse-Glimmer 30B",
+            "subtitle": "128K · GSQ-RCO · DFlash-2",
+            "ready": muse_ready,
+            "binary": _file_info(muse_bin),
+            "model": _file_info(muse_model),
+            "draft": _file_info(muse_draft),
+            "downloadable": True,
+            "catalog": MODEL_CATALOG["muse"],
+        },
+    }
+
+
+def muse_model_or_none(path: pathlib.Path | None) -> bool:
+    return path is not None and _non_empty_file(path)
+
+
+# --- macOS memory & process tree sampling ---
+
+def _parse_size_to_bytes(val_str: str, unit: str) -> int:
+    val = float(val_str)
+    u = unit.upper()
+    if u.startswith("G"):
+        return int(val * (1024**3))
+    if u.startswith("M"):
+        return int(val * (1024**2))
+    if u.startswith("K"):
+        return int(val * 1024)
+    return int(val)
+
+
+def parse_swapusage(text: str) -> int:
+    """Parse `sysctl -n vm.swapusage` output and return used swap in bytes."""
+    m = re.search(r"used\s*=\s*([0-9]+(?:\.[0-9]+)?)\s*([KMG]?)", text, re.IGNORECASE)
+    if not m:
+        return 0
+    return _parse_size_to_bytes(m.group(1), m.group(2) or "M")
+
+
+def parse_vm_stat(text: str, total_bytes: int, swap_used_bytes: int = 0) -> dict[str, int | float]:
+    """Parse macOS `vm_stat` output into unified memory metrics."""
+    pm = re.search(r"page size of\s+(\d+)\s+bytes", text, re.IGNORECASE)
+    page_size = int(pm.group(1)) if pm else 16384
+
+    def _pages(label: str) -> int:
+        m = re.search(rf"^{re.escape(label)}:\s*(\d+)\.", text, re.MULTILINE | re.IGNORECASE)
+        return int(m.group(1)) if m else 0
+
+    free_pages = _pages("Pages free")
+    inactive_pages = _pages("Pages inactive")
+    speculative_pages = _pages("Pages speculative")
+    compressed_pages = _pages("Pages occupied by compressor")
+
+    available_bytes = (free_pages + inactive_pages + speculative_pages) * page_size
+    compressed_bytes = compressed_pages * page_size
+    used_bytes = max(0, total_bytes - available_bytes) if total_bytes > 0 else 0
+    pressure_pct = round((used_bytes / total_bytes) * 100.0, 1) if total_bytes > 0 else 0.0
+    return {
+        "total_bytes": total_bytes,
+        "used_bytes": used_bytes,
+        "available_bytes": available_bytes,
+        "compressed_bytes": compressed_bytes,
+        "swap_used_bytes": swap_used_bytes,
+        "pressure_pct": pressure_pct,
+    }
+
+
+def _get_total_memory_bytes() -> int:
+    try:
+        res = subprocess.run(["sysctl", "-n", "hw.memsize"], capture_output=True, text=True, timeout=1.0, check=False)
+        if res.returncode == 0 and res.stdout.strip().isdigit():
+            return int(res.stdout.strip())
+    except (OSError, subprocess.SubprocessError):
+        pass
+    try:
+        return int(os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES"))
+    except (OSError, ValueError):
+        return 0
+
+
+def sample_system_memory(total_bytes: int) -> dict[str, int | float]:
+    swap_bytes = 0
+    try:
+        sw = subprocess.run(["sysctl", "-n", "vm.swapusage"], capture_output=True, text=True, timeout=1.0, check=False)
+        if sw.returncode == 0:
+            swap_bytes = parse_swapusage(sw.stdout)
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+    try:
+        vm = subprocess.run(["vm_stat"], capture_output=True, text=True, timeout=1.0, check=False)
+        if vm.returncode == 0:
+            return parse_vm_stat(vm.stdout, total_bytes, swap_bytes)
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return {
+        "total_bytes": total_bytes,
+        "used_bytes": 0,
+        "available_bytes": total_bytes,
+        "compressed_bytes": 0,
+        "swap_used_bytes": swap_bytes,
+        "pressure_pct": 0.0,
+    }
+
+
+def parse_ps_tree_rss(ps_output: str, root_pid: int) -> int:
+    """Sum RSS bytes for `root_pid` and all descendants from `ps -axo pid=,ppid=,rss=`."""
+    children: dict[int, list[int]] = collections.defaultdict(list)
+    rss_kb: dict[int, int] = {}
+    for line in ps_output.splitlines():
+        parts = line.split()
+        if len(parts) < 3:
+            continue
+        try:
+            pid = int(parts[0])
+            ppid = int(parts[1])
+            rss = int(parts[2])
+        except ValueError:
+            continue
+        rss_kb[pid] = rss
+        children[ppid].append(pid)
+
+    if root_pid not in rss_kb:
+        return 0
+    total_kb = 0
+    stack = [root_pid]
+    seen: set[int] = set()
+    while stack:
+        cur = stack.pop()
+        if cur in seen:
+            continue
+        seen.add(cur)
+        total_kb += rss_kb.get(cur, 0)
+        stack.extend(children.get(cur, ()))
+    return total_kb * 1024
+
+
+def sample_process_tree_rss(root_pid: int | None) -> int:
+    if not root_pid or root_pid <= 0:
+        return 0
+    try:
+        res = subprocess.run(
+            ["ps", "-axo", "pid=,ppid=,rss="],
+            capture_output=True,
+            text=True,
+            timeout=1.5,
+            check=False,
+        )
+        if res.returncode != 0:
+            return 0
+        return parse_ps_tree_rss(res.stdout, root_pid)
+    except (OSError, subprocess.SubprocessError):
+        return 0
+
+
+def find_listening_pid(port: int) -> int | None:
+    lsof_bin = "/usr/sbin/lsof" if pathlib.Path("/usr/sbin/lsof").is_file() else "lsof"
+    try:
+        res = subprocess.run(
+            [lsof_bin, f"-tiTCP:{port}", "-sTCP:LISTEN"],
+            capture_output=True,
+            text=True,
+            timeout=1.5,
+            check=False,
+        )
+        if res.returncode == 0:
+            for line in res.stdout.splitlines():
+                line = line.strip()
+                if line.isdigit():
+                    return int(line)
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return None
+
+
+# --- Unified metrics normalization ---
+
+def _num(val: Any, default: float = 0.0) -> float:
+    if isinstance(val, bool):
+        return default
+    if isinstance(val, (int, float)):
+        return float(val)
+    return default
+
+
+def _int(val: Any, default: int = 0) -> int:
+    if isinstance(val, bool):
+        return default
+    if isinstance(val, (int, float)):
+        return int(val)
+    return default
+
+
+def normalize_metrics(raw: dict[str, Any] | None) -> dict[str, Any]:
+    """Normalize `/metrics` JSON from `strata`, `strata-nemochonk`, and `strata-muse`."""
+    empty: dict[str, Any] = {
+        "engine_name": "",
+        "busy": False,
+        "decode_tok_s": 0.0,
+        "prefill_tok_s": 0.0,
+        "prefill_done": 0,
+        "prefill_total": 0,
+        "kv_used": 0,
+        "kv_max": 0,
+        "total_prompt_tokens": 0,
+        "total_output_tokens": 0,
+        "dflash": None,
+    }
+    if not isinstance(raw, dict):
+        return empty
+
+    out = dict(empty)
+    engine = raw.get("engine") if isinstance(raw.get("engine"), dict) else {}
+    live = raw.get("live") if isinstance(raw.get("live"), dict) else {}
+    totals = raw.get("totals") if isinstance(raw.get("totals"), dict) else {}
+    muse_prof = raw.get("muse_profile") if isinstance(raw.get("muse_profile"), dict) else None
+    requests = raw.get("requests") if isinstance(raw.get("requests"), list) else []
+    latest_req = requests[0] if requests and isinstance(requests[0], dict) else {}
+    conv_cache = raw.get("conversation_cache") if isinstance(raw.get("conversation_cache"), dict) else {}
+
+    out["engine_name"] = str(engine.get("name", ""))
+    out["busy"] = bool(engine.get("busy", False))
+    out["kv_max"] = _int(engine.get("max_context", 0))
+
+    # Flat legacy strata-muse fallback
+    if muse_prof is None and ("prefill_ms" in raw or "verify_ms" in raw):
+        muse_prof = raw
+
+    decode_tok_s = _num(live.get("tok_s", 0.0))
+    prefill_tok_s = _num(live.get("prefill_tok_s_mean", 0.0))
+    prefill_done = _int(live.get("prefill_done", 0))
+    prefill_total = _int(live.get("prefill_total", 0))
+    kv_used = _int(live.get("kv_used", live.get("prompt_tokens", 0)))
+
+    total_prompt = _int(totals.get("prompt_tokens", 0))
+    total_output = _int(totals.get("output_tokens", 0))
+    total_prompt_ms = _num(totals.get("prompt_ms", 0.0))
+    total_decode_ms = _num(totals.get("decode_ms", 0.0))
+
+    if decode_tok_s <= 0.0 and total_output > 0 and total_decode_ms > 0.0:
+        decode_tok_s = total_output / (total_decode_ms / 1000.0)
+    if prefill_tok_s <= 0.0 and total_prompt > 0 and total_prompt_ms > 0.0:
+        prefill_tok_s = total_prompt / (total_prompt_ms / 1000.0)
+
+    if decode_tok_s <= 0.0 and latest_req:
+        decode_tok_s = _num(latest_req.get("decode_tok_s", 0.0))
+    if prefill_tok_s <= 0.0 and latest_req:
+        pr_read = _num(latest_req.get("prompt_read", 0.0))
+        pr_ms = _num(latest_req.get("prompt_ms", 0.0))
+        if pr_read > 0.0 and pr_ms > 0.0:
+            prefill_tok_s = pr_read / (pr_ms / 1000.0)
+    if kv_used <= 0 and latest_req:
+        kv_used = _int(latest_req.get("prompt_total", 0))
+    if kv_used <= 0 and conv_cache:
+        kv_used = _int(conv_cache.get("last_prompt", 0))
+
+    dflash_info: dict[str, Any] | None = None
+    if muse_prof is not None:
+        spec_rounds = _int(muse_prof.get("spec_rounds", 0))
+        spec_drafted = _int(muse_prof.get("spec_drafted", 0))
+        spec_accepted = _int(muse_prof.get("spec_accepted", 0))
+        verify_steps = _int(muse_prof.get("verify_steps", 0))
+        p_ms = _num(muse_prof.get("prefill_ms", 0.0))
+        p_tok = _num(muse_prof.get("prefill_tokens", 0.0))
+        v_ms = _num(muse_prof.get("verify_ms", 0.0))
+        inj_ms = _num(muse_prof.get("dflash_inject_ms", 0.0))
+        dft_ms = _num(muse_prof.get("dflash_draft_ms", 0.0))
+        tot_dec_ms = v_ms + inj_ms + dft_ms
+        gen_tok = (spec_accepted + spec_rounds) if spec_rounds > 0 else verify_steps
+
+        if prefill_tok_s <= 0.0 and p_tok > 0.0 and p_ms > 0.0:
+            prefill_tok_s = p_tok / (p_ms / 1000.0)
+        if decode_tok_s <= 0.0 and gen_tok > 0 and tot_dec_ms > 0.0:
+            decode_tok_s = gen_tok / (tot_dec_ms / 1000.0)
+        if kv_used <= 0 and p_tok > 0:
+            kv_used = int(p_tok)
+        if spec_drafted > 0 or spec_rounds > 0:
+            accept_pct = round((spec_accepted / spec_drafted) * 100.0, 1) if spec_drafted > 0 else 0.0
+            tok_per_step = round((spec_accepted + spec_rounds) / spec_rounds, 2) if spec_rounds > 0 else 1.0
+            dflash_info = {
+                "rounds": spec_rounds,
+                "drafted": spec_drafted,
+                "accepted": spec_accepted,
+                "accept_pct": accept_pct,
+                "tok_per_step": tok_per_step,
+            }
+
+    out.update(
+        {
+            "decode_tok_s": round(decode_tok_s, 2),
+            "prefill_tok_s": round(prefill_tok_s, 2),
+            "prefill_done": prefill_done,
+            "prefill_total": prefill_total,
+            "kv_used": kv_used,
+            "total_prompt_tokens": total_prompt,
+            "total_output_tokens": total_output,
+            "dflash": dflash_info,
+        }
+    )
+    return out
+
+
+# --- Runtime config & launch command construction ---
+
+def _prepare_qwen4_runtime_config(
+    mode: str,
+    strata_dir: pathlib.Path,
+    settings: dict[str, Any],
+    assets: dict[str, Any],
+    out_dir: pathlib.Path = pathlib.Path("/tmp"),
+) -> pathlib.Path:
+    engine_assets = assets[f"qwen4-{mode}"]
+    base_cfg_info = engine_assets.get("config")
+    if not base_cfg_info:
+        raise RuntimeError(f"Missing Qwen4 config-{mode}.json")
+    base_cfg_path = pathlib.Path(base_cfg_info["path"])
+    cfg = json.loads(base_cfg_path.read_text(encoding="utf-8"))
+
+    if engine_assets.get("binary"):
+        cfg["exe"] = engine_assets["binary"]["path"]
+
+    q4_opts = settings["qwen4"]
+    cfg_env = dict(cfg.get("env") or {})
+    if q4_opts.get("boost", True):
+        cfg_env.update(
+            {
+                "STRATA_METAL_ZERO_CUT": "1",
+                "STRATA_METAL_KV_HOT_NOCUT": "1",
+                "STRATA_METAL_HC_MMA": "2",
+                "STRATA_METAL_DENSE_MMA": "1",
+                "STRATA_METAL_MOE_F16": "1",
+                "STRATA_METAL_MOE_OPT": "1",
+                "STRATA_METAL_XPREP_OPT": "1",
+                "STRATA_METAL_FLAT": "1",
+                "STRATA_METAL_DENSE_OPT": "1",
+                "STRATA_METAL_CACHE": "1",
+            }
+        )
+    else:
+        cfg_env.update(
+            {
+                "STRATA_METAL_ZERO_CUT": "0",
+                "STRATA_METAL_KV_HOT_NOCUT": "0",
+                "STRATA_METAL_HC_MMA": "0",
+                "STRATA_METAL_DENSE_MMA": "0",
+                "STRATA_METAL_MOE_F16": "0",
+                "STRATA_METAL_MOE_OPT": "0",
+                "STRATA_METAL_XPREP_OPT": "0",
+                "STRATA_METAL_FLAT": "0",
+                "STRATA_METAL_DENSE_OPT": "0",
+            }
+        )
+    if mode == "t1":
+        cfg_env["STRATA_METAL_ARENA_GB"] = str(q4_opts.get("arena", "12.7"))
+    cfg["env"] = cfg_env
+
+    cfg_args = list(cfg.get("args") or [])
+    vision_mode = q4_opts.get("vision", "off")
+    if vision_mode in ("gpu", "cpu"):
+        v_bin = engine_assets.get("vision_binary")
+        mmproj = engine_assets.get("mmproj")
+        if not v_bin:
+            raise RuntimeError("Missing strata-vision binary for Vision mode")
+        if not mmproj:
+            raise RuntimeError("Missing mmproj-F16.gguf for Vision mode")
+        if "--vision" not in cfg_args:
+            cfg_args.append("--vision")
+        trunk_path = str(strata_dir / "models" / "qwen4-gsq-iq3xxs" / "trunk40.gguf")
+        if "--native" in cfg_args:
+            idx = cfg_args.index("--native")
+            if idx + 1 < len(cfg_args):
+                trunk_path = cfg_args[idx + 1]
+        existing_vis = cfg.get("vision") if isinstance(cfg.get("vision"), dict) else {}
+        vis_cfg: dict[str, Any] = {
+            "exe": v_bin["path"],
+            "mmproj": mmproj["path"],
+            "model": trunk_path,
+            "gpu": vision_mode == "gpu",
+            "threads": int(existing_vis.get("threads", 8)),
+            "max_tokens": int(existing_vis.get("max_tokens", 512)),
+            "elastic": True,
+            "elastic_idle_s": int(existing_vis.get("elastic_idle_s", 120)),
+        }
+        if vision_mode == "gpu":
+            vis_cfg["cpu_exe"] = v_bin["path"]
+        cfg["vision"] = vis_cfg
+    else:
+        cfg.pop("vision", None)
+        stripped: list[str] = []
+        i = 0
+        while i < len(cfg_args):
+            if cfg_args[i] == "--vision":
+                if i + 1 < len(cfg_args) and not str(cfg_args[i + 1]).startswith("--"):
+                    i += 2
+                else:
+                    i += 1
+                continue
+            stripped.append(cfg_args[i])
+            i += 1
+        cfg_args = stripped
+    cfg["args"] = cfg_args
+
+    out_path = out_dir / f"strata-ui-config-{mode}.json"
+    out_path.write_text(json.dumps(cfg, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    return out_path
+
+
+def build_launch_command(
+    engine_id: str,
+    strata_dir: pathlib.Path,
+    settings: dict[str, Any],
+    assets: dict[str, Any],
+    runtime_cfg_dir: pathlib.Path = pathlib.Path("/tmp"),
+) -> tuple[list[str], dict[str, str]]:
+    """Build `(argv, env)` to launch the requested engine."""
+    cfg = sanitize_settings(settings)
+    port = str(cfg["api_port"])
+    env = dict(os.environ)
+    env["PATH"] = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:" + env.get("PATH", "")
+
+    if engine_id == "muse":
+        ea = assets["muse"]
+        if not ea.get("binary"):
+            raise RuntimeError("strata-muse binary not found")
+        if not ea.get("model"):
+            raise RuntimeError("Muse-Glimmer GGUF model not found")
+        mu = cfg["muse"]
+        cmd = [
+            ea["binary"]["path"],
+            "--model", ea["model"]["path"],
+            "--context", str(mu["context"]),
+            "--kv-type", str(mu["kv_type"]),
+            "--reasoning-effort", str(mu["reasoning_effort"]),
+            "--host", "127.0.0.1",
+            "--port", port,
+        ]
+        spec = int(mu["spec"])
+        if spec > 0 and ea.get("draft"):
+            cmd.extend(["--draft", ea["draft"]["path"], "--spec", str(spec)])
+        else:
+            cmd.extend(["--spec", "0"])
+        return cmd, env
+
+    if engine_id == "nemochonk":
+        ea = assets["nemochonk"]
+        if not ea.get("binary"):
+            raise RuntimeError("strata-nemochonk binary not found")
+        if not ea.get("model"):
+            raise RuntimeError("NemoChonk GGUF model not found")
+        nc = cfg["nemochonk"]
+        model_path = ea["model"]["path"]
+        cmd = [
+            ea["binary"]["path"],
+            "--model", model_path,
+            "--context", str(nc["context"]),
+            "--prompt-chunk", "1024",
+            "--host", "127.0.0.1",
+            "--port", port,
+            "--nfcheck",
+        ]
+        if nc["arena"] != "auto":
+            cmd.extend(["--arena-gb", str(nc["arena"])])
+        if nc["spec"]:
+            cmd.extend(["--spec", "6"])
+        prof_path = pathlib.Path(model_path).parent / "nc_profile.bin"
+        if _non_empty_file(prof_path):
+            cmd.extend(["--expert-profile", str(prof_path)])
+        cmd.extend(["--dump-profile", str(prof_path)])
+        return cmd, env
+
+    if engine_id in ("qwen4-t1", "qwen4-t3"):
+        mode = "t1" if engine_id == "qwen4-t1" else "t3"
+        ea = assets[engine_id]
+        if not ea.get("binary"):
+            raise RuntimeError("strata binary not found")
+        if not ea.get("python"):
+            raise RuntimeError("Missing .venv/bin/python for Qwen4 serve.server")
+        if not ea.get("config"):
+            raise RuntimeError(f"Missing Qwen4 config-{mode}.json")
+        runtime_cfg = _prepare_qwen4_runtime_config(mode, strata_dir, cfg, assets, out_dir=runtime_cfg_dir)
+        env["PYTHONPATH"] = str(strata_dir / "terminal")
+        cmd = [
+            ea["python"],
+            "-m", "serve.server",
+            "--engine", "strata",
+            "--config", str(runtime_cfg),
+            "--host", "127.0.0.1",
+            "--port", port,
+            "--no-api-key",
+        ]
+        return cmd, env
+
+    raise ValueError(f"Unknown engine id: {engine_id}")
+
+
+# --- Process supervisor & telemetry hub ---
+
+def _http_get_json(url: str, timeout: float = 1.5) -> dict[str, Any] | None:
+    try:
+        req = urllib.request.Request(url, method="GET")
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            if resp.status != 200:
+                return None
+            return json.loads(resp.read().decode("utf-8"))
+    except (OSError, urllib.error.URLError, json.JSONDecodeError, ValueError):
+        return None
+
+
+class DownloadManager:
+    """Runs curated model downloads via `curl -fL -C -` with progress tracking."""
+
+    def __init__(self, strata_dir: pathlib.Path) -> None:
+        self.strata_dir = strata_dir
+        self._lock = threading.Lock()
+        self._proc: subprocess.Popen[bytes] | None = None
+        self._cancelled = False
+        self._state: dict[str, Any] = {
+            "active": False,
+            "target": None,
+            "filename": None,
+            "file_index": 0,
+            "file_count": 0,
+            "downloaded_bytes": 0,
+            "expected_bytes": 0,
+            "error": None,
+            "completed_at": None,
+        }
+
+    def snapshot(self) -> dict[str, Any]:
+        with self._lock:
+            return dict(self._state)
+
+    def start(self, target: str) -> None:
+        if target not in MODEL_CATALOG:
+            raise ValueError(f"Unknown download target: {target}")
+        with self._lock:
+            if self._state["active"]:
+                raise RuntimeError("A download is already in progress")
+            self._cancelled = False
+            self._state = {
+                "active": True,
+                "target": target,
+                "filename": None,
+                "file_index": 0,
+                "file_count": len(MODEL_CATALOG[target]["files"]),
+                "downloaded_bytes": 0,
+                "expected_bytes": sum(f["expected_bytes"] for f in MODEL_CATALOG[target]["files"]),
+                "error": None,
+                "completed_at": None,
+            }
+        threading.Thread(target=self._run, args=(target,), daemon=True).start()
+
+    def cancel(self) -> None:
+        with self._lock:
+            self._cancelled = True
+            proc = self._proc
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.terminate()
+            except OSError:
+                pass
+
+    def _run(self, target: str) -> None:
+        spec = MODEL_CATALOG[target]
+        dest_dir = self.strata_dir / spec["target_subdir"]
+        dest_dir.mkdir(parents=True, exist_ok=True)
+        files = spec["files"]
+        completed_bytes = 0
+        error: str | None = None
+
+        try:
+            for idx, item in enumerate(files, start=1):
+                with self._lock:
+                    if self._cancelled:
+                        error = "Download cancelled"
+                        break
+                    self._state["file_index"] = idx
+                    self._state["filename"] = item["filename"]
+
+                final_path = dest_dir / item["filename"]
+                part_path = dest_dir / (item["filename"] + ".part")
+                if _non_empty_file(final_path):
+                    completed_bytes += final_path.stat().st_size
+                    with self._lock:
+                        self._state["downloaded_bytes"] = completed_bytes
+                    continue
+
+                proc = subprocess.Popen(
+                    ["curl", "-fL", "-C", "-", "--retry", "3", "-o", str(part_path), item["url"]],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.PIPE,
+                )
+                with self._lock:
+                    self._proc = proc
+                while proc.poll() is None:
+                    cur = part_path.stat().st_size if part_path.exists() else 0
+                    with self._lock:
+                        self._state["downloaded_bytes"] = completed_bytes + cur
+                        if self._cancelled:
+                            try:
+                                proc.terminate()
+                            except OSError:
+                                pass
+                            break
+                    time.sleep(0.5)
+                _, stderr_bytes = proc.communicate()
+                with self._lock:
+                    self._proc = None
+                if self._cancelled:
+                    error = "Download cancelled"
+                    break
+                if proc.returncode != 0:
+                    err_text = (stderr_bytes or b"").decode("utf-8", errors="replace").strip()
+                    error = f"curl failed ({proc.returncode}): {err_text[-240:]}"
+                    break
+                part_path.replace(final_path)
+                completed_bytes += final_path.stat().st_size
+                with self._lock:
+                    self._state["downloaded_bytes"] = completed_bytes
+        except Exception as exc:  # noqa: BLE001
+            error = str(exc)
+        finally:
+            with self._lock:
+                self._proc = None
+                self._state["active"] = False
+                self._state["error"] = error
+                self._state["completed_at"] = time.time() if error is None else None
+
+
+class EngineController:
+    """Supervises one active Strata-Metal engine process and samples telemetry."""
+
+    def __init__(self, strata_dir: pathlib.Path, api_port_override: int | None = None) -> None:
+        self.strata_dir = strata_dir
+        self._lock = threading.RLock()
+        self._stop_event = threading.Event()
+
+        settings, had_file = load_settings()
+        if api_port_override is not None and 1024 <= api_port_override <= 65535:
+            settings["api_port"] = api_port_override
+        self.assets = discover_assets(strata_dir, settings)
+        if not had_file:
+            if self.assets["muse"]["ready"]:
+                settings["selected_engine"] = "muse"
+            elif self.assets["qwen4-t1"]["ready"]:
+                settings["selected_engine"] = "qwen4-t1"
+            elif self.assets["nemochonk"]["ready"]:
+                settings["selected_engine"] = "nemochonk"
+        self.settings = settings
+        self.total_memory_bytes = _get_total_memory_bytes()
+        self.downloads = DownloadManager(strata_dir)
+
+        self._proc: subprocess.Popen[str] | None = None
+        self._active_engine: str | None = None
+        self._state: str = "stopped"  # stopped | starting | running | external
+        self._last_error: str | None = None
+        self._external_pid: int | None = None
+        self._started_at: float | None = None
+        self._log_lines: collections.deque[str] = collections.deque(maxlen=MAX_LOG_LINES)
+        self._history: collections.deque[dict[str, Any]] = collections.deque(maxlen=MAX_HISTORY_SAMPLES)
+        self._metrics: dict[str, Any] = normalize_metrics(None)
+        self._sys_mem: dict[str, int | float] = sample_system_memory(self.total_memory_bytes)
+        self._model_bytes: int = 0
+        self._last_asset_refresh = time.monotonic()
+
+        self._sampler = threading.Thread(target=self._sample_loop, daemon=True)
+        self._sampler.start()
+
+    def shutdown(self) -> None:
+        self._stop_event.set()
+        self.downloads.cancel()
+        self.stop(stop_external=False)
+
+    def refresh_assets(self) -> None:
+        with self._lock:
+            self.assets = discover_assets(self.strata_dir, self.settings)
+            self._last_asset_refresh = time.monotonic()
+
+    def _append_log(self, line: str) -> None:
+        with self._lock:
+            self._log_lines.append(line.rstrip("\r\n"))
+
+    def _stream_logs(self, proc: subprocess.Popen[str], log_path: pathlib.Path) -> None:
+        fh = None
+        try:
+            fh = log_path.open("w", encoding="utf-8", errors="replace")
+            if proc.stdout is not None:
+                for line in proc.stdout:
+                    self._append_log(line)
+                    fh.write(line)
+                    fh.flush()
+        except OSError:
+            pass
+        finally:
+            if fh is not None:
+                try:
+                    fh.close()
+                except OSError:
+                    pass
+            rc = proc.poll()
+            with self._lock:
+                if self._proc is proc:
+                    self._proc = None
+                    if self._state in ("starting", "running"):
+                        self._state = "stopped"
+                        if rc not in (None, 0, -signal.SIGTERM, -signal.SIGKILL):
+                            self._last_error = f"Engine exited with code {rc}"
+                        self._started_at = None
+
+    def update_settings(self, patch: dict[str, Any], restart: bool = False) -> dict[str, Any]:
+        with self._lock:
+            merged = deep_merge(self.settings, patch)
+            self.settings = sanitize_settings(merged)
+            save_settings(self.settings)
+            self.assets = discover_assets(self.strata_dir, self.settings)
+            was_managed = self._proc is not None and self._proc.poll() is None
+            target = self.settings["selected_engine"]
+        if restart and was_managed:
+            self.stop(stop_external=False)
+            self.start(target)
+        return self.snapshot()
+
+    def start(self, engine_id: str | None = None, options_patch: dict[str, Any] | None = None) -> dict[str, Any]:
+        with self._lock:
+            if options_patch:
+                self.settings = sanitize_settings(deep_merge(self.settings, options_patch))
+            target = engine_id or self.settings["selected_engine"]
+            if target not in ENGINE_IDS:
+                raise ValueError(f"Unknown engine: {target}")
+            self.settings["selected_engine"] = target
+            save_settings(self.settings)
+            self.assets = discover_assets(self.strata_dir, self.settings)
+
+            if self._proc is not None and self._proc.poll() is None:
+                if self._active_engine == target:
+                    return self.snapshot()
+                self._terminate_managed_locked()
+
+            cmd, env = build_launch_command(target, self.strata_dir, self.settings, self.assets)
+            log_path = pathlib.Path(f"/tmp/strata-ui-{target}.log")
+            self._log_lines.clear()
+            self._append_log(f"[strata-ui] starting {target}: {' '.join(cmd)}")
+            self._last_error = None
+            self._metrics = normalize_metrics(None)
+            self._model_bytes = 0
+            self._active_engine = target
+            self._started_at = time.time()
+
+            try:
+                proc = subprocess.Popen(
+                    cmd,
+                    cwd=str(self.strata_dir),
+                    env=env,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT,
+                    text=True,
+                    bufsize=1,
+                    start_new_session=True,
+                )
+            except OSError as exc:
+                self._state = "stopped"
+                self._last_error = str(exc)
+                self._started_at = None
+                raise RuntimeError(f"Failed to start {target}: {exc}") from exc
+
+            self._proc = proc
+            self._state = "starting"
+            threading.Thread(target=self._stream_logs, args=(proc, log_path), daemon=True).start()
+        return self.snapshot()
+
+    def _terminate_managed_locked(self) -> None:
+        proc = self._proc
+        if proc is None:
+            return
+        self._proc = None
+        if proc.poll() is not None:
+            return
+        try:
+            pgid = os.getpgid(proc.pid)
+            os.killpg(pgid, signal.SIGTERM)
+        except OSError:
+            try:
+                proc.terminate()
+            except OSError:
+                pass
+        deadline = time.monotonic() + 4.0
+        while proc.poll() is None and time.monotonic() < deadline:
+            time.sleep(0.1)
+        if proc.poll() is None:
+            try:
+                os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+            except OSError:
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+            try:
+                proc.wait(timeout=2.0)
+            except subprocess.TimeoutExpired:
+                pass
+
+    def stop(self, stop_external: bool = True) -> dict[str, Any]:
+        ext_pid: int | None = None
+        with self._lock:
+            has_managed = self._proc is not None and self._proc.poll() is None
+            if has_managed:
+                self._append_log(f"[strata-ui] stopping {self._active_engine or 'engine'}...")
+                self._terminate_managed_locked()
+                self._state = "stopped"
+                self._active_engine = None
+                self._started_at = None
+                self._metrics = normalize_metrics(None)
+                self._model_bytes = 0
+                return self.snapshot()
+            if stop_external and self._state == "external":
+                ext_pid = self._external_pid or find_listening_pid(self.settings["api_port"])
+                self._state = "stopped"
+                self._external_pid = None
+                self._metrics = normalize_metrics(None)
+                self._model_bytes = 0
+
+        if ext_pid:
+            try:
+                os.kill(ext_pid, signal.SIGTERM)
+                deadline = time.monotonic() + 3.0
+                while time.monotonic() < deadline:
+                    try:
+                        os.kill(ext_pid, 0)
+                        time.sleep(0.15)
+                    except OSError:
+                        break
+                else:
+                    os.kill(ext_pid, signal.SIGKILL)
+            except OSError:
+                pass
+        return self.snapshot()
+
+    def _sample_once(self) -> None:
+        with self._lock:
+            api_port = int(self.settings["api_port"])
+            managed_proc = self._proc
+            managed_alive = managed_proc is not None and managed_proc.poll() is None
+            cur_pid = managed_proc.pid if managed_alive else None
+
+        health = _http_get_json(f"http://127.0.0.1:{api_port}/health", timeout=1.0)
+        healthy = bool(health and (health.get("status") == "ok" or health.get("ok") is True))
+        metrics_raw = _http_get_json(f"http://127.0.0.1:{api_port}/metrics", timeout=1.2) if healthy else None
+        norm = normalize_metrics(metrics_raw) if metrics_raw else None
+
+        ext_pid: int | None = None
+        if not managed_alive and healthy:
+            ext_pid = find_listening_pid(api_port)
+
+        pid_for_rss = cur_pid if managed_alive else ext_pid
+        model_bytes = sample_process_tree_rss(pid_for_rss)
+        sys_mem = sample_system_memory(self.total_memory_bytes)
+        now = time.time()
+
+        with self._lock:
+            self._sys_mem = sys_mem
+            self._model_bytes = model_bytes
+            if managed_alive:
+                self._state = "running" if healthy else "starting"
+                self._external_pid = None
+            elif healthy:
+                self._state = "external"
+                self._external_pid = ext_pid
+            else:
+                if self._state == "external":
+                    self._state = "stopped"
+                    self._external_pid = None
+                elif self._state == "running":
+                    self._state = "stopped"
+                self._metrics = normalize_metrics(None)
+
+            if norm is not None:
+                self._metrics = norm
+
+            self._history.append(
+                {
+                    "t": round(now, 1),
+                    "decode_tok_s": self._metrics["decode_tok_s"],
+                    "prefill_tok_s": self._metrics["prefill_tok_s"],
+                    "model_bytes": model_bytes,
+                    "system_used_bytes": sys_mem["used_bytes"],
+                }
+            )
+            if time.monotonic() - self._last_asset_refresh >= 15.0:
+                self.assets = discover_assets(self.strata_dir, self.settings)
+                self._last_asset_refresh = time.monotonic()
+
+    def _sample_loop(self) -> None:
+        while not self._stop_event.is_set():
+            try:
+                self._sample_once()
+            except Exception as exc:  # noqa: BLE001
+                self._append_log(f"[strata-ui] sampler error: {exc}")
+            self._stop_event.wait(POLL_INTERVAL_S)
+
+    def logs(self) -> list[str]:
+        with self._lock:
+            return list(self._log_lines)
+
+    def snapshot(self) -> dict[str, Any]:
+        with self._lock:
+            api_port = int(self.settings["api_port"])
+            return {
+                "ui_version": UI_VERSION,
+                "strata_dir": str(self.strata_dir),
+                "state": self._state,
+                "active_engine": self._active_engine,
+                "api_port": api_port,
+                "api_base_url": f"http://127.0.0.1:{api_port}/v1",
+                "started_at": self._started_at,
+                "last_error": self._last_error,
+                "settings": copy.deepcopy(self.settings),
+                "assets": copy.deepcopy(self.assets),
+                "metrics": copy.deepcopy(self._metrics),
+                "system_memory": copy.deepcopy(self._sys_mem),
+                "model_bytes": self._model_bytes,
+                "history": list(self._history),
+                "download": self.downloads.snapshot(),
+            }
+
+
+# --- HTTP server ---
+
+def _make_handler(controller: EngineController):
+    class Handler(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            return
+
+        def _send_bytes(self, code: int, body: bytes, content_type: str) -> None:
+            self.close_connection = True
+            self.send_response(code)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.wfile.write(body)
+
+        def _send_json(self, code: int, payload: Any) -> None:
+            raw = json.dumps(payload).encode("utf-8")
+            self._send_bytes(code, raw, "application/json; charset=utf-8")
+
+        def _read_json(self) -> dict[str, Any]:
+            try:
+                length = int(self.headers.get("Content-Length", "0"))
+            except ValueError:
+                return {}
+            if length <= 0 or length > 8 * 1024 * 1024:
+                return {}
+            body = self.rfile.read(length)
+            if not body:
+                return {}
+            return json.loads(body.decode("utf-8"))
+
+        def do_GET(self) -> None:  # noqa: N802
+            path = self.path.split("?", 1)[0]
+            if path in ("/", "/index.html"):
+                index_file = STATIC_DIR / "index.html"
+                if not index_file.is_file():
+                    self._send_json(404, {"error": "index.html missing"})
+                    return
+                self._send_bytes(200, index_file.read_bytes(), "text/html; charset=utf-8")
+                return
+
+            if path.startswith("/static/"):
+                name = path[len("/static/"):]
+                ctype = ALLOWED_STATIC_FILES.get(name)
+                if not ctype:
+                    self._send_json(404, {"error": "not found"})
+                    return
+                target = (STATIC_DIR / name).resolve()
+                if target.parent != STATIC_DIR.resolve() or not target.is_file():
+                    self._send_json(404, {"error": "not found"})
+                    return
+                self._send_bytes(200, target.read_bytes(), ctype)
+                return
+
+            if path == "/favicon.svg":
+                target = STATIC_DIR / "favicon.svg"
+                if target.is_file():
+                    self._send_bytes(200, target.read_bytes(), "image/svg+xml; charset=utf-8")
+                    return
+
+            if path == "/api/state":
+                self._send_json(200, controller.snapshot())
+                return
+
+            if path == "/api/logs":
+                self._send_json(200, {"lines": controller.logs()})
+                return
+
+            if path == "/api/events":
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Cache-Control", "no-cache")
+                self.send_header("Connection", "close")
+                self.end_headers()
+                try:
+                    while not controller._stop_event.is_set():
+                        data = json.dumps(controller.snapshot())
+                        self.wfile.write(f"data: {data}\n\n".encode("utf-8"))
+                        self.wfile.flush()
+                        time.sleep(POLL_INTERVAL_S)
+                except (OSError, BrokenPipeError, ConnectionResetError):
+                    return
+                return
+
+            self._send_json(404, {"error": "not found"})
+
+        def do_POST(self) -> None:  # noqa: N802
+            path = self.path.split("?", 1)[0]
+            try:
+                body = self._read_json()
+            except json.JSONDecodeError:
+                self._send_json(400, {"error": "invalid json"})
+                return
+
+            if path == "/api/start":
+                try:
+                    snap = controller.start(body.get("engine"), body.get("options"))
+                    self._send_json(200, snap)
+                except (ValueError, RuntimeError) as exc:
+                    self._send_json(400, {"error": str(exc)})
+                return
+
+            if path == "/api/stop":
+                stop_ext = bool(body.get("stop_external", True))
+                self._send_json(200, controller.stop(stop_external=stop_ext))
+                return
+
+            if path == "/api/config":
+                patch = body.get("settings") if isinstance(body.get("settings"), dict) else body
+                restart = bool(body.get("restart", False))
+                try:
+                    snap = controller.update_settings(patch, restart=restart)
+                    self._send_json(200, snap)
+                except (ValueError, RuntimeError) as exc:
+                    self._send_json(400, {"error": str(exc)})
+                return
+
+            if path == "/api/refresh":
+                controller.refresh_assets()
+                self._send_json(200, controller.snapshot())
+                return
+
+            if path == "/api/download":
+                target = str(body.get("target", ""))
+                try:
+                    controller.downloads.start(target)
+                    self._send_json(200, controller.snapshot())
+                except (ValueError, RuntimeError) as exc:
+                    self._send_json(400, {"error": str(exc)})
+                return
+
+            if path == "/api/download/cancel":
+                controller.downloads.cancel()
+                self._send_json(200, controller.snapshot())
+                return
+
+            if path == "/api/chat":
+                self._proxy_chat(body)
+                return
+
+            self._send_json(404, {"error": "not found"})
+
+        def _proxy_chat(self, body: dict[str, Any]) -> None:
+            snap = controller.snapshot()
+            api_port = snap["api_port"]
+            prompt = str(body.get("prompt", "")).strip()
+            if not prompt:
+                self._send_json(400, {"error": "prompt is required"})
+                return
+            try:
+                max_tokens = max(1, min(int(body.get("max_tokens", 256)), 8192))
+            except (TypeError, ValueError):
+                max_tokens = 256
+            messages = body.get("messages")
+            if not isinstance(messages, list) or not messages:
+                messages = [{"role": "user", "content": prompt}]
+            payload: dict[str, Any] = {
+                "messages": messages,
+                "max_tokens": max_tokens,
+                "stream": True,
+            }
+            if "temperature" in body:
+                try:
+                    payload["temperature"] = float(body["temperature"])
+                except (TypeError, ValueError):
+                    pass
+
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{api_port}/v1/chat/completions",
+                data=json.dumps(payload).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            try:
+                upstream = urllib.request.urlopen(req, timeout=600)
+            except urllib.error.HTTPError as exc:
+                err_body = exc.read().decode("utf-8", errors="replace")
+                self._send_json(exc.code, {"error": err_body or str(exc)})
+                return
+            except (OSError, urllib.error.URLError) as exc:
+                self._send_json(502, {"error": f"Engine unreachable on port {api_port}: {exc}"})
+                return
+
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Cache-Control", "no-cache")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            try:
+                with upstream:
+                    for line in upstream:
+                        self.wfile.write(line)
+                        self.wfile.flush()
+            except (OSError, BrokenPipeError, ConnectionResetError):
+                return
+
+    return Handler
+
+
+class _FastHTTPServer(http.server.ThreadingHTTPServer):
+    """ThreadingHTTPServer without slow reverse-DNS `socket.getfqdn()` in `server_bind`."""
+
+    daemon_threads = True
+    allow_reuse_address = True
+
+    def server_bind(self) -> None:
+        http.server.socketserver.TCPServer.server_bind(self)
+        host, port = self.server_address[:2]
+        self.server_name = str(host)
+        self.server_port = int(port)
+
+
+def create_server(host: str, port: int, controller: EngineController) -> http.server.ThreadingHTTPServer:
+    return _FastHTTPServer((host, port), _make_handler(controller))
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Strata-Metal minimal local web UI")
+    parser.add_argument("--ui-host", default=DEFAULT_UI_HOST, help="UI bind host (default: 127.0.0.1)")
+    parser.add_argument("--ui-port", type=int, default=DEFAULT_UI_PORT, help="UI bind port (default: 8090)")
+    parser.add_argument("--api-port", type=int, default=None, help="Engine API port override (default: saved or 8080)")
+    parser.add_argument("--strata-dir", default=None, help="Path to Strata-Metal binaries/models directory")
+    parser.add_argument("--no-open", action="store_true", help="Do not open the browser automatically")
+    args = parser.parse_args(argv)
+
+    strata_dir = resolve_strata_dir(args.strata_dir)
+    controller = EngineController(strata_dir=strata_dir, api_port_override=args.api_port)
+    server = create_server(args.ui_host, args.ui_port, controller)
+    url = f"http://{args.ui_host}:{args.ui_port}/"
+    print(f"Strata-Metal UI listening on {url} (strata_dir={strata_dir})", flush=True)
+
+    def _handle_sig(_signum: int, _frame: Any) -> None:
+        threading.Thread(target=server.shutdown, daemon=True).start()
+
+    signal.signal(signal.SIGTERM, _handle_sig)
+    signal.signal(signal.SIGINT, _handle_sig)
+
+    if not args.no_open:
+        threading.Timer(0.4, lambda: webbrowser.open(url)).start()
+
+    try:
+        server.serve_forever(poll_interval=0.3)
+    finally:
+        server.server_close()
+        controller.shutdown()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

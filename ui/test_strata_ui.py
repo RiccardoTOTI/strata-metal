@@ -1,0 +1,217 @@
+"""Unit & HTTP integration tests for the zero-dependency Strata-Metal UI."""
+
+from __future__ import annotations
+
+import json
+import os
+import pathlib
+import sys
+import tempfile
+import threading
+import unittest
+import urllib.error
+import urllib.request
+
+UI_DIR = pathlib.Path(__file__).resolve().parent
+if str(UI_DIR) not in sys.path:
+    sys.path.insert(0, str(UI_DIR))
+
+import strata_ui  # noqa: E402
+
+
+class StrataUiTests(unittest.TestCase):
+    def test_parse_vm_stat_and_swap(self) -> None:
+        vm_out = (
+            "Mach Virtual Memory Statistics: (page size of 16384 bytes)\n"
+            "Pages free:                               10000.\n"
+            "Pages inactive:                           20000.\n"
+            "Pages speculative:                         5000.\n"
+            "Pages occupied by compressor:             12000.\n"
+        )
+        swap_out = "total = 2048.00M  used = 512.50M  free = 1535.50M  (encrypted)\n"
+        swap_bytes = strata_ui.parse_swapusage(swap_out)
+        self.assertEqual(swap_bytes, int(512.5 * 1024 * 1024))
+
+        total = 24 * 1024**3
+        mem = strata_ui.parse_vm_stat(vm_out, total, swap_bytes)
+        self.assertEqual(mem["available_bytes"], 35000 * 16384)
+        self.assertEqual(mem["compressed_bytes"], 12000 * 16384)
+        self.assertEqual(mem["used_bytes"], total - 35000 * 16384)
+        self.assertEqual(mem["swap_used_bytes"], swap_bytes)
+        self.assertGreater(mem["pressure_pct"], 90.0)
+
+    def test_parse_ps_tree_rss(self) -> None:
+        ps = (
+            "  100     1   1024\n"
+            "  101   100   2048\n"
+            "  102   101   4096\n"
+            "  200     1   9999\n"
+        )
+        self.assertEqual(strata_ui.parse_ps_tree_rss(ps, 100), (1024 + 2048 + 4096) * 1024)
+        self.assertEqual(strata_ui.parse_ps_tree_rss(ps, 999), 0)
+
+    def test_normalize_metrics_muse_nemochonk_qwen4(self) -> None:
+        muse_raw = {
+            "engine": {"name": "strata-muse", "max_context": 131072, "busy": True},
+            "live": {
+                "tok_s": 43.1,
+                "prefill_tok_s_mean": 119.1,
+                "prompt_tokens": 3989,
+                "kv_used": 4050,
+                "prefill_done": 2048,
+                "prefill_total": 4096,
+            },
+            "totals": {"prompt_tokens": 4000, "prompt_ms": 33585.0, "output_tokens": 128, "decode_ms": 2970.0},
+            "muse_profile": {
+                "prefill_ms": 33585.0,
+                "prefill_tokens": 4000,
+                "verify_ms": 2000.0,
+                "verify_steps": 32,
+                "dflash_inject_ms": 200.0,
+                "dflash_draft_ms": 300.0,
+                "spec_rounds": 32,
+                "spec_drafted": 224,
+                "spec_accepted": 96,
+            },
+        }
+        m = strata_ui.normalize_metrics(muse_raw)
+        self.assertEqual(m["engine_name"], "strata-muse")
+        self.assertTrue(m["busy"])
+        self.assertEqual(m["decode_tok_s"], 43.1)
+        self.assertEqual(m["prefill_tok_s"], 119.1)
+        self.assertEqual(m["prefill_done"], 2048)
+        self.assertEqual(m["prefill_total"], 4096)
+        self.assertEqual(m["kv_used"], 4050)
+        self.assertEqual(m["kv_max"], 131072)
+        self.assertIsNotNone(m["dflash"])
+        self.assertAlmostEqual(m["dflash"]["accept_pct"], 42.9, places=1)
+        self.assertAlmostEqual(m["dflash"]["tok_per_step"], 4.0, places=2)
+
+        nc_raw = {
+            "engine": {"max_context": 131072},
+            "live": {"tok_s": 22.8, "prefill_tok_s_mean": 284.8, "prompt_tokens": 108949},
+            "totals": {"prompt_tokens": 108949, "prompt_ms": 382500.0, "output_tokens": 200, "decode_ms": 8771.0},
+        }
+        nc = strata_ui.normalize_metrics(nc_raw)
+        self.assertEqual(nc["decode_tok_s"], 22.8)
+        self.assertEqual(nc["prefill_tok_s"], 284.8)
+        self.assertEqual(nc["kv_used"], 108949)
+        self.assertIsNone(nc["dflash"])
+
+        q4_raw = {
+            "engine": {"max_context": 524288},
+            "live": {"tok_s": 0.0, "prefill_tok_s_mean": 0.0, "prompt_tokens": 0},
+            "totals": {"output_tokens": 0, "decode_ms": 0.0, "prompt_tokens": 0, "prompt_ms": 0.0},
+            "requests": [{"decode_tok_s": 135.3, "prompt_read": 4000, "prompt_ms": 10000.0, "prompt_total": 4096}],
+            "conversation_cache": {"last_prompt": 4096},
+        }
+        q4 = strata_ui.normalize_metrics(q4_raw)
+        self.assertEqual(q4["decode_tok_s"], 135.3)
+        self.assertEqual(q4["prefill_tok_s"], 400.0)
+        self.assertEqual(q4["kv_used"], 4096)
+        self.assertEqual(q4["kv_max"], 524288)
+
+    def test_discover_assets_prioritizes_ista_gsq_rco(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            (root / "bin").mkdir()
+            muse_bin = root / "bin" / "strata-muse"
+            muse_bin.write_text("#!/bin/sh\n")
+            os.chmod(muse_bin, 0o755)
+
+            unsloth_dir = root / "models" / "muse-unsloth"
+            ista_dir = root / "models" / "muse-glimmer-1.5-30b-gsq-rco"
+            unsloth_dir.mkdir(parents=True)
+            ista_dir.mkdir(parents=True)
+
+            (unsloth_dir / "Muse-Glimmer-1.5-30B-UD-IQ3_M.gguf").write_bytes(b"u")
+            ista_model = ista_dir / "Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_S.gguf"
+            ista_draft = ista_dir / "dflash-Muse-Glimmer-1.5-30B-Q4_K.gguf"
+            ista_model.write_bytes(b"i")
+            ista_draft.write_bytes(b"d")
+
+            assets = strata_ui.discover_assets(root)
+            self.assertTrue(assets["muse"]["ready"])
+            self.assertEqual(pathlib.Path(assets["muse"]["model"]["path"]).name, ista_model.name)
+            self.assertEqual(pathlib.Path(assets["muse"]["draft"]["path"]).name, ista_draft.name)
+
+    def test_build_launch_command_all_engines(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            (root / "bin").mkdir()
+            for name in ("strata", "strata-muse", "strata-nemochonk"):
+                p = root / "bin" / name
+                p.write_text("#!/bin/sh\n")
+                os.chmod(p, 0o755)
+            venv_py = root / ".venv" / "bin" / "python"
+            venv_py.parent.mkdir(parents=True)
+            venv_py.write_text("#!/bin/sh\n")
+            os.chmod(venv_py, 0o755)
+
+            q4_cfg_dir = root / "models" / "qwen4-gsq-iq3xxs" / "configs"
+            q4_cfg_dir.mkdir(parents=True)
+            (q4_cfg_dir / "config-t1.json").write_text(json.dumps({"args": [], "env": {}}))
+
+            nc_dir = root / "models" / "nc"
+            nc_dir.mkdir(parents=True)
+            (nc_dir / "NemoChonk-Nano-95B-A7B-Preview-UD-IQ2_XXS.gguf").write_bytes(b"n")
+            (nc_dir / "nc_profile.bin").write_bytes(b"p")
+
+            mu_dir = root / "models" / "mu"
+            mu_dir.mkdir(parents=True)
+            (mu_dir / "Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_S.gguf").write_bytes(b"m")
+            (mu_dir / "dflash-Muse-Glimmer-1.5-30B-Q4_K.gguf").write_bytes(b"d")
+
+            settings = strata_ui.sanitize_settings({"api_port": 9091, "nemochonk": {"spec": True}})
+            assets = strata_ui.discover_assets(root, settings)
+
+            mu_cmd, _ = strata_ui.build_launch_command("muse", root, settings, assets, runtime_cfg_dir=root)
+            self.assertIn("--draft", mu_cmd)
+            self.assertIn("--spec", mu_cmd)
+            self.assertIn("7", mu_cmd)
+            self.assertIn("9091", mu_cmd)
+
+            nc_cmd, _ = strata_ui.build_launch_command("nemochonk", root, settings, assets, runtime_cfg_dir=root)
+            self.assertIn("--arena-gb", nc_cmd)
+            self.assertIn("--spec", nc_cmd)
+            self.assertIn("--expert-profile", nc_cmd)
+
+            q4_cmd, q4_env = strata_ui.build_launch_command("qwen4-t1", root, settings, assets, runtime_cfg_dir=root)
+            self.assertIn("serve.server", q4_cmd)
+            self.assertTrue(q4_env["PYTHONPATH"].endswith("terminal"))
+            overlay = json.loads((root / "strata-ui-config-t1.json").read_text())
+            self.assertEqual(overlay["env"]["STRATA_METAL_ARENA_GB"], "12.7")
+            self.assertEqual(overlay["env"]["STRATA_METAL_ZERO_CUT"], "1")
+
+    def test_http_server_endpoints_and_static_traversal_blocked(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            ctrl = strata_ui.EngineController(strata_dir=root, api_port_override=18080)
+            srv = strata_ui.create_server("127.0.0.1", 0, ctrl)
+            port = srv.server_address[1]
+            t = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.1}, daemon=True)
+            t.start()
+            try:
+                with urllib.request.urlopen(f"http://127.0.0.1:{port}/", timeout=2) as resp:
+                    self.assertEqual(resp.status, 200)
+                    self.assertIn(b"Strata-Metal", resp.read())
+
+                with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/state", timeout=2) as resp:
+                    data = json.loads(resp.read())
+                    self.assertEqual(data["api_port"], 18080)
+                    self.assertIn("muse", data["assets"])
+
+                with urllib.request.urlopen(f"http://127.0.0.1:{port}/static/style.css", timeout=2) as resp:
+                    self.assertEqual(resp.status, 200)
+
+                with self.assertRaises(urllib.error.HTTPError) as ctx:
+                    urllib.request.urlopen(f"http://127.0.0.1:{port}/static/../strata_ui.py", timeout=2)
+                self.assertEqual(ctx.exception.code, 404)
+            finally:
+                srv.shutdown()
+                srv.server_close()
+                ctrl.shutdown()
+
+
+if __name__ == "__main__":
+    unittest.main()

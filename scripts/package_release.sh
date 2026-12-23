@@ -50,6 +50,12 @@ if [[ -d "$REPO_ROOT/bench/results" ]]; then
   cp -R "$REPO_ROOT/bench/results" "$STAGE_DIR/$PKG_NAME/bench/results"
 fi
 cp -p "$REPO_ROOT/scripts/verify_metal.sh" "$STAGE_DIR/$PKG_NAME/scripts/"
+if [[ -x "$REPO_ROOT/scripts/strata-ui" && -f "$REPO_ROOT/ui/strata_ui.py" ]]; then
+  cp -p "$REPO_ROOT/scripts/strata-ui" "$STAGE_DIR/$PKG_NAME/scripts/"
+  mkdir -p "$STAGE_DIR/$PKG_NAME/ui/static"
+  cp -p "$REPO_ROOT/ui/strata_ui.py" "$STAGE_DIR/$PKG_NAME/ui/"
+  cp -p "$REPO_ROOT/ui/static/"* "$STAGE_DIR/$PKG_NAME/ui/static/"
+fi
 
 # Ensure no stray Python caches or local junk sneak into the release archive
 find "$STAGE_DIR/$PKG_NAME" -name "__pycache__" -type d -exec rm -rf {} + 2>/dev/null || true
