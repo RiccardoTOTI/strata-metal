@@ -348,8 +348,8 @@ public:
             } else if (m.role == "tool") {
                 std::string tname = m.name;
                 if (tname.empty() && !m.tool_call_id.empty()) {
-                    for (const auto& prev : messages) {
-                        for (const auto& tc : prev.tool_calls) {
+                    for (size_t p = i; p-- > 0 && tname.empty();) {
+                        for (const auto& tc : messages[p].tool_calls) {
                             if (tc.id == m.tool_call_id) { tname = tc.name; break; }
                         }
                     }
