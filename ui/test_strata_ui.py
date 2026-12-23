@@ -12,6 +12,7 @@ import tarfile
 import tempfile
 import threading
 import unittest
+from unittest import mock
 import urllib.error
 import urllib.request
 
@@ -133,6 +134,83 @@ class StrataUiTests(unittest.TestCase):
             )
             self.assertEqual(bad_snap["stage"], "error")
             self.assertIn("SHA-256", bad_snap["error"])
+
+    def test_update_check_and_concurrent_snapshot_no_deadlock(self) -> None:
+        class _FakeResp:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def read(self):
+                return json.dumps({"tag_name": "v9.9.9-metal.1", "html_url": "https://example.invalid"}).encode("utf-8")
+
+        with tempfile.TemporaryDirectory() as td:
+            ctrl = strata_ui.EngineController(strata_dir=pathlib.Path(td), api_port_override=18081)
+            done = threading.Event()
+            errors: list[BaseException] = []
+
+            def _check_worker() -> None:
+                try:
+                    with mock.patch("urllib.request.urlopen", return_value=_FakeResp()):
+                        snap = ctrl.check_updates()
+                    self.assertTrue(snap["update"]["available"])
+                    self.assertEqual(snap["update"]["latest_tag"], "v9.9.9-metal.1")
+                except BaseException as exc:  # noqa: BLE001
+                    errors.append(exc)
+                finally:
+                    done.set()
+
+            def _snap_worker() -> None:
+                try:
+                    for _ in range(25):
+                        s = ctrl.snapshot()
+                        self.assertIn("update", s)
+                except BaseException as exc:  # noqa: BLE001
+                    errors.append(exc)
+
+            try:
+                t1 = threading.Thread(target=_check_worker)
+                t2 = threading.Thread(target=_snap_worker)
+                t1.start()
+                t2.start()
+                t1.join(timeout=3.0)
+                t2.join(timeout=3.0)
+                self.assertTrue(done.is_set(), "check_updates deadlocked!")
+                self.assertFalse(t1.is_alive(), "check_updates thread hung!")
+                self.assertFalse(t2.is_alive(), "snapshot thread hung!")
+                self.assertEqual(errors, [])
+            finally:
+                ctrl.shutdown()
+
+    def test_qwen4_launch_resolves_bundle_terminal_dir(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            data_dir = root / "data"
+            bundle_dir = root / "bundle"
+            (bundle_dir / "bin").mkdir(parents=True)
+            b_strata = bundle_dir / "bin" / "strata"
+            b_strata.write_text("#!/bin/sh\n")
+            os.chmod(b_strata, 0o755)
+            srv_py = bundle_dir / "terminal" / "serve" / "server.py"
+            srv_py.parent.mkdir(parents=True)
+            srv_py.write_text("# stub\n")
+
+            venv_py = data_dir / ".venv" / "bin" / "python"
+            venv_py.parent.mkdir(parents=True)
+            venv_py.write_text("#!/bin/sh\n")
+            os.chmod(venv_py, 0o755)
+            q4_cfg_dir = data_dir / "models" / "qwen4-gsq-iq3xxs" / "configs"
+            q4_cfg_dir.mkdir(parents=True)
+            (q4_cfg_dir / "config-t1.json").write_text(json.dumps({"args": [], "env": {}}))
+
+            settings = strata_ui.sanitize_settings({})
+            assets = strata_ui.discover_assets(data_dir, settings, bundle_dir=bundle_dir)
+            _cmd, env = strata_ui.build_launch_command(
+                "qwen4-t1", data_dir, settings, assets, runtime_cfg_dir=root, bundle_dir=bundle_dir
+            )
+            self.assertEqual(env["PYTHONPATH"], str(bundle_dir / "terminal"))
 
     def test_parse_vm_stat_and_swap(self) -> None:
         vm_out = (
