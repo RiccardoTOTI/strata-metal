@@ -13,20 +13,26 @@ from __future__ import annotations
 import argparse
 import collections
 import copy
+import ctypes
+import hashlib
 import http.server
 import json
 import os
 import pathlib
 import re
+import shutil
 import signal
+import struct
 import subprocess
 import sys
+import tarfile
+import tempfile
 import threading
 import time
 import urllib.error
 import urllib.request
 import webbrowser
-from typing import Any
+from typing import Any, Callable
 
 UI_VERSION = "0.1.0"
 DEFAULT_UI_HOST = "127.0.0.1"
@@ -286,7 +292,7 @@ def _pick_by_priority(paths: list[pathlib.Path], tokens: tuple[str, ...]) -> pat
     return paths[0]
 
 
-def _read_installed_tag(strata_dir: pathlib.Path) -> str | None:
+def _read_installed_tag(strata_dir: pathlib.Path, bundle_dir: pathlib.Path | None = None) -> str | None:
     marker = strata_dir / "bin" / ".strata-release"
     if marker.is_file():
         try:
@@ -295,6 +301,19 @@ def _read_installed_tag(strata_dir: pathlib.Path) -> str | None:
                 return val
         except OSError:
             pass
+    for base in (strata_dir, bundle_dir):
+        if base is None:
+            continue
+        ver_file = base / "VERSION.txt"
+        if ver_file.is_file():
+            try:
+                for line in ver_file.read_text(encoding="utf-8").splitlines():
+                    if line.startswith("version="):
+                        val = line.split("=", 1)[1].strip()
+                        if val:
+                            return val
+            except OSError:
+                pass
     if (strata_dir / ".git").exists():
         try:
             res = subprocess.run(
@@ -318,23 +337,54 @@ def _qwen4_models_dir(strata_dir: pathlib.Path) -> pathlib.Path:
     primary = strata_dir / "models" / "qwen4-gsq-iq3xxs"
     if primary.is_dir():
         return primary
+    desktop = pathlib.Path.home() / "Desktop" / "strata-metal" / "models" / "qwen4-gsq-iq3xxs"
+    if desktop.is_dir():
+        return desktop
     return pathlib.Path.home() / ".local" / "share" / "local-llm" / "models" / "qwen4-35b-a3b"
 
 
-def discover_assets(strata_dir: pathlib.Path, settings: dict[str, Any] | None = None) -> dict[str, Any]:
+def discover_assets(
+    strata_dir: pathlib.Path,
+    settings: dict[str, Any] | None = None,
+    bundle_dir: pathlib.Path | None = None,
+) -> dict[str, Any]:
     cfg = sanitize_settings(settings or DEFAULT_SETTINGS)
-    scan_roots = [
+    scan_roots: list[pathlib.Path] = []
+    seen_roots: set[str] = set()
+    for candidate_root in (
         strata_dir / "models",
+        pathlib.Path.home() / "Desktop" / "strata-metal" / "models",
         pathlib.Path.home() / ".local" / "share" / "local-llm" / "models",
-    ]
+    ):
+        key = str(candidate_root)
+        if key not in seen_roots:
+            seen_roots.add(key)
+            scan_roots.append(candidate_root)
 
-    strata_bin = _newest_executable([strata_dir / "bin" / "strata", strata_dir / "build-q4-metal" / "strata"])
-    nc_bin = _newest_executable([strata_dir / "bin" / "strata-nemochonk", strata_dir / "build-q4-metal" / "strata-nemochonk"])
-    muse_bin = _newest_executable([strata_dir / "bin" / "strata-muse", strata_dir / "build-q4-metal" / "strata-muse"])
-    vision_bin = _newest_executable([strata_dir / "bin" / "strata-vision", strata_dir / "build-vision" / "bin" / "strata-vision"])
+    def _resolve_bin(name: str, extra_rel: tuple[str, ...] = ()) -> pathlib.Path | None:
+        local_cands = [strata_dir / "bin" / name] + [strata_dir / r for r in extra_rel]
+        found = _newest_executable(local_cands)
+        if found is not None:
+            return found
+        if bundle_dir is not None:
+            return _newest_executable([bundle_dir / "bin" / name])
+        return None
+
+    strata_bin = _resolve_bin("strata", ("build-q4-metal/strata",))
+    nc_bin = _resolve_bin("strata-nemochonk", ("build-q4-metal/strata-nemochonk",))
+    muse_bin = _resolve_bin("strata-muse", ("build-q4-metal/strata-muse",))
+    vision_bin = _resolve_bin("strata-vision", ("build-vision/bin/strata-vision",))
 
     venv_py = strata_dir / ".venv" / "bin" / "python"
+    if not (_non_empty_file(venv_py) and os.access(venv_py, os.X_OK)):
+        desktop_py = pathlib.Path.home() / "Desktop" / "strata-metal" / ".venv" / "bin" / "python"
+        if _non_empty_file(desktop_py) and os.access(desktop_py, os.X_OK):
+            venv_py = desktop_py
     q4_dir = strata_dir / "models" / "qwen4-gsq-iq3xxs"
+    if not q4_dir.is_dir():
+        alt_q4 = pathlib.Path.home() / "Desktop" / "strata-metal" / "models" / "qwen4-gsq-iq3xxs"
+        if alt_q4.is_dir():
+            q4_dir = alt_q4
     q4_cfg_t1 = q4_dir / "configs" / "config-t1.json"
     q4_cfg_t3 = q4_dir / "configs" / "config-t3.json"
     mmproj_candidates = _scan_ggufs([q4_dir, _qwen4_models_dir(strata_dir)], lambda n: n.startswith("mmproj"))
@@ -388,7 +438,7 @@ def discover_assets(strata_dir: pathlib.Path, settings: dict[str, Any] | None = 
     muse_ready = bool(muse_bin and muse_model_or_none(muse_model))
 
     return {
-        "installed_tag": _read_installed_tag(strata_dir),
+        "installed_tag": _read_installed_tag(strata_dir, bundle_dir=bundle_dir),
         "qwen4-t1": {
             "id": "qwen4-t1",
             "label": "Qwen4-35B T=1",
@@ -531,8 +581,38 @@ def sample_system_memory(total_bytes: int) -> dict[str, int | float]:
     }
 
 
-def parse_ps_tree_rss(ps_output: str, root_pid: int) -> int:
-    """Sum RSS bytes for `root_pid` and all descendants from `ps -axo pid=,ppid=,rss=`."""
+_RUSAGE_INFO_V4 = 4
+_RUSAGE_INFO_V4_SIZE = 296
+_RUSAGE_RESIDENT_OFFSET = 64
+_RUSAGE_PHYS_FOOTPRINT_OFFSET = 72
+_LIBSYSTEM = None
+if sys.platform == "darwin":
+    try:
+        _lib = ctypes.CDLL("/usr/lib/libSystem.B.dylib")
+        _lib.proc_pid_rusage.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_void_p]
+        _lib.proc_pid_rusage.restype = ctypes.c_int
+        _LIBSYSTEM = _lib
+    except OSError:
+        _LIBSYSTEM = None
+
+
+def _pid_phys_footprint(pid: int) -> int | None:
+    """Return max(ri_resident_size, ri_phys_footprint) via macOS `proc_pid_rusage`."""
+    if _LIBSYSTEM is None or pid <= 0:
+        return None
+    buf = ctypes.create_string_buffer(_RUSAGE_INFO_V4_SIZE)
+    try:
+        rc = _LIBSYSTEM.proc_pid_rusage(pid, _RUSAGE_INFO_V4, ctypes.byref(buf))
+    except OSError:
+        return None
+    if rc != 0:
+        return None
+    resident, footprint = struct.unpack_from("<QQ", buf.raw, _RUSAGE_RESIDENT_OFFSET)
+    return int(max(resident, footprint))
+
+
+def parse_ps_tree_pids(ps_output: str, root_pid: int) -> dict[int, int]:
+    """Return `{pid: rss_bytes}` for `root_pid` and all descendants from `ps -axo pid=,ppid=,rss=`."""
     children: dict[int, list[int]] = collections.defaultdict(list)
     rss_kb: dict[int, int] = {}
     for line in ps_output.splitlines():
@@ -549,21 +629,25 @@ def parse_ps_tree_rss(ps_output: str, root_pid: int) -> int:
         children[ppid].append(pid)
 
     if root_pid not in rss_kb:
-        return 0
-    total_kb = 0
+        return {}
+    result: dict[int, int] = {}
     stack = [root_pid]
-    seen: set[int] = set()
     while stack:
         cur = stack.pop()
-        if cur in seen:
+        if cur in result:
             continue
-        seen.add(cur)
-        total_kb += rss_kb.get(cur, 0)
+        result[cur] = rss_kb.get(cur, 0) * 1024
         stack.extend(children.get(cur, ()))
-    return total_kb * 1024
+    return result
 
 
-def sample_process_tree_rss(root_pid: int | None) -> int:
+def parse_ps_tree_rss(ps_output: str, root_pid: int) -> int:
+    """Sum RSS bytes for `root_pid` and all descendants from `ps -axo pid=,ppid=,rss=`."""
+    return sum(parse_ps_tree_pids(ps_output, root_pid).values())
+
+
+def sample_process_tree_memory(root_pid: int | None) -> int:
+    """Sum real process memory (Metal `ri_phys_footprint` on macOS, RSS fallback) for a tree."""
     if not root_pid or root_pid <= 0:
         return 0
     try:
@@ -576,9 +660,20 @@ def sample_process_tree_rss(root_pid: int | None) -> int:
         )
         if res.returncode != 0:
             return 0
-        return parse_ps_tree_rss(res.stdout, root_pid)
+        tree = parse_ps_tree_pids(res.stdout, root_pid)
+        if not tree:
+            return 0
+        total = 0
+        for pid, rss_bytes in tree.items():
+            fp = _pid_phys_footprint(pid)
+            total += fp if fp is not None else rss_bytes
+        return total
     except (OSError, subprocess.SubprocessError):
         return 0
+
+
+def sample_process_tree_rss(root_pid: int | None) -> int:
+    return sample_process_tree_memory(root_pid)
 
 
 def find_listening_pid(port: int) -> int | None:
@@ -1055,18 +1150,315 @@ class DownloadManager:
                 self._state["completed_at"] = time.time() if error is None else None
 
 
+def _numeric_version_parts(tag: str) -> list[int]:
+    return [int(x) for x in re.findall(r"\d+", tag or "")]
+
+
+def compare_release_tags(a: str | None, b: str | None) -> int:
+    """Compare release tags like `v0.3.20-metal.1` vs `v0.3.13-metal.1` (-1/0/1)."""
+    sa = (a or "").strip()
+    sb = (b or "").strip()
+    if sa == sb:
+        return 0
+    pa = _numeric_version_parts(sa)
+    pb = _numeric_version_parts(sb)
+    if not pa and not pb:
+        return -1 if sa < sb else 1
+    n = max(len(pa), len(pb))
+    for i in range(n):
+        va = pa[i] if i < len(pa) else 0
+        vb = pb[i] if i < len(pb) else 0
+        if va != vb:
+            return -1 if va < vb else 1
+    if sa < sb:
+        return -1
+    return 1 if sa > sb else 0
+
+
+def verify_file_sha256(path: pathlib.Path, expected_hex: str) -> bool:
+    expected = expected_hex.strip().split()[0].lower() if expected_hex else ""
+    if not re.fullmatch(r"[0-9a-f]{64}", expected):
+        return False
+    digest = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest().lower() == expected
+
+
+def safe_extract_tar(tar_path: pathlib.Path, dest_dir: pathlib.Path) -> None:
+    """Safely extract a gzip tarball into `dest_dir`, rejecting traversal or absolute paths."""
+    dest_resolved = dest_dir.resolve()
+    with tarfile.open(tar_path, mode="r:gz") as tf:
+        members = tf.getmembers()
+        for member in members:
+            mpath = pathlib.PurePosixPath(member.name)
+            if mpath.is_absolute() or ".." in mpath.parts:
+                raise RuntimeError(f"Refusing unsafe archive path: {member.name}")
+            if member.issym() or member.islnk():
+                raise RuntimeError(f"Refusing unexpected link in release archive: {member.name}")
+            target = (dest_resolved / member.name).resolve()
+            if target != dest_resolved and dest_resolved not in target.parents:
+                raise RuntimeError(f"Archive path escapes destination: {member.name}")
+        tf.extractall(dest_resolved, members=members)
+
+
+def _replace_dir_clean(src: pathlib.Path, dst: pathlib.Path) -> None:
+    if dst.exists():
+        shutil.rmtree(dst)
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copytree(src, dst, symlinks=False)
+
+
+class UpdateManager:
+    """Checks GitHub Releases and applies SHA-256 verified in-place engine updates."""
+
+    def __init__(self, strata_dir: pathlib.Path, repo_slug: str | None = None) -> None:
+        self.strata_dir = strata_dir
+        self.repo_slug = (repo_slug or os.environ.get("STRATA_METAL_REPO") or "RiccardoTOTI/strata-metal").strip()
+        self._lock = threading.Lock()
+        self._state: dict[str, Any] = {
+            "checking": False,
+            "updating": False,
+            "stage": "idle",  # idle | checking | downloading | verifying | installing | done | error
+            "available": False,
+            "installed_tag": None,
+            "latest_tag": None,
+            "html_url": None,
+            "published_at": None,
+            "downloaded_bytes": 0,
+            "expected_bytes": 0,
+            "error": None,
+            "restart_required": False,
+            "checked_at": None,
+            "tar_url_override": None,
+            "sha_url_override": None,
+        }
+
+    def snapshot(self) -> dict[str, Any]:
+        with self._lock:
+            out = dict(self._state)
+            out.pop("tar_url_override", None)
+            out.pop("sha_url_override", None)
+            return out
+
+    def _fetch_latest_via_redirect(self) -> tuple[str, str]:
+        url = f"https://github.com/{self.repo_slug}/releases/latest"
+        req = urllib.request.Request(url, method="HEAD", headers={"User-Agent": "Strata-Metal-UI"})
+        with urllib.request.urlopen(req, timeout=8) as resp:
+            final_url = resp.geturl()
+        m = re.search(r"/releases/tag/([^/?#]+)", final_url)
+        if not m:
+            raise RuntimeError(f"Could not determine latest release tag from {final_url}")
+        return m.group(1), final_url
+
+    def check(self, installed_tag: str | None) -> dict[str, Any]:
+        with self._lock:
+            if self._state["checking"] or self._state["updating"]:
+                return self.snapshot()
+            self._state["checking"] = True
+            self._state["stage"] = "checking"
+            self._state["error"] = None
+            self._state["installed_tag"] = installed_tag
+
+        latest_tag: str | None = None
+        html_url: str | None = None
+        published_at: str | None = None
+        error: str | None = None
+        try:
+            api_url = f"https://api.github.com/repos/{self.repo_slug}/releases/latest"
+            req = urllib.request.Request(
+                api_url,
+                headers={"Accept": "application/vnd.github+json", "User-Agent": "Strata-Metal-UI"},
+            )
+            try:
+                with urllib.request.urlopen(req, timeout=8) as resp:
+                    data = json.loads(resp.read().decode("utf-8"))
+                latest_tag = str(data.get("tag_name", "")).strip() or None
+                html_url = str(data.get("html_url", "")).strip() or None
+                published_at = str(data.get("published_at", "")).strip() or None
+            except Exception:
+                latest_tag, html_url = self._fetch_latest_via_redirect()
+        except Exception as exc:  # noqa: BLE001
+            error = f"Update check failed: {exc}"
+
+        available = bool(
+            error is None
+            and latest_tag
+            and (not installed_tag or compare_release_tags(latest_tag, installed_tag) > 0)
+        )
+        with self._lock:
+            self._state["checking"] = False
+            self._state["stage"] = "error" if error else "idle"
+            self._state["error"] = error
+            self._state["installed_tag"] = installed_tag
+            if latest_tag:
+                self._state["latest_tag"] = latest_tag
+                self._state["html_url"] = html_url
+                self._state["published_at"] = published_at
+            self._state["available"] = available
+            self._state["checked_at"] = time.time()
+            return self.snapshot()
+
+    def apply(
+        self,
+        installed_tag: str | None,
+        stop_engine_fn: Callable[[], None],
+        on_updated_fn: Callable[[], None],
+        target_tag: str | None = None,
+        tar_url: str | None = None,
+        sha_url: str | None = None,
+        background: bool = True,
+    ) -> dict[str, Any]:
+        with self._lock:
+            if self._state["updating"]:
+                raise RuntimeError("An engine update is already in progress")
+            tag = (target_tag or self._state.get("latest_tag") or "").strip()
+            if not tag:
+                raise ValueError("No release tag available — check for updates first")
+            self._state["updating"] = True
+            self._state["stage"] = "downloading"
+            self._state["error"] = None
+            self._state["installed_tag"] = installed_tag
+            self._state["latest_tag"] = tag
+            self._state["downloaded_bytes"] = 0
+            self._state["expected_bytes"] = 0
+            self._state["restart_required"] = False
+
+        if background:
+            threading.Thread(
+                target=self._run_apply,
+                args=(tag, tar_url, sha_url, stop_engine_fn, on_updated_fn),
+                daemon=True,
+            ).start()
+            return self.snapshot()
+        self._run_apply(tag, tar_url, sha_url, stop_engine_fn, on_updated_fn)
+        return self.snapshot()
+
+    def _download_file(self, url: str, dest: pathlib.Path, track_progress: bool = False) -> None:
+        req = urllib.request.Request(url, headers={"User-Agent": "Strata-Metal-UI"})
+        with urllib.request.urlopen(req, timeout=60) as resp:
+            expected = 0
+            cl = resp.headers.get("Content-Length")
+            if cl and cl.isdigit():
+                expected = int(cl)
+            if track_progress:
+                with self._lock:
+                    self._state["expected_bytes"] = expected
+            done = 0
+            with dest.open("wb") as fh:
+                while True:
+                    chunk = resp.read(256 * 1024)
+                    if not chunk:
+                        break
+                    fh.write(chunk)
+                    done += len(chunk)
+                    if track_progress:
+                        with self._lock:
+                            self._state["downloaded_bytes"] = done
+
+    def _run_apply(
+        self,
+        tag: str,
+        tar_url: str | None,
+        sha_url: str | None,
+        stop_engine_fn: Callable[[], None],
+        on_updated_fn: Callable[[], None],
+    ) -> None:
+        pkg = f"strata-metal-{tag}-macos-arm64-metal4"
+        base = f"https://github.com/{self.repo_slug}/releases/download/{tag}"
+        eff_tar_url = tar_url or f"{base}/{pkg}.tar.gz"
+        eff_sha_url = sha_url or f"{base}/{pkg}.sha256"
+        error: str | None = None
+
+        try:
+            with tempfile.TemporaryDirectory(prefix="strata-update-") as td:
+                tmp_dir = pathlib.Path(td)
+                tar_path = tmp_dir / f"{pkg}.tar.gz"
+                sha_path = tmp_dir / f"{pkg}.sha256"
+
+                self._download_file(eff_sha_url, sha_path, track_progress=False)
+                self._download_file(eff_tar_url, tar_path, track_progress=True)
+
+                with self._lock:
+                    self._state["stage"] = "verifying"
+                expected_sha = sha_path.read_text(encoding="utf-8").strip()
+                if not verify_file_sha256(tar_path, expected_sha):
+                    raise RuntimeError("SHA-256 verification failed for downloaded archive")
+
+                extract_dir = tmp_dir / "extract"
+                extract_dir.mkdir(parents=True, exist_ok=True)
+                safe_extract_tar(tar_path, extract_dir)
+
+                pkg_root = extract_dir / pkg
+                if not pkg_root.is_dir():
+                    subdirs = [p for p in extract_dir.iterdir() if p.is_dir()]
+                    if len(subdirs) != 1:
+                        raise RuntimeError(f"Unexpected release archive layout for {tag}")
+                    pkg_root = subdirs[0]
+
+                if not (pkg_root / "bin").is_dir():
+                    raise RuntimeError("Release archive is missing bin/")
+
+                with self._lock:
+                    self._state["stage"] = "installing"
+                stop_engine_fn()
+                self.strata_dir.mkdir(parents=True, exist_ok=True)
+
+                for folder in ("bin", "scripts", "ui", "presets"):
+                    src = pkg_root / folder
+                    if src.is_dir():
+                        _replace_dir_clean(src, self.strata_dir / folder)
+
+                # Ensure executables keep +x permissions
+                for bin_dir in (self.strata_dir / "bin", self.strata_dir / "scripts"):
+                    if bin_dir.is_dir():
+                        for entry in bin_dir.iterdir():
+                            if entry.is_file() and entry.suffix not in (".metal", ".h", ".txt", ".json"):
+                                try:
+                                    entry.chmod(entry.stat().st_mode | 0o111)
+                                except OSError:
+                                    pass
+
+                ver_src = pkg_root / "VERSION.txt"
+                if ver_src.is_file():
+                    shutil.copy2(ver_src, self.strata_dir / "VERSION.txt")
+                (self.strata_dir / "bin" / ".strata-release").write_text(f"{tag}\n", encoding="utf-8")
+
+            on_updated_fn()
+            with self._lock:
+                self._state["installed_tag"] = tag
+                self._state["available"] = False
+                self._state["stage"] = "done"
+                self._state["restart_required"] = True
+                self._state["updating"] = False
+                self._state["error"] = None
+        except Exception as exc:  # noqa: BLE001
+            error = str(exc)
+            with self._lock:
+                self._state["stage"] = "error"
+                self._state["error"] = error
+                self._state["updating"] = False
+
+
 class EngineController:
     """Supervises one active Strata-Metal engine process and samples telemetry."""
 
-    def __init__(self, strata_dir: pathlib.Path, api_port_override: int | None = None) -> None:
+    def __init__(
+        self,
+        strata_dir: pathlib.Path,
+        api_port_override: int | None = None,
+        bundle_dir: pathlib.Path | None = None,
+    ) -> None:
         self.strata_dir = strata_dir
+        self.bundle_dir = bundle_dir.resolve() if bundle_dir is not None else None
         self._lock = threading.RLock()
         self._stop_event = threading.Event()
 
         settings, had_file = load_settings()
         if api_port_override is not None and 1024 <= api_port_override <= 65535:
             settings["api_port"] = api_port_override
-        self.assets = discover_assets(strata_dir, settings)
+        self.assets = discover_assets(strata_dir, settings, bundle_dir=self.bundle_dir)
         if not had_file:
             if self.assets["muse"]["ready"]:
                 settings["selected_engine"] = "muse"
@@ -1077,6 +1469,7 @@ class EngineController:
         self.settings = settings
         self.total_memory_bytes = _get_total_memory_bytes()
         self.downloads = DownloadManager(strata_dir)
+        self.updater = UpdateManager(strata_dir)
 
         self._proc: subprocess.Popen[str] | None = None
         self._active_engine: str | None = None
@@ -1094,6 +1487,31 @@ class EngineController:
         self._sampler = threading.Thread(target=self._sample_loop, daemon=True)
         self._sampler.start()
 
+        if os.environ.get("STRATA_UI_NO_UPDATE_CHECK") != "1":
+            threading.Timer(2.0, self._startup_update_check).start()
+
+    def _startup_update_check(self) -> None:
+        if not self._stop_event.is_set():
+            self.check_updates()
+
+    def check_updates(self) -> dict[str, Any]:
+        with self._lock:
+            tag = self.assets.get("installed_tag")
+        self.updater.check(tag)
+        return self.snapshot()
+
+    def apply_update(self, target_tag: str | None = None) -> dict[str, Any]:
+        with self._lock:
+            tag = self.assets.get("installed_tag")
+        self.updater.apply(
+            installed_tag=tag,
+            stop_engine_fn=lambda: self.stop(stop_external=True),
+            on_updated_fn=self.refresh_assets,
+            target_tag=target_tag,
+            background=True,
+        )
+        return self.snapshot()
+
     def shutdown(self) -> None:
         self._stop_event.set()
         self.downloads.cancel()
@@ -1101,7 +1519,7 @@ class EngineController:
 
     def refresh_assets(self) -> None:
         with self._lock:
-            self.assets = discover_assets(self.strata_dir, self.settings)
+            self.assets = discover_assets(self.strata_dir, self.settings, bundle_dir=self.bundle_dir)
             self._last_asset_refresh = time.monotonic()
 
     def _append_log(self, line: str) -> None:
@@ -1140,7 +1558,7 @@ class EngineController:
             merged = deep_merge(self.settings, patch)
             self.settings = sanitize_settings(merged)
             save_settings(self.settings)
-            self.assets = discover_assets(self.strata_dir, self.settings)
+            self.assets = discover_assets(self.strata_dir, self.settings, bundle_dir=self.bundle_dir)
             was_managed = self._proc is not None and self._proc.poll() is None
             target = self.settings["selected_engine"]
         if restart and was_managed:
@@ -1157,7 +1575,7 @@ class EngineController:
                 raise ValueError(f"Unknown engine: {target}")
             self.settings["selected_engine"] = target
             save_settings(self.settings)
-            self.assets = discover_assets(self.strata_dir, self.settings)
+            self.assets = discover_assets(self.strata_dir, self.settings, bundle_dir=self.bundle_dir)
 
             if self._proc is not None and self._proc.poll() is None:
                 if self._active_engine == target:
@@ -1280,7 +1698,7 @@ class EngineController:
             ext_pid = find_listening_pid(api_port)
 
         pid_for_rss = cur_pid if managed_alive else ext_pid
-        model_bytes = sample_process_tree_rss(pid_for_rss)
+        model_bytes = sample_process_tree_memory(pid_for_rss)
         sys_mem = sample_system_memory(self.total_memory_bytes)
         now = time.time()
 
@@ -1314,7 +1732,7 @@ class EngineController:
                 }
             )
             if time.monotonic() - self._last_asset_refresh >= 15.0:
-                self.assets = discover_assets(self.strata_dir, self.settings)
+                self.assets = discover_assets(self.strata_dir, self.settings, bundle_dir=self.bundle_dir)
                 self._last_asset_refresh = time.monotonic()
 
     def _sample_loop(self) -> None:
@@ -1335,6 +1753,7 @@ class EngineController:
             return {
                 "ui_version": UI_VERSION,
                 "strata_dir": str(self.strata_dir),
+                "bundle_dir": str(self.bundle_dir) if self.bundle_dir else None,
                 "state": self._state,
                 "active_engine": self._active_engine,
                 "api_port": api_port,
@@ -1348,6 +1767,7 @@ class EngineController:
                 "model_bytes": self._model_bytes,
                 "history": list(self._history),
                 "download": self.downloads.snapshot(),
+                "update": self.updater.snapshot(),
             }
 
 
@@ -1491,6 +1911,18 @@ def _make_handler(controller: EngineController):
                 self._send_json(200, controller.snapshot())
                 return
 
+            if path == "/api/update/check":
+                self._send_json(200, controller.check_updates())
+                return
+
+            if path == "/api/update/apply":
+                try:
+                    snap = controller.apply_update(body.get("tag"))
+                    self._send_json(200, snap)
+                except (ValueError, RuntimeError) as exc:
+                    self._send_json(400, {"error": str(exc)})
+                return
+
             if path == "/api/chat":
                 self._proxy_chat(body)
                 return
@@ -1576,12 +2008,14 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--ui-host", default=DEFAULT_UI_HOST, help="UI bind host (default: 127.0.0.1)")
     parser.add_argument("--ui-port", type=int, default=DEFAULT_UI_PORT, help="UI bind port (default: 8090)")
     parser.add_argument("--api-port", type=int, default=None, help="Engine API port override (default: saved or 8080)")
-    parser.add_argument("--strata-dir", default=None, help="Path to Strata-Metal binaries/models directory")
+    parser.add_argument("--strata-dir", default=None, help="Path to Strata-Metal writable data/models directory")
+    parser.add_argument("--bundle-dir", default=None, help="Optional read-only app bundle resources directory")
     parser.add_argument("--no-open", action="store_true", help="Do not open the browser automatically")
     args = parser.parse_args(argv)
 
     strata_dir = resolve_strata_dir(args.strata_dir)
-    controller = EngineController(strata_dir=strata_dir, api_port_override=args.api_port)
+    bundle_dir = pathlib.Path(args.bundle_dir).expanduser().resolve() if args.bundle_dir else None
+    controller = EngineController(strata_dir=strata_dir, api_port_override=args.api_port, bundle_dir=bundle_dir)
     server = create_server(args.ui_host, args.ui_port, controller)
     url = f"http://{args.ui_host}:{args.ui_port}/"
     print(f"Strata-Metal UI listening on {url} (strata_dir={strata_dir})", flush=True)

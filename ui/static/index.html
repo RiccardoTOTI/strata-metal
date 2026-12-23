@@ -15,6 +15,7 @@
       <span id="installed-tag" class="brand-tag" hidden></span>
     </div>
     <div class="top-right">
+      <button id="update-pill" class="update-pill" hidden>Update available</button>
       <button id="endpoint-btn" class="endpoint-pill" title="Copy API base URL">http://127.0.0.1:8080/v1</button>
       <span id="status-pill" class="status-pill stopped">
         <span class="dot"></span>
@@ -97,7 +98,7 @@
           <h2>Unified Memory (GB · last 2 min)</h2>
           <div class="legend">
             <span class="legend-item"><span class="swatch copper"></span>System</span>
-            <span class="legend-item"><span class="swatch accent"></span>Model RSS</span>
+            <span class="legend-item"><span class="swatch accent"></span>Model</span>
           </div>
         </div>
         <svg id="chart-mem" class="chart-svg" viewBox="0 0 600 150" preserveAspectRatio="none"></svg>
@@ -144,6 +145,22 @@
       </div>
 
       <div id="tab-models" class="tab-body" hidden>
+        <div id="update-card" class="update-card">
+          <div class="update-row">
+            <div>
+              <strong>Engine Release</strong>
+              <span id="update-meta" class="asset-path" style="margin-left:8px;">Installed: —</span>
+            </div>
+            <div style="display:flex;gap:8px;align-items:center;">
+              <button id="update-check-btn" class="sm">Check updates</button>
+              <button id="update-apply-btn" class="sm primary" hidden>Update</button>
+            </div>
+          </div>
+          <div id="update-status" class="update-status" hidden></div>
+          <div id="update-bar-wrap" class="progress-track" hidden>
+            <div id="update-bar" class="progress-fill"></div>
+          </div>
+        </div>
         <div id="download-box" class="download-box" hidden>
           <div class="download-row">
             <span id="download-label">Downloading…</span>

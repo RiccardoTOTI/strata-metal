@@ -16,7 +16,7 @@
   <a href="https://github.com/RiccardoTOTI/strata-metal/releases"><img alt="Downloads" src="https://img.shields.io/github/downloads/RiccardoTOTI/strata-metal/total?label=downloads&color=4c1" /></a>
   <img alt="Apple Silicon arm64" src="https://img.shields.io/badge/Apple_Silicon-arm64-111111?logo=apple&logoColor=white" />
   <img alt="macOS 26+ Metal 4" src="https://img.shields.io/badge/macOS-26%2B_%C2%B7_Metal_4-0071E3?logo=apple&logoColor=white" />
-  <a href="#built-in-web-ui"><img alt="Built-in Web UI" src="https://img.shields.io/badge/web_UI-strata--ui-38BDF8" /></a>
+  <a href="#desktop-app-dmg--built-in-web-ui"><img alt="Built-in Web UI" src="https://img.shields.io/badge/macOS_DMG_%26_Web_UI-strata--ui-38BDF8" /></a>
 </p>
 
 <p align="center">
@@ -31,7 +31,7 @@
 
 ## At a Glance
 
-Three standalone Metal 4 binaries inside one release — optimized to run large MoE and hybrid models locally on **Apple Silicon (`arm64`)**, **macOS 26+ (Metal 4)**, **24 GB+ Unified Memory**. Prefer a GUI? Launch the built-in **[Web UI](#built-in-web-ui)** (`./scripts/strata-ui`).
+Three standalone Metal 4 binaries inside one release — optimized to run large MoE and hybrid models locally on **Apple Silicon (`arm64`)**, **macOS 26+ (Metal 4)**, **24 GB+ Unified Memory**. Prefer a GUI? Download the **`Strata-Metal.app` `.dmg`** or launch the built-in **[Web UI](#desktop-app-dmg--built-in-web-ui)** (`./scripts/strata-ui`).
 
 | Model | Binary | Max Context | Decode (M4 Pro 24 GB) | Prefill | RAM Footprint |
 |:---|:---|:---:|:---|:---|:---:|
@@ -43,23 +43,26 @@ Three standalone Metal 4 binaries inside one release — optimized to run large 
 
 ---
 
-## Built-in Web UI
+## Desktop App (`.dmg`) & Built-in Web UI
 
 <p align="center">
   <img src="docs/images/strata-metal-ui.png" alt="Strata-Metal Web UI showing live Muse-Glimmer 30B telemetry, DFlash acceptance, throughput, and unified memory charts" width="100%" />
 </p>
 
-Launch the minimal, zero-dependency local web console (Python 3 stdlib only, dark & light themes):
+Every release publishes a native macOS `.dmg` installer (`Strata-Metal-<version>-macos-arm64.dmg`) wrapping the same zero-dependency console inside a lightweight `WKWebView` window (models and updates live safely in `~/Library/Application Support/Strata-Metal/`, and existing GGUFs in `~/Desktop/strata-metal/models` are auto-detected).
 
-```bash
-./scripts/strata-ui --strata-dir <path_to_strata_metal>   # opens http://127.0.0.1:8090/
-```
-
-*(Pass `--ui-port <PORT>` to change the dashboard port, or omit `--strata-dir` when running inside an extracted release folder.)*
+- **Desktop App (`.dmg`):** download the `.dmg` from **[Releases](https://github.com/RiccardoTOTI/strata-metal/releases/latest)**, drag **`Strata-Metal.app`** to **Applications**, and (since GitHub releases are ad-hoc signed) clear quarantine once:
+  ```bash
+  xattr -cr /Applications/Strata-Metal.app
+  ```
+- **Browser / CLI mode:** launch directly from a checkout or extracted tarball (Python 3 stdlib only):
+  ```bash
+  ./scripts/strata-ui --strata-dir <path_to_strata_metal>   # opens http://127.0.0.1:8090/
+  ```
 
 - **One-click engine switching:** start, stop, and configure `Qwen4-35B` (`T=1` / `T=3`), `NemoChonk-Nano-95B`, and `Muse-Glimmer-1.5-30B` (options persist in `~/.config/strata-metal/ui.json`).
-- **Real-time SSE telemetry:** live decode/prefill `tok/s`, DFlash acceptance & `tok/step`, KV context usage, rolling 2-minute throughput and macOS Unified Memory / swap charts.
-- **Built-in tooling:** streaming **Quick Test** prompt box (with collapsible reasoning), live **Logs**, and **Models & Binaries** status with resumable curated downloads (**ISTA-DASLab → Unsloth**).
+- **Real-time SSE telemetry:** live decode/prefill `tok/s`, DFlash acceptance & `tok/step`, KV context usage, rolling 2-minute throughput, real macOS Metal physical memory footprint (`proc_pid_rusage`), and swap charts.
+- **Built-in updater & tooling:** one-click **Check / Update Engine** (SHA-256 verified, preserves `models/` and `.venv/`), streaming **Quick Test** chat (with collapsible reasoning), live **Logs**, and resumable curated downloads (**ISTA-DASLab → Unsloth**).
 
 ---
 

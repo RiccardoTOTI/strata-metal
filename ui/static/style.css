@@ -215,6 +215,43 @@ button.sm {
   color: var(--accent-text);
 }
 
+.update-pill {
+  font-size: 12px;
+  font-weight: 600;
+  padding: 5px 11px;
+  border-radius: 999px;
+  background: var(--copper-tint);
+  color: var(--copper-text);
+  border: 1px solid rgba(249, 115, 22, .38);
+}
+.update-pill:hover:not(:disabled) {
+  border-color: var(--copper);
+}
+
+.update-card {
+  margin-bottom: 12px;
+  padding: 12px 14px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--bg);
+}
+.update-card.has-update {
+  border-color: rgba(249, 115, 22, .45);
+  background: var(--copper-tint);
+}
+.update-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.update-status {
+  margin-top: 6px;
+  font-size: 12px;
+  color: var(--ink-soft);
+}
+
 .status-pill {
   display: inline-flex;
   align-items: center;
