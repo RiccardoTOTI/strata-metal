@@ -697,6 +697,32 @@ int main() {
         else { std::printf("  [FAIL] %-40s content=%s\n", "atem_tool_call_in_user_channel", p.content.c_str()); ++g_fail; }
     }
 
+    // 16. Repeated tool_call_id resolves to nearest preceding assistant call (preserves prefix cache)
+    {
+        muse::MuseBpe bpe;
+        std::vector<muse::ChatMsg> msgs1 = {
+            {"user", "find files", "", "", "", {}},
+            {"assistant", "", "", "", "", {{"call_1", "glob", "{\"pattern\":\"*.cpp\"}"}}},
+            {"tool", "a.cpp", "", "call_1", "", {}},
+        };
+        std::vector<muse::ChatMsg> msgs2 = msgs1;
+        msgs2.push_back({"assistant", "", "", "", "", {{"call_1", "read", "{\"path\":\"a.cpp\"}"}}});
+        msgs2.push_back({"tool", "int main(){}", "", "call_1", "", {}});
+
+        const std::string t1 = bpe.format_chat_text(msgs1, {}, "high", false);
+        const std::string t2 = bpe.format_chat_text(msgs2, {}, "high", false);
+        const bool has_glob = (t2.find("<|start|>tool glob<|message|><tool_output name=\"glob\">\na.cpp\n</tool_output>") != std::string::npos);
+        const bool has_read = (t2.find("<|start|>tool read<|message|><tool_output name=\"read\">\nint main(){}\n</tool_output>") != std::string::npos);
+        const bool prefix_ok = (t2.size() > t1.size() && t2.compare(0, t1.size(), t1) == 0);
+        if (has_glob && has_read && prefix_ok) {
+            std::printf("  [PASS] %-40s ok\n", "atem_tool_name_lookup_nearest_preceding"); ++g_pass;
+        } else {
+            std::printf("  [FAIL] %-40s glob=%d read=%d prefix=%d\n",
+                        "atem_tool_name_lookup_nearest_preceding", has_glob, has_read, prefix_ok);
+            ++g_fail;
+        }
+    }
+
     std::printf("\nmuse_parity: %d PASSED, %d FAILED\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
 }
