@@ -18,8 +18,9 @@ log "2/5 Running C++ Metal unit & parity tests"
 "$BUILD_DIR/runtime_hello"
 "$BUILD_DIR/cvec_parity"
 
-log "3/5 Running Python HTTP & loop-control unit tests"
+log "3/5 Running Python HTTP, loop-control, and unified UI unit tests"
 PYTHONPATH="$REPO_ROOT/terminal" "$VENV_PY" -m unittest serve.test_loop_controls -v
+(cd "$REPO_ROOT" && python3 -m unittest ui/test_strata_ui.py -v)
 
 log "4/5 Checking preset shell syntax & --dry-run paths"
 bash -n "$REPO_ROOT/presets/qwen4-gsq-iq3xxs-metal/setup.sh"
@@ -30,8 +31,8 @@ bash -n "$REPO_ROOT/presets/qwen4-looped-metal/run.sh"
 "$REPO_ROOT/presets/qwen4-gsq-iq3xxs-metal/setup.sh" --dry-run --skip-build --skip-vision-build --uncensored --loop-cd-omega 0.15 --gdn-ckpt-f16 >/dev/null
 "$REPO_ROOT/presets/qwen4-looped-metal/setup.sh" --dry-run --skip-build >/dev/null
 
-log "5/5 Checking Metal/preset hygiene (no hardcoded local home paths)"
-if git -C "$REPO_ROOT" grep -n "/Users/" -- engine/metal/ presets/ scripts/ ':(exclude)scripts/verify_metal.sh' README.md THIRD_PARTY_NOTICES.md 2>/dev/null; then
+log "5/5 Checking Metal/preset/UI hygiene (no hardcoded local home paths)"
+if git -C "$REPO_ROOT" grep -n "/Users/" -- engine/metal/ presets/ scripts/ ui/ macos/ ':(exclude)scripts/verify_metal.sh' README.md THIRD_PARTY_NOTICES.md 2>/dev/null; then
   echo "ERROR: found hardcoded /Users/ path in Metal/preset files!" >&2
   exit 1
 fi

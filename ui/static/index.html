@@ -107,31 +107,82 @@
 
     <section class="panel">
       <div class="tabs" role="tablist">
-        <button class="tab" role="tab" data-tab="chat" aria-selected="true">Quick Test</button>
+        <button class="tab" role="tab" data-tab="chat" aria-selected="true">Chat</button>
+        <button class="tab" role="tab" data-tab="requests" aria-selected="false">Requests <span id="req-count-badge" class="tab-badge" hidden>0</span></button>
         <button class="tab" role="tab" data-tab="logs" aria-selected="false">Logs</button>
         <button class="tab" role="tab" data-tab="models" aria-selected="false">Models &amp; Binaries</button>
       </div>
 
       <div id="tab-chat" class="tab-body">
+        <div class="chat-header">
+          <button id="sys-prompt-toggle" type="button" class="sm">System prompt</button>
+          <button id="chat-new-btn" type="button" class="sm">New chat</button>
+        </div>
+        <div id="sys-prompt-wrap" class="sys-prompt-wrap" hidden>
+          <textarea id="chat-system-prompt" rows="2" placeholder="Optional system prompt applied to every turn…"></textarea>
+        </div>
+        <div id="chat-thread" class="chat-thread">
+          <div class="chat-empty">Start a conversation below — supports Markdown, code copy, thinking controls, and images (Qwen4 Vision).</div>
+        </div>
         <form id="chat-form" class="chat-form">
-          <textarea id="chat-prompt" placeholder="Ask a quick prompt to test latency and throughput…"></textarea>
+          <div id="chat-attachments" class="chat-attachments" hidden></div>
+          <textarea id="chat-prompt" placeholder="Message… (Enter to send, Shift+Enter for newline)"></textarea>
           <div class="chat-controls">
             <div class="chat-controls-left">
-              <label for="chat-max-tokens">Max tokens</label>
-              <input id="chat-max-tokens" type="number" min="1" max="8192" value="256">
+              <label for="chat-max-tokens">Max</label>
+              <input id="chat-max-tokens" type="number" min="1" max="16384" value="512">
+              <label for="chat-temp">Temp</label>
+              <select id="chat-temp">
+                <option value="auto">Default</option>
+                <option value="0.0">0.0</option>
+                <option value="0.6">0.6</option>
+                <option value="0.8">0.8</option>
+                <option value="1.0">1.0</option>
+              </select>
+              <label for="chat-thinking">Thinking</label>
+              <select id="chat-thinking">
+                <option value="auto">Default</option>
+                <option value="off">Off</option>
+                <option value="low">Low</option>
+                <option value="medium">Medium</option>
+                <option value="high">High</option>
+                <option value="xhigh">XHigh</option>
+              </select>
+              <input id="chat-image-input" type="file" accept="image/png,image/jpeg,image/webp" hidden>
+              <button id="chat-image-btn" type="button" class="sm" title="Attach image (Qwen4 Vision)">+ Image</button>
             </div>
             <div style="display:flex;gap:8px;">
-              <button id="chat-stop" type="button" class="sm" hidden>Stop</button>
+              <button id="chat-stop" type="button" class="sm danger" hidden>Stop</button>
               <button id="chat-send" type="submit" class="primary">Send</button>
             </div>
           </div>
         </form>
-        <details id="chat-reasoning-wrap" class="chat-reasoning" hidden>
-          <summary>Reasoning</summary>
-          <pre id="chat-reasoning"></pre>
-        </details>
-        <div id="chat-output" class="chat-output" hidden></div>
-        <div id="chat-timings" class="chat-timings" hidden></div>
+      </div>
+
+      <div id="tab-requests" class="tab-body" hidden>
+        <div class="log-toolbar">
+          <span class="asset-path">Recent API &amp; Chat requests (newest first)</span>
+          <button id="req-clear-btn" class="sm">Clear</button>
+        </div>
+        <div class="req-table-wrap">
+          <table class="req-table">
+            <thead>
+              <tr>
+                <th>Time</th>
+                <th>Engine</th>
+                <th>Prompt / Cached</th>
+                <th>Output</th>
+                <th>TTFT</th>
+                <th>Prefill</th>
+                <th>Decode</th>
+                <th>Finish</th>
+              </tr>
+            </thead>
+            <tbody id="req-tbody">
+              <tr><td colspan="8" class="req-empty">No requests recorded yet.</td></tr>
+            </tbody>
+          </table>
+        </div>
       </div>
 
       <div id="tab-logs" class="tab-body" hidden>

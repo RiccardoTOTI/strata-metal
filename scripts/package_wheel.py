@@ -4,7 +4,7 @@
 Bundles:
   - strata_metal/__init__.py, strata_metal/__main__.py
   - strata_metal/bin/strata (+ optional strata-vision) and relocatable metal/ MSL sources
-  - serve/ runtime package (server.py, server_parts/, chat_template.jinja, web/)
+  - serve/ runtime package (server.py, server_parts/, chat_template.jinja)
   - strata_control/ runtime package
   - strata_tokenizer.py (from terminal/tools/strata_tokenizer.py)
 
@@ -54,9 +54,6 @@ def _should_skip_serve(rel: Path) -> bool:
         return True
     if rel.suffix == ".pyc":
         return True
-    # Only include Python files, chat_template.jinja, and web UI assets
-    if "web" in parts:
-        return False
     return rel.suffix not in (".py", ".jinja")
 
 

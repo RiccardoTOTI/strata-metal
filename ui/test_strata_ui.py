@@ -222,6 +222,79 @@ class StrataUiTests(unittest.TestCase):
             )
             self.assertEqual(env["PYTHONPATH"], str(bundle_dir / "terminal"))
 
+    def test_parse_muse_req_log_line(self) -> None:
+        line = "strata-muse: req #12 stream=1 prompt=157 (cached=100) gen=160 tools=0 finish=length effort=xhigh pref=79.2t/s dec=29.4t/s"
+        rec = strata_ui.parse_muse_req_log_line(line, ts=1000.0)
+        self.assertIsNotNone(rec)
+        self.assertEqual(rec["id"], "muse-12")
+        self.assertEqual(rec["prompt_tokens"], 157)
+        self.assertEqual(rec["cached_tokens"], 100)
+        self.assertEqual(rec["output_tokens"], 160)
+        self.assertEqual(rec["prefill_tok_s"], 79.2)
+        self.assertEqual(rec["decode_tok_s"], 29.4)
+        self.assertEqual(rec["finish"], "length")
+
+        aborted = "strata-muse: req #13 stream=1 prompt=50 (cached=0) gen=5 aborted=1 effort=high pref=40.0t/s dec=20.0t/s"
+        rec2 = strata_ui.parse_muse_req_log_line(aborted, ts=1001.0)
+        self.assertIsNotNone(rec2)
+        self.assertEqual(rec2["finish"], "aborted")
+        self.assertIsNone(strata_ui.parse_muse_req_log_line("unrelated log line"))
+
+    def test_build_chat_payload_multiturn_controls_and_image(self) -> None:
+        payload = strata_ui.build_chat_payload(
+            {
+                "system_prompt": "Be concise.",
+                "messages": [
+                    {"role": "user", "content": [{"type": "text", "text": "Look"}, {"type": "image_url", "image_url": {"url": "data:image/png;base64,AA=="}}]},
+                    {"role": "assistant", "content": "Seen."},
+                    {"role": "user", "content": "Explain."},
+                ],
+                "max_tokens": 1024,
+                "temperature": 0.0,
+                "thinking": "off",
+            }
+        )
+        self.assertEqual(payload["messages"][0], {"role": "system", "content": "Be concise."})
+        self.assertEqual(len(payload["messages"]), 4)
+        self.assertEqual(payload["max_tokens"], 1024)
+        self.assertEqual(payload["temperature"], 0.0)
+        self.assertFalse(payload["enable_thinking"])
+        self.assertEqual(payload["reasoning_effort"], "none")
+
+        payload2 = strata_ui.build_chat_payload({"prompt": "hi", "temperature": None, "thinking": "high"})
+        self.assertNotIn("temperature", payload2)
+        self.assertTrue(payload2["enable_thinking"])
+        self.assertEqual(payload2["reasoning_effort"], "high")
+
+    def test_requests_merge_and_clear_endpoint(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            ctrl = strata_ui.EngineController(strata_dir=pathlib.Path(td), api_port_override=18082)
+            try:
+                ctrl._merge_qwen4_requests(
+                    {
+                        "requests": [
+                            {
+                                "id": "r1",
+                                "prompt_total": 1200,
+                                "prompt_read": 200,
+                                "prompt_ms": 1000.0,
+                                "output_tokens": 80,
+                                "decode_tok_s": 130.5,
+                                "cached_tokens": 1000,
+                            }
+                        ]
+                    }
+                )
+                snap = ctrl.snapshot()
+                self.assertEqual(len(snap["requests"]), 1)
+                self.assertEqual(snap["requests"][0]["id"], "qwen4-r1")
+                self.assertEqual(snap["requests"][0]["prefill_tok_s"], 200.0)
+
+                cleared = ctrl.clear_requests()
+                self.assertEqual(cleared["requests"], [])
+            finally:
+                ctrl.shutdown()
+
     def test_parse_vm_stat_and_swap(self) -> None:
         vm_out = (
             "Mach Virtual Memory Statistics: (page size of 16384 bytes)\n"
