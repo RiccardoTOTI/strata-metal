@@ -675,7 +675,11 @@
       const ttft = r.ttft_s != null ? `${r.ttft_s.toFixed(2)}s` : "—";
       const pref = r.prefill_tok_s > 0 ? `${r.prefill_tok_s.toFixed(1)} t/s` : "—";
       const dec = r.decode_tok_s > 0 ? `${r.decode_tok_s.toFixed(1)} t/s` : "—";
-      const fin = `${esc(r.finish || "stop")} · ${esc(r.source || "api")}`;
+      const finishMap = { stop: "ok", length: "max_tokens", tool_calls: "tools", aborted: "aborted" };
+      const srcMap = { ui: "chat", engine: "api" };
+      const finishLabel = finishMap[r.finish] || (r.finish || "ok");
+      const srcLabel = srcMap[r.source] || (r.source || "api");
+      const fin = `${esc(finishLabel)} (${esc(srcLabel)})`;
       return `<tr>
         <td>${esc(ts)}</td>
         <td>${esc(r.engine || "—")}</td>

@@ -1638,9 +1638,38 @@ class EngineController:
 
     def record_request(self, rec: dict[str, Any]) -> None:
         rid = str(rec.get("id") or "")
+        src = str(rec.get("source") or "")
+        pt = _int(rec.get("prompt_tokens", 0))
+        ot = _int(rec.get("output_tokens", 0))
+        ts = _num(rec.get("ts", 0.0))
         with self._lock:
             if rid and rid in self._request_ids:
                 return
+            # Cross-source deduplication between UI `/api/chat` and engine `/metrics`/logs
+            if src in ("ui", "engine") and (pt > 0 or ot > 0):
+                for existing in reversed(self._requests):
+                    if _num(existing.get("ts", 0.0)) < ts - 5.0:
+                        break
+                    if abs(_num(existing.get("ts", 0.0)) - ts) > 5.0:
+                        continue
+                    if _int(existing.get("prompt_tokens", 0)) != pt or _int(existing.get("output_tokens", 0)) != ot:
+                        continue
+                    ex_src = str(existing.get("source") or "")
+                    if src == "engine" and ex_src == "ui":
+                        if rid:
+                            self._request_ids.add(rid)
+                        return
+                    if src == "ui" and ex_src == "engine":
+                        # Upgrade the earlier engine row in-place while keeping its id in _request_ids
+                        # so subsequent /metrics polls never re-insert it as a duplicate.
+                        for key in ("cached_tokens", "prefill_tok_s", "decode_tok_s"):
+                            if not rec.get(key) and existing.get(key):
+                                rec[key] = existing[key]
+                        existing.clear()
+                        existing.update(rec)
+                        if rid:
+                            self._request_ids.add(rid)
+                        return
             if len(self._requests) >= MAX_REQUEST_RECORDS:
                 evicted = self._requests.popleft()
                 evicted_id = str(evicted.get("id") or "")
