@@ -295,6 +295,64 @@ class StrataUiTests(unittest.TestCase):
             finally:
                 ctrl.shutdown()
 
+    def test_requests_deduplicates_ui_and_engine_both_orders(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            ctrl = strata_ui.EngineController(strata_dir=pathlib.Path(td), api_port_override=18083)
+            try:
+                # Order 1: UI arrives first, engine poll arrives 1s later
+                ctrl.record_request({
+                    "id": "ui-1", "ts": 100.0, "engine": "qwen4-t1", "source": "ui",
+                    "prompt_tokens": 63, "cached_tokens": 19, "output_tokens": 364,
+                    "ttft_s": 0.35, "prefill_tok_s": 141.2, "decode_tok_s": 70.2, "finish": "stop",
+                })
+                ctrl.record_request({
+                    "id": "qwen4-101", "ts": 101.0, "engine": "qwen4", "source": "engine",
+                    "prompt_tokens": 63, "cached_tokens": 0, "output_tokens": 364,
+                    "ttft_s": None, "prefill_tok_s": 141.2, "decode_tok_s": 70.2, "finish": "stop",
+                })
+                ctrl.record_request({
+                    "id": "qwen4-101", "ts": 102.0, "engine": "qwen4", "source": "engine",
+                    "prompt_tokens": 63, "cached_tokens": 0, "output_tokens": 364,
+                    "ttft_s": None, "prefill_tok_s": 141.2, "decode_tok_s": 70.2, "finish": "stop",
+                })
+                reqs = ctrl.snapshot()["requests"]
+                self.assertEqual(len(reqs), 1)
+                self.assertEqual(reqs[0]["source"], "ui")
+                self.assertEqual(reqs[0]["cached_tokens"], 19)
+                self.assertEqual(reqs[0]["ttft_s"], 0.35)
+
+                # Order 2: engine log arrives first, UI completes 0.5s later
+                ctrl.record_request({
+                    "id": "muse-5", "ts": 200.0, "engine": "muse", "source": "engine",
+                    "prompt_tokens": 50, "cached_tokens": 32, "output_tokens": 80,
+                    "ttft_s": None, "prefill_tok_s": 120.0, "decode_tok_s": 42.0, "finish": "stop",
+                })
+                ctrl.record_request({
+                    "id": "ui-2", "ts": 200.5, "engine": "muse", "source": "ui",
+                    "prompt_tokens": 50, "cached_tokens": 0, "output_tokens": 80,
+                    "ttft_s": 0.41, "prefill_tok_s": 0.0, "decode_tok_s": 0.0, "finish": "stop",
+                })
+                ctrl.record_request({
+                    "id": "muse-5", "ts": 201.0, "engine": "muse", "source": "engine",
+                    "prompt_tokens": 50, "cached_tokens": 32, "output_tokens": 80,
+                    "ttft_s": None, "prefill_tok_s": 120.0, "decode_tok_s": 42.0, "finish": "stop",
+                })
+                # Distinct external engine request (>5s later) must still be recorded
+                ctrl.record_request({
+                    "id": "muse-6", "ts": 210.0, "engine": "muse", "source": "engine",
+                    "prompt_tokens": 50, "cached_tokens": 32, "output_tokens": 80,
+                    "ttft_s": None, "prefill_tok_s": 118.0, "decode_tok_s": 41.0, "finish": "stop",
+                })
+                reqs = ctrl.snapshot()["requests"]
+                self.assertEqual(len(reqs), 3)
+                by_id = {r["id"]: r for r in reqs}
+                self.assertEqual(by_id["ui-2"]["ttft_s"], 0.41)
+                self.assertEqual(by_id["ui-2"]["cached_tokens"], 32)
+                self.assertEqual(by_id["ui-2"]["decode_tok_s"], 42.0)
+                self.assertEqual(by_id["muse-6"]["source"], "engine")
+            finally:
+                ctrl.shutdown()
+
     def test_parse_vm_stat_and_swap(self) -> None:
         vm_out = (
             "Mach Virtual Memory Statistics: (page size of 16384 bytes)\n"
