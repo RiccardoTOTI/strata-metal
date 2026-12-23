@@ -129,6 +129,11 @@ jobs:
           VER: ${{ steps.ver.outputs.version }}
         run: python3 scripts/package_wheel.py --version "$VER" --build-dir build-q4-metal --vision-bin build-vision/bin/strata-vision --out-dir dist
 
+      - name: Package macOS arm64 DMG desktop app
+        env:
+          VER: ${{ steps.ver.outputs.version }}
+        run: ./scripts/package_dmg.sh "$VER"
+
       - name: Upload workflow artifact
         uses: actions/upload-artifact@v4
         with:
@@ -136,6 +141,8 @@ jobs:
           path: |
             dist/strata-metal-${{ steps.ver.outputs.version }}-macos-arm64-metal4.tar.gz
             dist/strata-metal-${{ steps.ver.outputs.version }}-macos-arm64-metal4.sha256
+            dist/Strata-Metal-${{ steps.ver.outputs.version }}-macos-arm64.dmg
+            dist/Strata-Metal-${{ steps.ver.outputs.version }}-macos-arm64.dmg.sha256
             dist/strata_metal-*.whl
             dist/strata_metal-*.whl.sha256
 
@@ -149,27 +156,36 @@ jobs:
         run: |
           TAR="dist/strata-metal-${VER}-macos-arm64-metal4.tar.gz"
           SHA="dist/strata-metal-${VER}-macos-arm64-metal4.sha256"
+          DMG="dist/Strata-Metal-${VER}-macos-arm64.dmg"
+          DMG_SHA="dist/Strata-Metal-${VER}-macos-arm64.dmg.sha256"
           WHL=(dist/strata_metal-*.whl)
           WHL_SHA=(dist/strata_metal-*.whl.sha256)
           CHECKSUM="$(awk '{print $1}' "$SHA")"
+          DMG_CHECKSUM="$(awk '{print $1}' "$DMG_SHA")"
           NOTES_FILE="$(mktemp)"
           {
-            printf 'Standalone prebuilt **Strata-Metal (`q4_lite`)** binary for **Apple Silicon (`arm64`, macOS 26+ Metal 4)** — includes `bin/strata`, `bin/strata-nemochonk` (standalone NemoChonk-Nano-95B engine), `bin/strata-muse` (standalone Muse-Glimmer-1.5-30B + DFlash-2 engine), relocatable `bin/metal/` MSL kernels & quant header, presets, and benchmarks.\n\n'
-            printf '### Quick Install (Zero Build)\n'
+            printf 'Standalone prebuilt **Strata-Metal (`q4_lite`)** desktop app (`.dmg`), tarball, and wheel for **Apple Silicon (`arm64`, macOS 26+ Metal 4)** — includes `bin/strata`, `bin/strata-nemochonk`, `bin/strata-muse`, relocatable `bin/metal/` MSL kernels & quant header, built-in **Web UI (`strata-ui`)** with SHA-256 verified **Check / Update Engine**, presets, and benchmarks.\n\n'
+            printf '### macOS Desktop App (`.dmg`)\n'
+            printf 'Download `Strata-Metal-%s-macos-arm64.dmg`, drag **Strata-Metal.app** into **Applications**, and (since GitHub releases are ad-hoc signed) clear quarantine once:\n' "$VER"
+            printf '```bash\n'
+            printf 'xattr -cr /Applications/Strata-Metal.app\n'
+            printf '```\n'
+            printf '**DMG SHA-256:** `%s`\n\n' "$DMG_CHECKSUM"
+            printf '### Quick Install (CLI / Tarball)\n'
             printf '```bash\n'
             printf 'curl -fL "https://github.com/%s/releases/download/%s/strata-metal-%s-macos-arm64-metal4.tar.gz" -o strata-metal.tar.gz\n' "$REPO" "$VER" "$VER"
             printf 'tar -xzf strata-metal.tar.gz\n'
             printf 'cd "strata-metal-%s-macos-arm64-metal4"\n' "$VER"
-            printf 'BUILD_DIR="$PWD/bin" ./presets/qwen4-gsq-iq3xxs-metal/setup.sh --skip-build --skip-vision-build\n'
+            printf './scripts/strata-ui\n'
             printf '```\n\n'
-            printf '**SHA-256:** `%s`\n' "$CHECKSUM"
+            printf '**Tarball SHA-256:** `%s`\n' "$CHECKSUM"
           } > "$NOTES_FILE"
 
           if gh release view "$VER" >/dev/null 2>&1; then
-            gh release upload "$VER" "$TAR" "$SHA" "${WHL[@]}" "${WHL_SHA[@]}" --clobber
+            gh release upload "$VER" "$TAR" "$SHA" "$DMG" "$DMG_SHA" "${WHL[@]}" "${WHL_SHA[@]}" --clobber
           else
             FLAGS=(--title "Strata-Metal ${VER}" --notes-file "$NOTES_FILE" --generate-notes)
             if [[ "$IS_PRE" == "true" ]]; then FLAGS+=(--prerelease); fi
             if [[ "$IS_DRAFT" == "true" ]]; then FLAGS+=(--draft); fi
-            gh release create "$VER" "$TAR" "$SHA" "${WHL[@]}" "${WHL_SHA[@]}" "${FLAGS[@]}"
+            gh release create "$VER" "$TAR" "$SHA" "$DMG" "$DMG_SHA" "${WHL[@]}" "${WHL_SHA[@]}" "${FLAGS[@]}"
           fi

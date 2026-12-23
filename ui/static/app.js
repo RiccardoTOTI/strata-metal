@@ -46,19 +46,25 @@
     } catch { /* ignore */ }
   });
 
+  function switchTab(name) {
+    activeTab = name;
+    document.querySelectorAll(".tab").forEach((b) => {
+      b.setAttribute("aria-selected", String(b.dataset.tab === name));
+    });
+    ["chat", "logs", "models"].forEach((tabName) => {
+      $("tab-" + tabName).hidden = tabName !== activeTab;
+    });
+    if (activeTab === "logs") fetchLogs();
+    if (activeTab === "models" && latestState) renderAssets(latestState);
+  }
+
   // Tabs
   document.querySelectorAll(".tab").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      activeTab = btn.dataset.tab;
-      document.querySelectorAll(".tab").forEach((b) => {
-        b.setAttribute("aria-selected", String(b === btn));
-      });
-      ["chat", "logs", "models"].forEach((name) => {
-        $("tab-" + name).hidden = name !== activeTab;
-      });
-      if (activeTab === "logs") fetchLogs();
-    });
+    btn.addEventListener("click", () => switchTab(btn.dataset.tab));
   });
+
+  // Topbar update pill jumps straight to Models & Binaries
+  $("update-pill").addEventListener("click", () => switchTab("models"));
 
   // Options drawer toggle
   $("options-toggle").addEventListener("click", () => {
@@ -365,7 +371,73 @@
     svg.innerHTML = parts.join("");
   }
 
+  function renderUpdate(state) {
+    const up = state.update || {};
+    const pill = $("update-pill");
+    if (up.available && up.latest_tag) {
+      pill.textContent = `Update ${up.latest_tag}`;
+      pill.hidden = false;
+    } else if (up.updating) {
+      pill.textContent = `Updating…`;
+      pill.hidden = false;
+    } else {
+      pill.hidden = true;
+    }
+
+    const card = $("update-card");
+    card.className = "update-card" + (up.available ? " has-update" : "");
+    const installed = state.assets.installed_tag || up.installed_tag || "unknown";
+    let meta = `Installed: ${installed}`;
+    if (up.latest_tag) meta += ` · Latest: ${up.latest_tag}`;
+    $("update-meta").textContent = meta;
+
+    const checkBtn = $("update-check-btn");
+    const applyBtn = $("update-apply-btn");
+    checkBtn.disabled = Boolean(up.checking || up.updating);
+    checkBtn.textContent = up.checking ? "Checking…" : "Check updates";
+
+    if ((up.available || up.stage === "error") && up.latest_tag && !up.updating) {
+      applyBtn.textContent = `Update to ${up.latest_tag}`;
+      applyBtn.hidden = false;
+      applyBtn.disabled = false;
+    } else {
+      applyBtn.hidden = true;
+    }
+
+    const statusEl = $("update-status");
+    const barWrap = $("update-bar-wrap");
+    const bar = $("update-bar");
+    if (up.updating) {
+      const pct = up.expected_bytes > 0 ? Math.min(100, Math.round((up.downloaded_bytes / up.expected_bytes) * 100)) : 0;
+      const stageLabels = {
+        downloading: `Downloading ${up.latest_tag}… ${fmtGB(up.downloaded_bytes)} / ${fmtGB(up.expected_bytes)} (${pct}%)`,
+        verifying: "Verifying SHA-256 checksum…",
+        installing: "Installing engine binaries and UI assets (models untouched)…",
+      };
+      statusEl.textContent = stageLabels[up.stage] || "Updating…";
+      statusEl.hidden = false;
+      barWrap.hidden = false;
+      bar.style.width = up.stage === "downloading" ? `${pct}%` : "100%";
+    } else if (up.restart_required) {
+      statusEl.textContent = `Updated to ${up.latest_tag}. SHA-256 verified. Restart Strata-Metal to load the new UI assets.`;
+      statusEl.hidden = false;
+      barWrap.hidden = true;
+    } else if (up.error) {
+      statusEl.textContent = up.error;
+      statusEl.hidden = false;
+      barWrap.hidden = true;
+    } else if (up.checked_at && !up.available && up.latest_tag) {
+      statusEl.textContent = `Up to date (${installed}).`;
+      statusEl.hidden = false;
+      barWrap.hidden = true;
+    } else {
+      statusEl.hidden = true;
+      barWrap.hidden = true;
+    }
+  }
+
   function renderAssets(state) {
+    renderUpdate(state);
     $("strata-dir-label").textContent = state.strata_dir;
     const dl = state.download;
     if (dl && dl.active) {
@@ -518,6 +590,7 @@
       { color: "var(--accent)", values: hist.map((h) => (h.model_bytes || 0) / (1024 ** 3)) },
     ], Math.max(4, totalGB), 0.85);
 
+    renderUpdate(state);
     if (activeTab === "models") renderAssets(state);
     $("updated-label").textContent = `Updated ${new Date().toLocaleTimeString()}`;
   }
@@ -536,6 +609,32 @@
 
   $("log-copy").addEventListener("click", async () => {
     try { await navigator.clipboard.writeText($("log-box").textContent); } catch { /* ignore */ }
+  });
+
+  // Update actions
+  $("update-check-btn").addEventListener("click", async () => {
+    $("update-check-btn").disabled = true;
+    try {
+      showError("");
+      const snap = await postJson("/api/update/check");
+      render(snap);
+      renderAssets(snap);
+    } catch (err) {
+      showError(err.message);
+    } finally {
+      $("update-check-btn").disabled = false;
+    }
+  });
+  $("update-apply-btn").addEventListener("click", async () => {
+    $("update-apply-btn").disabled = true;
+    try {
+      showError("");
+      const snap = await postJson("/api/update/apply", { tag: latestState?.update?.latest_tag });
+      render(snap);
+      renderAssets(snap);
+    } catch (err) {
+      showError(err.message);
+    }
   });
 
   // Assets actions

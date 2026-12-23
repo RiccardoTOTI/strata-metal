@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import hashlib
+import io
 import json
 import os
 import pathlib
 import sys
+import tarfile
 import tempfile
 import threading
 import unittest
@@ -20,6 +23,117 @@ import strata_ui  # noqa: E402
 
 
 class StrataUiTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._prev_no_update = os.environ.get("STRATA_UI_NO_UPDATE_CHECK")
+        os.environ["STRATA_UI_NO_UPDATE_CHECK"] = "1"
+
+    def tearDown(self) -> None:
+        if self._prev_no_update is None:
+            os.environ.pop("STRATA_UI_NO_UPDATE_CHECK", None)
+        else:
+            os.environ["STRATA_UI_NO_UPDATE_CHECK"] = self._prev_no_update
+
+    def test_compare_release_tags(self) -> None:
+        self.assertEqual(strata_ui.compare_release_tags("v0.3.20-metal.1", "v0.3.13-metal.1"), 1)
+        self.assertEqual(strata_ui.compare_release_tags("v0.3.13-metal.1", "v0.3.20-metal.1"), -1)
+        self.assertEqual(strata_ui.compare_release_tags("v0.3.20-metal.1", "v0.3.20-metal.1"), 0)
+        self.assertEqual(strata_ui.compare_release_tags("v0.3.10-metal.2", "v0.3.10-metal.1"), 1)
+
+    def test_sample_process_tree_memory_current_pid(self) -> None:
+        self.assertGreater(strata_ui.sample_process_tree_memory(os.getpid()), 0)
+
+    def test_discover_assets_bundle_fallback_and_override(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            data_dir = root / "data"
+            bundle_dir = root / "bundle"
+            (bundle_dir / "bin").mkdir(parents=True)
+            bundled_muse = bundle_dir / "bin" / "strata-muse"
+            bundled_muse.write_text("#!/bin/sh\n")
+            os.chmod(bundled_muse, 0o755)
+            (bundle_dir / "VERSION.txt").write_text("version=v0.3.20-metal.1\n")
+
+            assets = strata_ui.discover_assets(data_dir, bundle_dir=bundle_dir)
+            self.assertEqual(assets["installed_tag"], "v0.3.20-metal.1")
+            self.assertEqual(pathlib.Path(assets["muse"]["binary"]["path"]), bundled_muse)
+
+            # Once updated into writable data_dir/bin, data_dir overrides bundle_dir
+            (data_dir / "bin").mkdir(parents=True)
+            updated_muse = data_dir / "bin" / "strata-muse"
+            updated_muse.write_text("#!/bin/sh\n")
+            os.chmod(updated_muse, 0o755)
+            (data_dir / "bin" / ".strata-release").write_text("v0.3.21-metal.1\n")
+
+            assets2 = strata_ui.discover_assets(data_dir, bundle_dir=bundle_dir)
+            self.assertEqual(assets2["installed_tag"], "v0.3.21-metal.1")
+            self.assertEqual(pathlib.Path(assets2["muse"]["binary"]["path"]), updated_muse)
+
+    def test_update_apply_preserves_models_and_verifies_sha256(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            data_dir = root / "data"
+            (data_dir / "models").mkdir(parents=True)
+            (data_dir / ".venv").mkdir(parents=True)
+            keep_model = data_dir / "models" / "keep.gguf"
+            keep_venv = data_dir / ".venv" / "keep"
+            keep_model.write_bytes(b"MODEL_DATA")
+            keep_venv.write_bytes(b"VENV_DATA")
+
+            tag = "v0.3.99-metal.1"
+            pkg = f"strata-metal-{tag}-macos-arm64-metal4"
+            tar_path = root / f"{pkg}.tar.gz"
+            with tarfile.open(tar_path, "w:gz") as tf:
+                for rel, content, mode in (
+                    (f"{pkg}/bin/strata-muse", b"#!/bin/sh\necho new\n", 0o755),
+                    (f"{pkg}/ui/strata_ui.py", b"# updated\n", 0o644),
+                    (f"{pkg}/VERSION.txt", f"version={tag}\n".encode("utf-8"), 0o644),
+                ):
+                    info = tarfile.TarInfo(rel)
+                    info.size = len(content)
+                    info.mode = mode
+                    tf.addfile(info, io.BytesIO(content))
+
+            good_sha = hashlib.sha256(tar_path.read_bytes()).hexdigest()
+            sha_path = root / f"{pkg}.sha256"
+            sha_path.write_text(f"{good_sha}  {pkg}.tar.gz\n", encoding="utf-8")
+
+            stopped = []
+            updated = []
+            mgr = strata_ui.UpdateManager(data_dir)
+            snap = mgr.apply(
+                installed_tag="v0.3.20-metal.1",
+                stop_engine_fn=lambda: stopped.append(True),
+                on_updated_fn=lambda: updated.append(True),
+                target_tag=tag,
+                tar_url=tar_path.as_uri(),
+                sha_url=sha_path.as_uri(),
+                background=False,
+            )
+            self.assertEqual(snap["stage"], "done")
+            self.assertTrue(snap["restart_required"])
+            self.assertEqual(stopped, [True])
+            self.assertEqual(updated, [True])
+            self.assertEqual(keep_model.read_bytes(), b"MODEL_DATA")
+            self.assertEqual(keep_venv.read_bytes(), b"VENV_DATA")
+            self.assertEqual((data_dir / "bin" / ".strata-release").read_text().strip(), tag)
+            self.assertTrue((data_dir / "bin" / "strata-muse").is_file())
+            self.assertTrue((data_dir / "ui" / "strata_ui.py").is_file())
+
+            # Bad checksum must be rejected cleanly
+            bad_sha_path = root / "bad.sha256"
+            bad_sha_path.write_text(f"{'0' * 64}  {pkg}.tar.gz\n", encoding="utf-8")
+            bad_snap = mgr.apply(
+                installed_tag=tag,
+                stop_engine_fn=lambda: None,
+                on_updated_fn=lambda: None,
+                target_tag="v0.4.0-metal.1",
+                tar_url=tar_path.as_uri(),
+                sha_url=bad_sha_path.as_uri(),
+                background=False,
+            )
+            self.assertEqual(bad_snap["stage"], "error")
+            self.assertIn("SHA-256", bad_snap["error"])
+
     def test_parse_vm_stat_and_swap(self) -> None:
         vm_out = (
             "Mach Virtual Memory Statistics: (page size of 16384 bytes)\n"
