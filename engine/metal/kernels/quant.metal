@@ -556,6 +556,25 @@ template <> inline float deq<T_IQ1_M>(device const uchar* b, int ui, thread floa
     return dl;
 }
 
+// IQ1_S: 256 = 8 sub-blocks of 32 (16 units of 16); 50-byte block: d (fp16), qs[32], qh[8] (u16).
+template <> inline float deq<T_IQ1_S>(device const uchar* b, int ui, thread float* q, threadgroup const uint*) {
+    const int ib = ui >> 1, h = ui & 1;
+    const float d = rdh(b);
+    const uint qh = uint(b[34 + 2 * ib]) | (uint(b[35 + 2 * ib]) << 8);
+    const float dl = d * float(2u * ((qh >> 12) & 7u) + 1u);
+    const float delta = (qh & 0x8000u) ? -0.125f : 0.125f;
+    const int l0 = 2 * h;
+    const int qb = 2 + 4 * ib + l0;
+    const ulong g0 = iq1s_grid[uint(b[qb])     | (((qh >> (3 * l0))       & 7u) << 8)];
+    const ulong g1 = iq1s_grid[uint(b[qb + 1]) | (((qh >> (3 * (l0 + 1))) & 7u) << 8)];
+    for (int j = 0; j < 8; ++j) {
+        const uint b0 = uint((g0 >> (8 * j)) & 0xffu), b1 = uint((g1 >> (8 * j)) & 0xffu);
+        q[j]     = float(int(b0) - ((b0 & 0x80u) ? 256 : 0)) + delta;
+        q[8 + j] = float(int(b1) - ((b1 & 0x80u) ? 256 : 0)) + delta;
+    }
+    return dl;
+}
+
 // IQ3_S: qs[64] low 8 bits of 9-bit indices, qh[8], signs[32], scales[4] (nibble per 32).
 template <> inline float deq<T_IQ3_S>(device const uchar* b, int ui, thread float* q, threadgroup const uint* tab) {
     const int ib = ui >> 1, h = ui & 1;

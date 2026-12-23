@@ -33,7 +33,7 @@ Three standalone Metal 4 binaries inside one release — optimized to run large 
 |:---|:---|:---:|:---|:---|:---:|
 | **`Qwen4-35B-A3B`** (`GSQ-RCO-IQ3_XXS`) | `bin/strata` | `512K` | **`135–163 tok/s`** *(lossless, `0` cuts)* | `~400 tok/s` *(M2 Pro 32 GB)* | `14.5–16.5 GB` |
 | **`NemoChonk-Nano-95B-A7B`** (`UD-IQ2_XXS`) | `bin/strata-nemochonk` | `128K` | **`27.3 tok/s`** *(0K)* · **`22–23 tok/s`** *(128K)* | **`284.8 tok/s`** *(@ 128K, SSD streaming)* | `~10.2 GB` |
-| **`Muse-Glimmer-1.5-30B`** (`UD-IQ3_M + DFlash-2`) | `bin/strata-muse` | `128K` | **`36.5 tok/s`** *(0K, `--spec 7`)* · **`25.1 tok/s`** *(4K)* · **`20.2 tok/s`** *(32K)* | **`120.7–122.8 tok/s`** *(4K)* · **`111.0 tok/s`** *(32K)* | `~1.7 GB` dirty + `~13.8 GB` mmap |
+| **`Muse-Glimmer-1.5-30B`** (`GSQ-RCO-IQ3_S + DFlash-2`) | `bin/strata-muse` | `128K` | **`43.1 tok/s`** *(0K, `--spec 7`)* · **`26.0 tok/s`** *(4K)* · **`20.2 tok/s`** *(32K)* | **`119.1 tok/s`** *(4K)* · **`111.0 tok/s`** *(32K)* | `~1.7 GB` dirty + `~14.3 GB` mmap |
 
 > Verified on **Apple M4 Pro 24 GB (`273 GB/s`)** and **Apple M2 Pro 32 GB (`200 GB/s`)**.
 
@@ -91,8 +91,9 @@ MODEL=<model_dir>/NemoChonk-Nano-95B-A7B-Preview-UD-IQ2_XXS.gguf
 ### 4. Run `Muse-Glimmer-1.5-30B` (`128K` Context + DFlash-2)
 
 ```bash
-MODEL=<model_dir>/Muse-Glimmer-1.5-30B-UD-IQ3_M.gguf
-DRAFT=<model_dir>/dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf
+# Recommended: ISTA-DASLab GSQ-RCO-IQ3_S (13.44 GB) + Dec-23 DFlash-2 Q4_K (1.88 GB, 13 BF16 conditioning tensors)
+MODEL=<model_dir>/Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_S.gguf
+DRAFT=<model_dir>/dflash-Muse-Glimmer-1.5-30B-Q4_K.gguf
 
 # Start OpenAI-compatible HTTP/SSE server (Meta sampling defaults: temp=1.0, top_p=0.95, top_k=64; --spec 7 default)
 ./bin/strata-muse \
@@ -321,6 +322,21 @@ Same-day measurements on **Apple M4 Pro 24 GB (`273 GB/s`, macOS 27.2.1)** with 
 > - **Live `pi` agentic harness (`Muse-Glimmer-1.5-30B-Metal`, default `--spec 7`):** Q&A (`--thinking high`, `391`, `21 s`), `read` tool call with numeric `offset=1, limit=20` (`44.5 tok/s` T1, `37.8 tok/s` T2, **`1,248/1,248` cache hit**), and parallel `bash`+`read` in `--mode json` (`41.0 tok/s`, `isError=False` on both, **`1,548/1,548` cache hit**).
 > - **Note on Turn 2 `recall` at `effort=high`:** with `max_tokens=1024`, the model can spend the full budget inside `to=self` reasoning (also observed on `llama.cpp` at `4K`). Retested at `4K` with `--effort low`: **`recall=PASS`**, `cached=3,526`, `warm_ttft=2.03 s`.
 
+#### `ISTA-DASLab GSQ-RCO-IQ3_S` vs `Unsloth UD-IQ3_M` (Same-Day M4 Pro 24 GB, `llama.cpp` b13368)
+
+Measured with `strata-muse` (all 14 GSQ-RCO quant formats + `Sb256<T_IQ4_XS>` + branchless `half4` `IQ2_*` kernels) vs `llama-server` b13368 (`-c 131072 -ctk q4_0 -ctv q4_0 -fa on --spec-type draft-dflash --spec-draft-n-max 7`), `temp=1.0, top_p=0.95, top_k=64, effort=low`:
+
+| Engine + Quant + Draft | `0K` Pass | `0K` Mean Decode | Prose IT (`acc`) | `4K` Prefill | `4K` T1 Decode (`acc`) | `4K` T2 Warm TTFT (`cached`) |
+|:---|:---:|---:|---:|---:|---:|---:|
+| **`strata-muse` · ISTA `GSQ-RCO-IQ3_S` + ISTA `dflash-Q4_K`** *(opt)* | **3/3** | **`43.1 tok/s`** (`67.6%`) | `14.7 tok/s` (`14.3%`) | **`119.1 tok/s`** | `26.0 tok/s` (`50.2%`) | **`1.23 s`** (`3939/3989`, `hit=True`) |
+| `strata-muse` · ISTA `GSQ-RCO-IQ3_S` (`--spec 0`) | **3/3** | `13.1 tok/s` | `12.7 tok/s` | — | — | — |
+| `strata-muse` · Unsloth `UD-IQ3_M` + Meta `dflash-INT4-Q4_K` | **3/3** | **`45.4 tok/s`** (`68.6%`) | `14.3 tok/s` (`12.6%`) | `120.6 tok/s` | `27.1 tok/s` (`50.2%`) | **`1.17 s`** (`3939/3989`) |
+| `llama.cpp` b13368 · ISTA `GSQ-RCO-IQ3_S` + ISTA `dflash-Q4_K` | **3/3** | `41.0 tok/s` (`61.1%`) | **`17.2 tok/s`** (`17.6%`) | `117.0 tok/s` | `35.5 tok/s` (`62.9%`) | `1.78 s` (`3951/4000`) |
+| `llama.cpp` b13368 · Unsloth `UD-IQ3_M` + Meta `dflash-INT4-Q4_K` | **3/3** | `41.1 tok/s` (`66.7%`) | `14.0 tok/s` (`13.3%`) | `119.0 tok/s` | `19.8 tok/s` (`30.9%`) | `1.29 s` (`3951/4000`) |
+
+- **Kernel optimization (`GSQ-RCO-IQ3_S`, 64-tok greedy `--profile`, `64/64` exact match):** `verify` **`109.03 → 105.99 ms/step` (`-2.8%`)**, `df_dft` **`20.93 → 20.33 ms/call` (`-2.9%`)**.
+- **Drafter A/B on `GSQ-RCO-IQ3_S` (`temp=0.0`, `128 tok`, `--spec 7`):** ISTA Dec-23 `dflash-Q4_K` (`1.88 GB`, 13 BF16 conditioning tensors) beats Meta `dflash-INT4-Q4_K` on `code` (**`45.2` vs `40.9 tok/s`**, `75.5%` vs `66.9%`) and `prose` (**`21.0` vs `19.4 tok/s`**, `25.5%` vs `22.2%`), tying on `math` (`37.5` vs `37.9 tok/s`, both `57.6%`).
+
 </details>
 
 <details>
@@ -367,7 +383,7 @@ All new Metal kernels are verified against **double-precision (`fp64`) CPU refer
 | **FP16 Routed IQ MoE** (`STRATA_METAL_MOE_F16=1`) | `h rel L2 ~6.2e-4`, `y rel L2 ~4.3e-4` across all 6 GSQ-RCO IQ formats (`IQ3_S`, `IQ3_XXS`, `IQ2_S`, `IQ2_XS`, `IQ2_XXS`, `IQ1_M`); $2^{-4}$ prescaling prevents FP16 SwiGLU overflow | `EXPERT_F16=1 QUANT_CTAB=1 ./build-q4-metal/expert_parity` (**ALL PASS**) |
 | **End-to-End Stability & Functional Quality** | Zero NaN/Inf (`STRATA_METAL_NFCHECK=1`) across all modes (`F16=0`, `DENSE_MMA=0`, `MOE_F16=0`, `HC_MMA=1`, `ARENA_GB=9.5` with cuts, corrupt-cache recovery); **240/240** exact greedy token parity between Phase 2 baseline and Sprint 1+2 default stack (`+4.67%` median A/B decode `128.56 → 134.57 tok/s`, `3/3` pairs won, `16.9 GB` footprint, `0 B` extra RAM); **3/3 PASS + `EXEC_OK`** on `LRUCache`, `merge_intervals`, and `(17^25) mod 100 = 57` (`111.93 → 127.64 tok/s`, `+14.0%` pre-EOS mean) | End-to-end suite + `./scripts/verify_metal.sh` (**5/5 PASS**) |
 | **NemoChonk-Nano-95B Kernels** (`strata-nemochonk`) | FP32 kernels `rel L2 = 0.0 .. 3.2e-7` vs `fp64`; `nc_dsa_topk_split_109k` & `all_ties`: **`2048/2048` exact indices**; `nc_gdp_step_v4` & `nc_gdp_fold_*`: **bit-exact (`0.0`)**; `nc_moe_d1_split_*`: **bit-exact**; `nc_moe_mm_*` (`T=32`, 6 types): `rel L2 <= 4.86e-4`; `gemv16_*` (`NTOK=1,4,7`): `rel L2 <= 1.14e-3` (tol `2e-3`); zero NaN/Inf (`--nfcheck`) across `0K → 128K`, **3/3 PASS** (`EXEC_OK`), **3/3 NIAH**, **100% greedy match** with `--spec 6` | `./build-q4-metal/nc_parity` (**107/107 ALL PASS**) |
-| **Muse-Glimmer-1.5-30B Kernels** (`strata-muse`) | `attn_f16_prefill` `max_err=1.325e-05`, `global_attn_q4_1_prefill` `1.858e-04`, `global_attn_q4_1_splitk` `1.490e-07`, `dflash2_topk16` **`0.000e+00`**, `matvec_bf16_t8` `1.907e-06`, `mma_sb256` (`Q4_K`/`Q5_K`/`IQ3_S`/`IQ3_XXS`), ATEM schema-typed tool calls; **64/64 exact greedy match** (`--spec 0` vs `--spec 6`), **3/3 PASS** (`EXEC_OK`), **3/3 NIAH** (`4K`/`32K`) | `./build-q4-metal/muse_parity` (**28/28 ALL PASS**) |
+| **Muse-Glimmer-1.5-30B Kernels** (`strata-muse`) | `attn_f16_prefill` `max_err=1.325e-05`, `global_attn_q4_1_prefill` `1.858e-04`, `global_attn_q4_1_splitk` `1.490e-07`, `dflash2_topk16` **`0.000e+00`**, `matvec_bf16_t8` `1.907e-06`, `mma_sb256` (`Q4_K`/`Q5_K`/`IQ4_XS`/`IQ3_S`/`IQ3_XXS`) + `mma_reg` across all 14 GSQ-RCO quant formats (`rel <= 4.63e-4`), ATEM schema-typed tool calls & repeated `tool_call_id` regression; **64/64 exact greedy match** (`--spec 0` vs `--spec 7`), **3/3 PASS** (`EXEC_OK`), **3/3 NIAH** (`4K`/`32K`) | `./build-q4-metal/muse_parity` (**41/41 ALL PASS**) |
 
 **Lossless vs. REAP 16.5% (`Qwen4-35B-A3B`):**
 - **Lossless (`12.7 GB` arena, `HC_MMA=2`)** keeps all `10,240/10,240` experts unpruned with FP32 HC tiles/accumulation (`~16.5 GB` footprint, `135.3 tok/s` suite mean / `102.6 tok/s` reasoning). Recommended default on 24 GB Macs.
@@ -382,7 +398,7 @@ All new Metal kernels are verified against **double-precision (`fp64`) CPU refer
 # NemoChonk-Nano-95B kernel parity (107 tests against fp64 references):
 ./build-q4-metal/nc_parity
 
-# Muse-Glimmer-1.5-30B + DFlash-2 kernel & ATEM parity (28 tests):
+# Muse-Glimmer-1.5-30B + DFlash-2 kernel & ATEM parity (41 tests):
 ./build-q4-metal/muse_parity
 
 # Qwen4 kernel parity against double-precision CPU references:

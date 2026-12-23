@@ -612,6 +612,7 @@ int main() {
         const struct { int type; const char* name; float tol; } fmts[] = {
             {ref::Q4_K,    "mma_sb256_q4k",    2e-3f},
             {ref::Q5_K,    "mma_sb256_q5k",    5e-3f},
+            {ref::IQ4_XS,  "mma_sb256_iq4xs",  5e-3f},
             {ref::IQ3_S,   "mma_sb256_iq3s",   5e-3f},
             {ref::IQ3_XXS, "mma_sb256_iq3xxs", 3e-2f},
         };
@@ -643,7 +644,17 @@ int main() {
                     ref_y[t * N + r] = (float)acc;
                 }
             }
-            check(f.name, max_abs_diff(bY.as<float>(), ref_y.data(), ref_y.size()), f.tol);
+            float mx_ref = 0.0f;
+            for (float v : ref_y) mx_ref = std::max(mx_ref, std::fabs(v));
+            const float diff = max_abs_diff(bY.as<float>(), ref_y.data(), ref_y.size());
+            const float rel = mx_ref > 0.0f ? diff / mx_ref : diff;
+            if (rel <= 2e-3f) {
+                std::printf("  [PASS] %-40s max_err=%.3e rel=%.3e (max|y|=%.2f)\n", f.name, diff, rel, mx_ref);
+                ++g_pass;
+            } else {
+                std::printf("  [FAIL] %-40s max_err=%.3e rel=%.3e (max|y|=%.2f)\n", f.name, diff, rel, mx_ref);
+                ++g_fail;
+            }
         }
     }
 
@@ -720,6 +731,59 @@ int main() {
             std::printf("  [FAIL] %-40s glob=%d read=%d prefix=%d\n",
                         "atem_tool_name_lookup_nearest_preceding", has_glob, has_read, prefix_ok);
             ++g_fail;
+        }
+    }
+
+    // 17. Register-direct GEMM (muse_mma_reg) parity across all GSQ-RCO quant formats
+    {
+        struct RegArgs { uint32_t n_in, n_out, n_tok, row_bytes, x_stride, y_stride; };
+        const struct { int type; const char* name; float tol; } fmts[] = {
+            {ref::Q8_0,    "mma_reg_q8_0",    2e-3f},
+            {ref::Q6_K,    "mma_reg_q6_k",    3e-3f},
+            {ref::Q3_K,    "mma_reg_q3_k",    5e-3f},
+            {ref::Q2_K,    "mma_reg_q2_k",    5e-3f},
+            {ref::Q2_0,    "mma_reg_q2_0",    5e-3f},
+            {ref::IQ4_XS,  "mma_reg_iq4_xs",  5e-3f},
+            {ref::IQ2_S,   "mma_reg_iq2_s",   5e-3f},
+            {ref::IQ2_XS,  "mma_reg_iq2_xs",  5e-3f},
+            {ref::IQ2_XXS, "mma_reg_iq2_xxs", 5e-3f},
+            {ref::IQ1_M,   "mma_reg_iq1_m",   5e-3f},
+            {ref::IQ1_S,   "mma_reg_iq1_s",   5e-3f},
+        };
+        for (const auto& f : fmts) {
+            const uint32_t K = 512, N = 64, T = 7;
+            const uint32_t rb = (uint32_t)ref::row_bytes(f.type, (int)K);
+            auto bW = cx.alloc(N * rb);
+            auto bX = cx.alloc(8 * K * 4);
+            auto bY = cx.alloc(8 * N * 4);
+            ref::random_blocks(f.type, bW.as<uint8_t>(), (int)N, (int)K, 200 + f.type, 0.05f);
+            for (uint32_t i = 0; i < T * K; ++i) bX.as<float>()[i] = rng.sym();
+            std::vector<float> wf(N * K);
+            for (uint32_t r = 0; r < N; ++r) ref::dequant(f.type, bW.as<uint8_t>() + r * rb, wf.data() + r * K, K);
+            mtl::Constants c; c.b(23, true);
+            auto p = cx.pipeline(lib, "muse_mma_reg_" + std::to_string(f.type) + "_2_4", c);
+            RegArgs ra{K, N, T, rb, K, N};
+            cx.run({{&p, {mtl::Arg::B(bW), mtl::Arg::B(bX), mtl::Arg::B(bY), mtl::Arg::V(ra)},
+                     {(N + 15) / 16, 1, 1}, {128, 1, 1}}});
+            std::vector<float> ref_y(T * N, 0.0f);
+            for (uint32_t t = 0; t < T; ++t) {
+                for (uint32_t r = 0; r < N; ++r) {
+                    double acc = 0.0;
+                    for (uint32_t k = 0; k < K; ++k) acc += (double)wf[r * K + k] * bX.as<float>()[t * K + k];
+                    ref_y[t * N + r] = (float)acc;
+                }
+            }
+            float mx_ref = 0.0f;
+            for (float v : ref_y) mx_ref = std::max(mx_ref, std::fabs(v));
+            const float diff = max_abs_diff(bY.as<float>(), ref_y.data(), ref_y.size());
+            const float rel = mx_ref > 0.0f ? diff / mx_ref : diff;
+            if (rel <= 2e-3f) {
+                std::printf("  [PASS] %-40s max_err=%.3e rel=%.3e (max|y|=%.2f)\n", f.name, diff, rel, mx_ref);
+                ++g_pass;
+            } else {
+                std::printf("  [FAIL] %-40s max_err=%.3e rel=%.3e (max|y|=%.2f)\n", f.name, diff, rel, mx_ref);
+                ++g_fail;
+            }
         }
     }
 

@@ -40,12 +40,23 @@ struct GemmArgs         { int32_t M, N, K, pad; };
 
 inline uint32_t dq_unit(int t) {
     return (t == ref::Q2_0 || t == ref::NVFP4 || t == ref::IQ3_S || t == ref::BF16 || t == ref::F32 ||
-            t == ref::IQ3_XXS || t == ref::IQ2_XXS || t == ref::IQ2_XS || t == ref::IQ2_S || t == ref::IQ1_M)
+            t == ref::IQ3_XXS || t == ref::IQ2_XXS || t == ref::IQ2_XS || t == ref::IQ2_S ||
+            t == ref::IQ1_M || t == ref::IQ1_S)
         ? 16u : 32u;
 }
 
 inline bool is_kquant_plane(int t) {
-    return t == ref::Q4_K || t == ref::Q5_K;
+    return t == ref::Q4_K || t == ref::Q5_K || t == ref::Q6_K || t == ref::Q3_K || t == ref::Q2_K;
+}
+
+inline bool uses_fp32_gemv_t1(int t) {
+    return t == ref::IQ3_S || t == ref::IQ3_XXS || t == ref::IQ2_S || t == ref::IQ2_XS ||
+           t == ref::IQ2_XXS || t == ref::IQ1_M || t == ref::IQ1_S || t == ref::Q2_0;
+}
+
+inline int fp32_gemv_type(int t) {
+    // Q2_0 uses T_Q2_0R (142) with raw FP32 activations so no extra Q2 xprep plane is required.
+    return (t == ref::Q2_0) ? 142 : t;
 }
 
 inline uint32_t ceil_div(uint32_t a, uint32_t b) { return (a + b - 1u) / b; }
@@ -152,8 +163,8 @@ const mtl::Pipeline& Engine::gemm_pipe(int tm, int tn, int sg) {
 void Engine::pick_gemv16_cfg(const WeightRef& w, int ntok, int& lpr, int& nr, int& sg, int& ks) const {
     if (w.rows <= 512u) { lpr = 32; nr = 1; sg = 4; ks = 1; return; }
     if (ntok == 1) {
-        if (w.type == ref::Q4_K || w.type == ref::Q5_K) { lpr = 32; nr = 2; sg = 4; ks = 1; } // 250.4 GB/s
-        else                                            { lpr = 8;  nr = 2; sg = 4; ks = 1; } // 172-179 GB/s (gemv)
+        if (!uses_fp32_gemv_t1(w.type)) { lpr = 32; nr = 2; sg = 4; ks = 1; } // 250.4 GB/s (gemv16)
+        else                            { lpr = 8;  nr = 2; sg = 4; ks = 1; } // 172-179 GB/s (gemv fp32)
         return;
     }
     lpr = (w.type == ref::IQ3_XXS || w.type == ref::IQ3_S) ? 8 : 16;
@@ -173,9 +184,9 @@ void Engine::encode_linear_mma(std::vector<mtl::Dispatch>& ds, const mtl::Buffer
     }
     // Measured M4 Pro hybrid winners:
     //   - BF16 (T=2..8): muse_matvec_bf16_t8 reads W ONCE across all T tokens
-    //   - Large Q4_K/Q5_K (lm_head 202K, ffn_gate/up 19.9K x 6.6K): N-split muse_mma_sb256 (half4 X, 169-187 GB/s)
-    //   - Everything else (IQ3_S/IQ3_XXS, ffn_down, attn_q/k/v/g/o, dw_fc_): K-split muse_mma_reg (float4 X)
-    if ((w.type == ref::Q4_K || w.type == ref::Q5_K) && w.rows >= 16384u && w.cols < 16384u) {
+    //   - Large Q4_K/Q5_K/IQ4_XS (lm_head 202K, ffn_gate/up 19.9K x 6.6K): N-split muse_mma_sb256 (half4 X)
+    //   - Everything else: K-split muse_mma_reg (float4 X), nt=4 on compact formats with K<16384
+    if ((w.type == ref::Q4_K || w.type == ref::Q5_K || w.type == ref::IQ4_XS) && w.rows >= 16384u && w.cols < 16384u) {
         const int nt = (w.rows >= 100000u) ? 4 : 1;
         const int nsg = 2;
         const uint32_t rpt = (uint32_t)(8 * nt * nsg);
@@ -187,9 +198,8 @@ void Engine::encode_linear_mma(std::vector<mtl::Dispatch>& ds, const mtl::Buffer
         return;
     }
     int nt = 2, nsg = 4;
-    if (w.type == ref::IQ3_S || w.type == ref::IQ3_XXS) {
-        if (w.cols < 16384u) { nt = 4; nsg = 4; }
-        else                 { nt = 2; nsg = 4; }
+    if (w.cols < 16384u && w.type != ref::Q8_0) {
+        nt = 4; nsg = 4;
     }
     const uint32_t rpt = (uint32_t)(8 * nt);
     MuseRegArgs ra{w.cols, w.rows, T, w.row_bytes, w.cols, w.rows};
@@ -241,8 +251,8 @@ void Engine::encode_linear(std::vector<mtl::Dispatch>& ds, const mtl::Buffer& Wb
     const uint32_t rg = (uint32_t)(32 / lpr);
     const uint32_t rpt = rs * rg * (uint32_t)nr;
     GemvArgs ga{w.cols, w.rows, T, w.row_bytes, w.cols, w.rows};
-    if (w.type == ref::IQ3_S || w.type == ref::IQ3_XXS) {
-        const auto& p = gemv_pipe(w.type, lpr, nr, sg, ks, (int)T);
+    if (uses_fp32_gemv_t1(w.type)) {
+        const auto& p = gemv_pipe(fp32_gemv_type(w.type), lpr, nr, sg, ks, (int)T);
         ds.push_back({&p,
                       {mtl::Arg::B(Wbuf, w.offset), mtl::Arg::B(x_f32, x_off * 4u),
                        mtl::Arg::B(s16), mtl::Arg::B(y, y_off * 4u), mtl::Arg::V(ga)},
@@ -449,18 +459,16 @@ bool Engine::init(const EngineOpts& opts, std::string& err) {
         (void)dq_f16_pipe(w.type);
         int lpr, nr, sg, ks;
         pick_gemv16_cfg(w, 1, lpr, nr, sg, ks);
-        if (w.type == ref::IQ3_S || w.type == ref::IQ3_XXS) (void)gemv_pipe(w.type, lpr, nr, sg, ks, 1);
+        if (uses_fp32_gemv_t1(w.type)) (void)gemv_pipe(fp32_gemv_type(w.type), lpr, nr, sg, ks, 1);
         else (void)gemv16_pipe(w.type, lpr, nr, sg, ks, 1);
         for (int nt_tok : warm_ntoks) {
             if (nt_tok >= 2 && nt_tok <= 8) {
-                if ((w.type == ref::Q4_K || w.type == ref::Q5_K) && w.rows >= 16384u && w.cols < 16384u) {
+                if ((w.type == ref::Q4_K || w.type == ref::Q5_K || w.type == ref::IQ4_XS) && w.rows >= 16384u && w.cols < 16384u) {
                     const int nt = (w.rows >= 100000u) ? 4 : 1;
                     (void)sb256_pipe(w.type, nt, 2);
                 } else {
-                    int nt = 2, nsg = 4;
-                    if (w.type == ref::IQ3_S || w.type == ref::IQ3_XXS) {
-                        nt = (w.cols < 16384u) ? 4 : 2;
-                    }
+                    int nt = (w.cols < 16384u && w.type != ref::Q8_0) ? 4 : 2;
+                    int nsg = 4;
                     (void)mma16_pipe(w.type, nt * 10 + nsg, nsg, nt_tok);
                 }
             }
