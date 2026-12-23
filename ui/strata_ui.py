@@ -934,7 +934,7 @@ def _resolve_terminal_dir(strata_dir: pathlib.Path, bundle_dir: pathlib.Path | N
         (bundle_dir / "terminal") if bundle_dir is not None else None,
         pathlib.Path.home() / "Desktop" / "strata-metal" / "terminal",
     ):
-        if base is not None and (base / "serve" / "server.py").is_file():
+        if base is not None and (base / "serve" / "server.py").is_file() and (base / "strata_control").is_dir():
             return base
     return strata_dir / "terminal"
 
@@ -1474,8 +1474,11 @@ class EngineController:
         self._stop_event = threading.Event()
 
         settings, had_file = load_settings()
+        self._persisted_api_port = settings["api_port"]
+        self._api_port_overridden = False
         if api_port_override is not None and 1024 <= api_port_override <= 65535:
             settings["api_port"] = api_port_override
+            self._api_port_overridden = True
         self.assets = discover_assets(strata_dir, settings, bundle_dir=self.bundle_dir)
         if not had_file:
             if self.assets["muse"]["ready"]:
@@ -1571,11 +1574,20 @@ class EngineController:
                             self._last_error = f"Engine exited with code {rc}"
                         self._started_at = None
 
+    def _save_settings_locked(self) -> None:
+        to_save = copy.deepcopy(self.settings)
+        if self._api_port_overridden:
+            to_save["api_port"] = self._persisted_api_port
+        save_settings(to_save)
+
     def update_settings(self, patch: dict[str, Any], restart: bool = False) -> dict[str, Any]:
         with self._lock:
             merged = deep_merge(self.settings, patch)
             self.settings = sanitize_settings(merged)
-            save_settings(self.settings)
+            if isinstance(patch, dict) and "api_port" in patch:
+                self._api_port_overridden = False
+                self._persisted_api_port = self.settings["api_port"]
+            self._save_settings_locked()
             self.assets = discover_assets(self.strata_dir, self.settings, bundle_dir=self.bundle_dir)
             was_managed = self._proc is not None and self._proc.poll() is None
             target = self.settings["selected_engine"]
@@ -1588,11 +1600,14 @@ class EngineController:
         with self._lock:
             if options_patch:
                 self.settings = sanitize_settings(deep_merge(self.settings, options_patch))
+                if isinstance(options_patch, dict) and "api_port" in options_patch:
+                    self._api_port_overridden = False
+                    self._persisted_api_port = self.settings["api_port"]
             target = engine_id or self.settings["selected_engine"]
             if target not in ENGINE_IDS:
                 raise ValueError(f"Unknown engine: {target}")
             self.settings["selected_engine"] = target
-            save_settings(self.settings)
+            self._save_settings_locked()
             self.assets = discover_assets(self.strata_dir, self.settings, bundle_dir=self.bundle_dir)
 
             if self._proc is not None and self._proc.poll() is None:

@@ -197,6 +197,16 @@ class StrataUiTests(unittest.TestCase):
             srv_py.parent.mkdir(parents=True)
             srv_py.write_text("# stub\n")
 
+            # Incomplete terminal dir (missing strata_control) must not be selected over a complete fallback
+            fallback = root / "incomplete"
+            (fallback / "terminal" / "serve").mkdir(parents=True)
+            (fallback / "terminal" / "serve" / "server.py").write_text("# stub\n")
+            (bundle_dir / "terminal" / "strata_control").mkdir(parents=True)
+            self.assertEqual(
+                strata_ui._resolve_terminal_dir(fallback, bundle_dir=bundle_dir),
+                bundle_dir / "terminal",
+            )
+
             venv_py = data_dir / ".venv" / "bin" / "python"
             venv_py.parent.mkdir(parents=True)
             venv_py.write_text("#!/bin/sh\n")
