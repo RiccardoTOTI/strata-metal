@@ -71,9 +71,21 @@ if [[ -d "$REPO_ROOT/terminal/serve" ]]; then
     --exclude 'mcp_fake_server.py' \
     --exclude '*.pyc' \
     "$REPO_ROOT/terminal/serve" "$SM_DIR/terminal/"
-  if [[ -f "$REPO_ROOT/terminal/tools/strata_tokenizer.py" ]]; then
-    cp -p "$REPO_ROOT/terminal/tools/strata_tokenizer.py" "$SM_DIR/terminal/tools/"
-  fi
+  for pkg in strata_control strata_cli; do
+    if [[ -d "$REPO_ROOT/terminal/$pkg" ]]; then
+      rsync -a \
+        --exclude '__pycache__' \
+        --exclude 'test_*' \
+        --exclude '*.pyc' \
+        "$REPO_ROOT/terminal/$pkg" "$SM_DIR/terminal/"
+    fi
+  done
+  for pyf in "$REPO_ROOT/terminal/tools/"*.py; do
+    [[ -f "$pyf" ]] || continue
+    base="$(basename "$pyf")"
+    [[ "$base" == test_* ]] && continue
+    cp -p "$pyf" "$SM_DIR/terminal/tools/"
+  done
 fi
 cp -p "$REPO_ROOT/LICENSE" "$REPO_ROOT/THIRD_PARTY_NOTICES.md" "$SM_DIR/"
 
