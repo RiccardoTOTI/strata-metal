@@ -1519,8 +1519,200 @@ MM_IQ_2R(T_IQ3_XXS, 2) MM_IQ_2R(T_IQ3_XXS, 4) MM_IQ_1R(T_IQ3_XXS, 4) MM_IQ_K(T_I
 inline short muse_mma_fm(ushort l) { return short(((l >> 2) & 4) + ((l >> 1) & 3)); }
 inline short muse_mma_fn(ushort l) { return short((((l >> 2) & 2) << 1) + ((l & 1) << 1)); }
 
+// Generic UNIT==16 fallback (IQ2_XXS, IQ2_XS, IQ2_S, IQ1_M, IQ1_S) using quant.metal's exact deq<F>.
 template <int F>
-static inline void reg_dec_16(device const uchar* row, uint ci, thread half* w, threadgroup const uint* tab);
+static inline void reg_dec_16(device const uchar* row, uint ci, thread half* w, threadgroup const uint* tab) {
+    constexpr uint UPB = fmt<F>::QK / 16u;
+    device const uchar* b = row + (ci / UPB) * fmt<F>::BB;
+    float q[16];
+    const float s = deq<F>(b, int(ci % UPB), q, tab);
+    #pragma unroll
+    for (int i = 0; i < 16; ++i) w[i] = half(q[i] * s);
+}
+
+template <>
+inline void reg_dec_16<T_Q2_0>(device const uchar* row, uint ci, thread half* w, threadgroup const uint*) {
+    device const uchar* b = row + (ci >> 2) * 18u;
+    device const ushort* p = (device const ushort*)(b + 2u + 4u * (ci & 3u));
+    const ushort a = p[0], c = p[1];
+    const float d = rdh(b);
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        w[j]     = half(float(int((a >> (2 * j)) & 3u) - 1) * d);
+        w[8 + j] = half(float(int((c >> (2 * j)) & 3u) - 1) * d);
+    }
+}
+
+template <>
+inline void reg_dec_16<T_Q8_0>(device const uchar* row, uint ci, thread half* w, threadgroup const uint*) {
+    device const uchar* b = row + (ci >> 1) * 34u;
+    device const char* qs = (device const char*)(b + 2u + 16u * (ci & 1u));
+    const float d = rdh(b);
+    #pragma unroll
+    for (int j = 0; j < 16; ++j) w[j] = half(float(qs[j]) * d);
+}
+
+template <>
+inline void reg_dec_16<T_IQ4_XS>(device const uchar* row, uint ci, thread half* w, threadgroup const uint*) {
+    device const uchar* b = row + (ci >> 4) * 136u;
+    const uint ui = (ci & 15u) >> 1;
+    const uint hi = ci & 1u;
+    const uint sh = *(device const ushort*)(b + 2u);
+    const int ls = int((b[4u + (ui >> 1)] >> (4u * (ui & 1u))) & 15u) | int(((sh >> (2u * ui)) & 3u) << 4);
+    const half s = half(rdh(b) * float(ls - 32));
+    device const uint* p = (device const uint*)(b + 8u + 16u * ui);
+    const uint shift = hi * 4u;
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const uint v = p[j] >> shift;
+        w[4 * j + 0] = half(kvalues_iq4nl[v & 15u]) * s;
+        w[4 * j + 1] = half(kvalues_iq4nl[(v >> 8) & 15u]) * s;
+        w[4 * j + 2] = half(kvalues_iq4nl[(v >> 16) & 15u]) * s;
+        w[4 * j + 3] = half(kvalues_iq4nl[(v >> 24) & 15u]) * s;
+    }
+}
+
+template <>
+inline void reg_dec_16<T_Q2_K>(device const uchar* row, uint ci, thread half* w, threadgroup const uint*) {
+    device const uchar* b = row + (ci >> 4) * 84u;
+    const uint ui = ci & 15u;
+    const uint n = ui >> 3;
+    const uint j = (ui >> 1) & 3u;
+    const uint h = ui & 1u;
+    const uchar sc = b[8u * n + 2u * j + h];
+    const half d1 = half(rdh(b + 80u) * float(sc & 15u));
+    const half m1 = half(rdh(b + 82u) * float(sc >> 4));
+    device const uint* q4 = (device const uint*)(b + 16u + 32u * n + 16u * h);
+    const uint shift = 2u * j;
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const uint v = q4[i] >> shift;
+        w[4 * i + 0] = fma(half(v & 3u), d1, -m1);
+        w[4 * i + 1] = fma(half((v >> 8) & 3u), d1, -m1);
+        w[4 * i + 2] = fma(half((v >> 16) & 3u), d1, -m1);
+        w[4 * i + 3] = fma(half((v >> 24) & 3u), d1, -m1);
+    }
+}
+
+template <>
+inline void reg_dec_16<T_Q3_K>(device const uchar* row, uint ci, thread half* w, threadgroup const uint*) {
+    device const uchar* b = row + (ci >> 4) * 110u;
+    const uint ui = ci & 15u;
+    const uint n = ui >> 3;
+    const uint j = (ui >> 1) & 3u;
+    const uint h = ui & 1u;
+    device const ushort* q2 = (device const ushort*)(b + 32u + 32u * n + 16u * h);
+    device const ushort* hm2 = (device const ushort*)(b + 16u * h);
+    device const uchar* s = b + 96u;
+    const uint is = 8u * n + 2u * j + h;
+    const int ls = int(is < 8u ? (s[is] & 15u) : (s[is - 8u] >> 4)) |
+                   int(((s[8u + (is & 3u)] >> (2u * (is >> 2))) & 3u) << 4);
+    const half dl = half(rdh(b + 108u) * float(ls - 32));
+    const uint shift = 2u * j;
+    const uint hbit = 4u * n + j;
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const uint qv = uint(q2[i]) >> shift;
+        const uint hv = uint(hm2[i]) >> hbit;
+        const int c0 = int(qv & 3u) - ((hv & 1u) ? 0 : 4);
+        const int c1 = int((qv >> 8) & 3u) - ((hv & 256u) ? 0 : 4);
+        w[2 * i + 0] = half(c0) * dl;
+        w[2 * i + 1] = half(c1) * dl;
+    }
+}
+
+template <>
+inline void reg_dec_16<T_Q6_K>(device const uchar* row, uint ci, thread half* w, threadgroup const uint*) {
+    device const uchar* b = row + (ci >> 4) * 210u;
+    const uint ui = ci & 15u;
+    const uint n = ui >> 3;
+    const uint hi = (ui >> 2) & 1u;
+    const uint p = (ui >> 1) & 1u;
+    const uint m = ui & 1u;
+    device const ushort* ql2 = (device const ushort*)(b + 64u * n + 32u * p + 16u * m);
+    device const ushort* qh2 = (device const ushort*)(b + 128u + 32u * n + 16u * m);
+    device const char* sc = (device const char*)(b + 192u);
+    const half ds = half(rdh(b + 208u) * float(sc[8u * n + m + 2u * p + 4u * hi]));
+    const uint lshift = hi * 4u;
+    const uint qhs = 2u * p + 4u * hi;
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const uint lv = uint(ql2[i]) >> lshift;
+        const uint hv = uint(qh2[i]) >> qhs;
+        const int c0 = int((lv & 15u) | ((hv & 3u) << 4)) - 32;
+        const int c1 = int(((lv >> 8) & 15u) | (((hv >> 8) & 3u) << 4)) - 32;
+        w[2 * i + 0] = half(c0) * ds;
+        w[2 * i + 1] = half(c1) * ds;
+    }
+}
+
+static inline void sb256_unpack_iq4(uint g, uint sm, half s, thread half* dst) {
+    const half4 mag = half4(half(g & 255u), half((g >> 8) & 255u),
+                            half((g >> 16) & 255u), half((g >> 24) & 255u));
+    const ushort4 sgn = ushort4((sm << 15) & 0x8000u, (sm << 14) & 0x8000u,
+                                (sm << 13) & 0x8000u, (sm << 12) & 0x8000u);
+    const half4 v = as_type<half4>(as_type<ushort4>(mag) | sgn) * s;
+    dst[0] = v.x; dst[1] = v.y; dst[2] = v.z; dst[3] = v.w;
+}
+
+template <>
+inline void reg_dec_16<T_IQ2_S>(device const uchar* row, uint ci, thread half* w, threadgroup const uint* tab) {
+    device const uchar* b = row + (ci >> 4) * 82u;
+    const uint ui = ci & 15u;
+    const uint ib = ui >> 1;
+    const uint h = ui & 1u;
+    const uint qh = b[66u + ib];
+    const uint sc = b[74u + ib];
+    const half s = half(rdh(b) * (0.5f + float((sc >> (4u * h)) & 15u)) * 0.25f);
+    const uint l0 = 2u * h;
+    const uint idx0 = uint(b[2u + 4u * ib + l0])      | ((qh << (8u - 2u * l0)) & 0x300u);
+    const uint idx1 = uint(b[2u + 4u * ib + l0 + 1u]) | ((qh << (6u - 2u * l0)) & 0x300u);
+    const uint s0 = b[34u + 4u * ib + l0];
+    const uint s1 = b[34u + 4u * ib + l0 + 1u];
+    sb256_unpack_iq4(g_iq2s(tab, idx0, 0), s0,      s, w + 0);
+    sb256_unpack_iq4(g_iq2s(tab, idx0, 1), s0 >> 4, s, w + 4);
+    sb256_unpack_iq4(g_iq2s(tab, idx1, 0), s1,      s, w + 8);
+    sb256_unpack_iq4(g_iq2s(tab, idx1, 1), s1 >> 4, s, w + 12);
+}
+
+template <>
+inline void reg_dec_16<T_IQ2_XS>(device const uchar* row, uint ci, thread half* w, threadgroup const uint* tab) {
+    device const uchar* b = row + (ci >> 4) * 74u;
+    const uint ui = ci & 15u;
+    const uint ib = ui >> 1;
+    const uint h = ui & 1u;
+    device const ushort* qs = (device const ushort*)(b + 2u);
+    const uint v0 = qs[4u * ib + 2u * h];
+    const uint v1 = qs[4u * ib + 2u * h + 1u];
+    const uint sc = b[66u + ib];
+    const half s = half(rdh(b) * (0.5f + float((sc >> (4u * h)) & 15u)) * 0.25f);
+    const uint sg0 = ksg(tab, 1024, v0 >> 9);
+    const uint sg1 = ksg(tab, 1024, v1 >> 9);
+    sb256_unpack_iq4(g_iq2xs(tab, v0 & 511u, 0), sg0,      s, w + 0);
+    sb256_unpack_iq4(g_iq2xs(tab, v0 & 511u, 1), sg0 >> 4, s, w + 4);
+    sb256_unpack_iq4(g_iq2xs(tab, v1 & 511u, 0), sg1,      s, w + 8);
+    sb256_unpack_iq4(g_iq2xs(tab, v1 & 511u, 1), sg1 >> 4, s, w + 12);
+}
+
+template <>
+inline void reg_dec_16<T_IQ2_XXS>(device const uchar* row, uint ci, thread half* w, threadgroup const uint* tab) {
+    device const uchar* b = row + (ci >> 4) * 66u;
+    const uint ui = ci & 15u;
+    const uint ib = ui >> 1;
+    const uint h = ui & 1u;
+    const uint a0 = rd32(b + 2u + 8u * ib);
+    const uint a1 = rd32(b + 2u + 8u * ib + 4u);
+    const half s = half(rdh(b) * (0.5f + float(a1 >> 28)) * 0.25f);
+    const uint l0 = 2u * h;
+    const uint idx0 = (a0 >> (8u * l0)) & 255u;
+    const uint idx1 = (a0 >> (8u * (l0 + 1u))) & 255u;
+    const uint sg0 = ksg(tab, 512, (a1 >> (7u * l0)) & 127u);
+    const uint sg1 = ksg(tab, 512, (a1 >> (7u * (l0 + 1u))) & 127u);
+    sb256_unpack_iq4(g_iq2xxs(tab, idx0, 0), sg0,      s, w + 0);
+    sb256_unpack_iq4(g_iq2xxs(tab, idx0, 1), sg0 >> 4, s, w + 4);
+    sb256_unpack_iq4(g_iq2xxs(tab, idx1, 0), sg1,      s, w + 8);
+    sb256_unpack_iq4(g_iq2xxs(tab, idx1, 1), sg1 >> 4, s, w + 12);
+}
 
 template <>
 inline void reg_dec_16<T_Q4_K>(device const uchar* row, uint ci, thread half* w, threadgroup const uint*) {
@@ -1569,15 +1761,6 @@ inline void reg_dec_16<T_Q5_K>(device const uchar* row, uint ci, thread half* w,
         w[4 * i + 2] = fma(half(((vl >> 16) & 15u) | (((vh >> 16) & 1u) << 4)), d1, -m1);
         w[4 * i + 3] = fma(half(((vl >> 24) & 15u) | (((vh >> 24) & 1u) << 4)), d1, -m1);
     }
-}
-
-static inline void sb256_unpack_iq4(uint g, uint sm, half s, thread half* dst) {
-    const half4 mag = half4(half(g & 255u), half((g >> 8) & 255u),
-                            half((g >> 16) & 255u), half((g >> 24) & 255u));
-    const ushort4 sgn = ushort4((sm << 15) & 0x8000u, (sm << 14) & 0x8000u,
-                                (sm << 13) & 0x8000u, (sm << 12) & 0x8000u);
-    const half4 v = as_type<half4>(as_type<ushort4>(mag) | sgn) * s;
-    dst[0] = v.x; dst[1] = v.y; dst[2] = v.z; dst[3] = v.w;
 }
 
 template <>
@@ -1732,7 +1915,9 @@ kernel void muse_mma_reg(device const uchar* W [[buffer(0)]], device const float
 #define MREG_(F, NT, S) template [[host_name("muse_mma_reg_" #F "_" #NT "_" #S)]] kernel decltype(muse_mma_reg<F, NT, S>) muse_mma_reg<F, NT, S>;
 #define MREG(F, NT, S) MREG_(F, NT, S)
 #define MREG_SET(F) MREG(F, 1, 4) MREG(F, 2, 4) MREG(F, 4, 4) MREG(F, 2, 2) MREG(F, 4, 2)
-MREG_SET(T_Q4_K) MREG_SET(T_Q5_K) MREG_SET(T_IQ3_S) MREG_SET(T_IQ3_XXS)
+MREG_SET(T_Q4_K) MREG_SET(T_Q5_K) MREG_SET(T_Q6_K) MREG_SET(T_Q3_K) MREG_SET(T_Q2_K) MREG_SET(T_Q2_0) MREG_SET(T_Q8_0)
+MREG_SET(T_IQ4_XS) MREG_SET(T_IQ3_S) MREG_SET(T_IQ3_XXS) MREG_SET(T_IQ2_S) MREG_SET(T_IQ2_XS) MREG_SET(T_IQ2_XXS)
+MREG_SET(T_IQ1_M) MREG_SET(T_IQ1_S)
 
 // ---- 9b. N-split Zero-Barrier Superblock-256 simdgroup_half8x8 M=8 GEMM (half X, branchless IQ3 signs) ---------
 // Disjoint rows per simdgroup -> ZERO reduction buffer and ZERO barriers inside/after the K loop!
@@ -1946,10 +2131,36 @@ kernel void muse_mma_sb256(device const uchar* W [[buffer(0)]], device const hal
     }
 }
 
+template <> struct Sb256<T_IQ4_XS> {
+    enum { BB = 136u };
+    float d;
+    uint sh, sl;
+    inline void load_hdr(device const uchar* bp, uint /*m*/) {
+        d = rdh(bp);
+        sh = *(device const ushort*)(bp + 2u);
+        sl = rd32(bp + 4u);
+    }
+    inline void dec_c(device const uchar* bp, uint c, uint hi, uint m, thread half* w, threadgroup const uint*) const {
+        const uint ui = 2u * c + hi;
+        const int ls = int((sl >> (4u * ui)) & 15u) | int(((sh >> (2u * ui)) & 3u) << 4);
+        const half s = half(d * float(ls - 32));
+        device const uint* p = (device const uint*)(bp + 8u + 16u * ui);
+        const uint shift = m * 4u;
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const uint v = p[j] >> shift;
+            w[4 * j + 0] = half(kvalues_iq4nl[v & 15u]) * s;
+            w[4 * j + 1] = half(kvalues_iq4nl[(v >> 8) & 15u]) * s;
+            w[4 * j + 2] = half(kvalues_iq4nl[(v >> 16) & 15u]) * s;
+            w[4 * j + 3] = half(kvalues_iq4nl[(v >> 24) & 15u]) * s;
+        }
+    }
+};
+
 #define MSB_(F, NT, S) template [[host_name("muse_mma_sb256_" #F "_" #NT "_" #S)]] kernel decltype(muse_mma_sb256<F, NT, S>) muse_mma_sb256<F, NT, S>;
 #define MSB(F, NT, S) MSB_(F, NT, S)
 #define MSB_SET(F) MSB(F, 1, 1) MSB(F, 2, 1) MSB(F, 1, 2) MSB(F, 2, 2) MSB(F, 4, 2) MSB(F, 1, 4) MSB(F, 2, 4) MSB(F, 4, 4)
-MSB_SET(T_Q4_K) MSB_SET(T_Q5_K) MSB_SET(T_IQ3_S) MSB_SET(T_IQ3_XXS)
+MSB_SET(T_Q4_K) MSB_SET(T_Q5_K) MSB_SET(T_IQ4_XS) MSB_SET(T_IQ3_S) MSB_SET(T_IQ3_XXS)
 
 // ---- 10. Tiled GQA-16 simdgroup_half8x8 FlashAttention Prefill Kernels (D=128, GQA=16:1, BK=32) -------------------
 // Processes 1 query token x all 16 Q heads of one KV head per threadgroup (128 threads = 4 simdgroups).
