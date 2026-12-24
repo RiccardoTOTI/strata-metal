@@ -13,14 +13,18 @@ METAL_CPP_SHA256="4df3c078b9aadcb516212e9cb03004cbc5ce9a3e9c068fa3144d021db585a3
 
 HF_BUNDLE_BASE="https://huggingface.co/alesha-pro/Qwen4-35B-A3B-GSQ-RCO-Uncensored-GGUF/resolve/main"
 GGUF_IQ3_XXS_URL="${HF_BUNDLE_BASE}/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf"
+GGUF_IQ3_XXS_SHA256="187f5736fdbb6e5a9446ac3b84f3f161a5c031fb29ebd0d413d62b7ed3d5457d"
 GGUF_IQ3_S_URL="${HF_BUNDLE_BASE}/Qwen4-35B-A3B-GSQ-RCO-IQ3_S-00001-of-00002.gguf"
+GGUF_IQ3_S_SHA256="8f6eca998b30c253110c9916abcdc6d3ce659e771036feed1d918c92e92beb6e"
 DFLASH2_URL="${HF_BUNDLE_BASE}/dflash2-q4_0-sel4.pack"
 DFLASH2_SHA256="5998c27230a728413d0011a3f9522ea9f856b1ccd8d7f078c4a3335b62ff008b"
 MMPROJ_URL="${HF_BUNDLE_BASE}/mmproj-F16.gguf"
+MMPROJ_SHA256="3805de49141d2695d7d399ec67766b9f9d9b5f7b00050c1f3e78b3793be77ac6"
 CVEC_URL="${HF_BUNDLE_BASE}/qwen4-35b-a3b-cvec-nht.gguf"
 CVEC_SHA256="71a74c303acf736f3b8c04938e124d55dc50465afdefa0a04d90c9c752121c55"
 
 PLE_Q4_URL="https://huggingface.co/strata-engine/Qwen4-35B-A3B-Strata/resolve/main/Qwen4-35B-A3B-PLE-Q4.gguf"
+PLE_Q4_SHA256="2d98fe1c307fa80497dfc5e10ac47afddee0154a210f420431fe51831cda2c60"
 LOOP_ADAPTER_URL="https://huggingface.co/sliderforthewin/Looped-Qwen4-35B-A3B/resolve/main/mlx/default_t3/loop_adapter_mlx.safetensors"
 LOOP_ADAPTER_SHA256="48a982575a45f3da3a5afb3845418cf8ba154d68e696b377ee6262486d498d66"
 
@@ -143,10 +147,12 @@ case "$QUANT" in
   iq3_xxs)
     SHARD1_NAME="Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf"
     SHARD1_URL="$GGUF_IQ3_XXS_URL"
+    SHARD1_SHA256="$GGUF_IQ3_XXS_SHA256"
     ;;
   iq3_s)
     SHARD1_NAME="Qwen4-35B-A3B-GSQ-RCO-IQ3_S-00001-of-00002.gguf"
     SHARD1_URL="$GGUF_IQ3_S_URL"
+    SHARD1_SHA256="$GGUF_IQ3_S_SHA256"
     ;;
   *)
     echo "Unknown --quant: $QUANT (expected iq3_xxs or iq3_s)" >&2
@@ -298,22 +304,25 @@ link_or_download() {
   [[ "$SKIP_DOWNLOAD" -eq 0 ]] || die "--skip-download set, but missing $label ($dest)"
   log "Downloading $label -> $dest"
   run_cmd curl -fL -C - --retry 5 --retry-delay 3 -o "$dest.part" "$url"
-  run_cmd mv "$dest.part" "$dest"
   if [[ -n "$sha" && "$DRY_RUN" -eq 0 ]]; then
     local got
-    got="$(shasum -a 256 "$dest" | awk '{print $1}')"
-    [[ "$got" == "$sha" ]] || die "$label SHA-256 mismatch: $got"
+    got="$(shasum -a 256 "$dest.part" | awk '{print $1}')"
+    if [[ "$got" != "$sha" ]]; then
+      rm -f "$dest.part"  # otherwise the next curl -C - tries to resume it instead of fetching it again
+      die "$label SHA-256 mismatch: expected $sha, got $got (partial file removed, run setup again)"
+    fi
   fi
+  run_cmd mv "$dest.part" "$dest"
 }
 
-link_or_download "$EXISTING_GGUF" "$SHARD1" "$SHARD1_URL" "GSQ-RCO ($QUANT) shard 1 GGUF (~15 GB)"
-link_or_download "$EXISTING_PLE"  "$PLE_FILE"  "$PLE_Q4_URL"      "Qwen4-35B-A3B PLE-Q4 table (~11.5 GB)"
+link_or_download "$EXISTING_GGUF" "$SHARD1" "$SHARD1_URL" "GSQ-RCO ($QUANT) shard 1 GGUF (~15 GB)" "$SHARD1_SHA256"
+link_or_download "$EXISTING_PLE"  "$PLE_FILE"  "$PLE_Q4_URL"      "Qwen4-35B-A3B PLE-Q4 table (~11.5 GB)" "$PLE_Q4_SHA256"
 link_or_download "$EXISTING_LOOP" "$LOOP_FILE" "$LOOP_ADAPTER_URL" "Looped v4 adapter (47 MB)" "$LOOP_ADAPTER_SHA256"
 if [[ "$NO_DFLASH2" -eq 0 ]]; then
   link_or_download "$EXISTING_DFLASH2" "$DFLASH2_FILE" "$DFLASH2_URL" "DFlash 2 drafter pack (212 MB)" "$DFLASH2_SHA256"
 fi
 if [[ "$NO_VISION" -eq 0 ]]; then
-  link_or_download "$EXISTING_MMPROJ" "$MMPROJ_FILE" "$MMPROJ_URL" "Vision projector mmproj-F16.gguf (858 MB)"
+  link_or_download "$EXISTING_MMPROJ" "$MMPROJ_FILE" "$MMPROJ_URL" "Vision projector mmproj-F16.gguf (858 MB)" "$MMPROJ_SHA256"
 fi
 if [[ "$UNCENSORED" -eq 1 ]]; then
   link_or_download "$EXISTING_CVEC" "$CVEC_FILE" "$CVEC_URL" "Runtime uncensoring cvec-nht.gguf (316 KB)" "$CVEC_SHA256"
