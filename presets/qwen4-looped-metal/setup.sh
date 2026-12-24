@@ -10,7 +10,9 @@ METAL_CPP_URL="https://developer.apple.com/metal/cpp/files/metal-cpp_26.zip"
 METAL_CPP_SHA256="4df3c078b9aadcb516212e9cb03004cbc5ce9a3e9c068fa3144d021db585a3a4"
 
 GGUF_SHARD1_URL="https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/main/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf"
+GGUF_SHARD1_SHA256="9ac1d6d207656af457571f7acd06896f0af1a71c40cd14ea1c99d2c1d2bd1832"
 PLE_Q4_URL="https://huggingface.co/strata-engine/Qwen4-35B-A3B-Strata/resolve/main/Qwen4-35B-A3B-PLE-Q4.gguf"
+PLE_Q4_SHA256="2d98fe1c307fa80497dfc5e10ac47afddee0154a210f420431fe51831cda2c60"
 LOOP_ADAPTER_URL="https://huggingface.co/sliderforthewin/Looped-Qwen4-35B-A3B/resolve/main/mlx/default_t3/loop_adapter_mlx.safetensors"
 LOOP_ADAPTER_SHA256="48a982575a45f3da3a5afb3845418cf8ba154d68e696b377ee6262486d498d66"
 CVEC_URL="https://huggingface.co/alesha-pro/Qwen4-35B-A3B-GSQ-RCO-Uncensored-GGUF/resolve/main/qwen4-35b-a3b-cvec-nht.gguf"
@@ -239,16 +241,19 @@ link_or_download() {
   fi
   log "Downloading $label -> $dest (resumable)"
   run_cmd curl -fL -C - --retry 5 --retry-delay 3 -o "$dest.part" "$url"
-  run_cmd mv "$dest.part" "$dest"
   if [[ -n "$expected_sha" && "$DRY_RUN" -eq 0 ]]; then
     local got
-    got="$(shasum -a 256 "$dest" | awk '{print $1}')"
-    [[ "$got" == "$expected_sha" ]] || die "$label SHA-256 mismatch: expected $expected_sha, got $got"
+    got="$(shasum -a 256 "$dest.part" | awk '{print $1}')"
+    if [[ "$got" != "$expected_sha" ]]; then
+      rm -f "$dest.part"  # otherwise the next curl -C - tries to resume it instead of fetching it again
+      die "$label SHA-256 mismatch: expected $expected_sha, got $got (partial file removed, run setup again)"
+    fi
   fi
+  run_cmd mv "$dest.part" "$dest"
 }
 
-link_or_download "$EXISTING_GGUF" "$SHARD1"    "$GGUF_SHARD1_URL" "Qwen4-35B-A3B UD-IQ4_XS shard 1 (~19.9 GB)"
-link_or_download "$EXISTING_PLE"  "$PLE_FILE"  "$PLE_Q4_URL"      "Qwen4-35B-A3B PLE-Q4 table (~11.5 GB)"
+link_or_download "$EXISTING_GGUF" "$SHARD1"    "$GGUF_SHARD1_URL" "Qwen4-35B-A3B UD-IQ4_XS shard 1 (~19.9 GB)" "$GGUF_SHARD1_SHA256"
+link_or_download "$EXISTING_PLE"  "$PLE_FILE"  "$PLE_Q4_URL"      "Qwen4-35B-A3B PLE-Q4 table (~11.5 GB)" "$PLE_Q4_SHA256"
 link_or_download "$EXISTING_LOOP" "$LOOP_FILE" "$LOOP_ADAPTER_URL" "Looped v4 T=3 adapter (47 MB)" "$LOOP_ADAPTER_SHA256"
 CVEC_FILE="$DATA_DIR/qwen4-35b-a3b-cvec-nht.gguf"
 if [[ "$UNCENSORED" -eq 1 ]]; then
