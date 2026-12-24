@@ -73,7 +73,9 @@ Every release publishes a native macOS `.dmg` installer (`Strata-Metal-<version>
 Every version tag ships `bin/strata`, `bin/strata-nemochonk`, and `bin/strata-muse` with relocatable `bin/metal/` MSL kernels — no Xcode or CMake required.
 
 ```bash
-VERSION=v0.3.13-metal.1
+# Resolve the latest published release tag (or set VERSION=vX.Y.Z-metal.1 manually)
+VERSION="$(curl -fsSLI -o /dev/null -w '%{url_effective}' https://github.com/RiccardoTOTI/strata-metal/releases/latest)"
+VERSION="${VERSION##*/}"
 curl -fL "https://github.com/RiccardoTOTI/strata-metal/releases/download/${VERSION}/strata-metal-${VERSION}-macos-arm64-metal4.tar.gz" -o strata-metal.tar.gz
 tar -xzf strata-metal.tar.gz
 cd "strata-metal-${VERSION}-macos-arm64-metal4"
@@ -90,6 +92,8 @@ BUILD_DIR="$PWD/bin" ./presets/qwen4-gsq-iq3xxs-metal/setup.sh --skip-build --sk
 STRATA_METAL_ARENA_GB=12.7 STRATA_METAL_SEG_FILL=off STRATA_METAL_KV_HOT_NOCUT=1 \
   ./presets/qwen4-gsq-iq3xxs-metal/run.sh start --mode t1
 ```
+
+> Note: inline `STRATA_METAL_*` overrides in `run.sh` require a release published after `v0.3.25-metal.1` (or a checkout of `main`). On `v0.3.25-metal.1` and earlier tarballs, `config-t1.json` takes precedence over shell variables (edit `config-t1.json` or re-run `render_config.py --arena-gb 12.7`).
 
 ### 3. Run `NemoChonk-Nano-95B-A7B` (`128K` Context via SSD Streaming)
 
