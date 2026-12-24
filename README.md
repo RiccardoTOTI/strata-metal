@@ -73,7 +73,9 @@ Every release publishes a native macOS `.dmg` installer (`Strata-Metal-<version>
 Every version tag ships `bin/strata`, `bin/strata-nemochonk`, and `bin/strata-muse` with relocatable `bin/metal/` MSL kernels — no Xcode or CMake required.
 
 ```bash
-VERSION=v0.3.13-metal.1
+# Resolve the latest published release tag (or set VERSION=vX.Y.Z-metal.1 manually)
+VERSION="$(curl -fsSLI -o /dev/null -w '%{url_effective}' https://github.com/RiccardoTOTI/strata-metal/releases/latest)"
+VERSION="${VERSION##*/}"
 curl -fL "https://github.com/RiccardoTOTI/strata-metal/releases/download/${VERSION}/strata-metal-${VERSION}-macos-arm64-metal4.tar.gz" -o strata-metal.tar.gz
 tar -xzf strata-metal.tar.gz
 cd "strata-metal-${VERSION}-macos-arm64-metal4"
@@ -85,18 +87,13 @@ cd "strata-metal-${VERSION}-macos-arm64-metal4"
 # Download weights & render configs (add --existing-dir <path> if you already have the model)
 BUILD_DIR="$PWD/bin" ./presets/qwen4-gsq-iq3xxs-metal/setup.sh --skip-build --skip-vision-build
 
-# Enable the recommended lossless M4 Pro 24 GB stack (~16.5 GB footprint, 0 cuts)
-export STRATA_METAL_ARENA_GB=12.7
-export STRATA_METAL_SEG_FILL=off
-export STRATA_METAL_F16=1
-export STRATA_METAL_HC_MMA=2
-export STRATA_METAL_DENSE_MMA=1
-export STRATA_METAL_MOE_F16=1
-export STRATA_METAL_KV_HOT_NOCUT=1
-
-# Start local OpenAI-compatible server
-./presets/qwen4-gsq-iq3xxs-metal/run.sh start --mode t1
+# Start local OpenAI-compatible server with the recommended lossless M4 Pro 24 GB stack (~16.5 GB footprint, 0 cuts).
+# The other flags of the stack (F16, HC_MMA, DENSE_MMA, MOE_F16) are already set in the rendered config.
+STRATA_METAL_ARENA_GB=12.7 STRATA_METAL_SEG_FILL=off STRATA_METAL_KV_HOT_NOCUT=1 \
+  ./presets/qwen4-gsq-iq3xxs-metal/run.sh start --mode t1
 ```
+
+> Note: inline `STRATA_METAL_*` overrides in `run.sh` require a release published after `v0.3.25-metal.1` (or a checkout of `main`). On `v0.3.25-metal.1` and earlier tarballs, `config-t1.json` takes precedence over shell variables (edit `config-t1.json` or re-run `render_config.py --arena-gb 12.7`).
 
 ### 3. Run `NemoChonk-Nano-95B-A7B` (`128K` Context via SSD Streaming)
 
@@ -168,14 +165,9 @@ cmake --build build-q4-metal --target strata strata-nemochonk strata-muse nc_par
 ### `Qwen4-35B-A3B` Lower-Memory Mode (REAP 16.5%, `~14.5 GB`)
 
 ```bash
-export STRATA_METAL_ARENA_GB=10.6
-export STRATA_METAL_EXPERT_MASK=<model_dir>/reap/mask_reap_165.strm
-export STRATA_METAL_SEG_FILL=off
-export STRATA_METAL_F16=1
-export STRATA_METAL_HC_MMA=1
-export STRATA_METAL_DENSE_MMA=1
-export STRATA_METAL_MOE_F16=1
-export STRATA_METAL_KV_HOT_NOCUT=1
+STRATA_METAL_ARENA_GB=10.6 STRATA_METAL_SEG_FILL=off STRATA_METAL_HC_MMA=1 STRATA_METAL_KV_HOT_NOCUT=1 \
+STRATA_METAL_EXPERT_MASK=<model_dir>/reap/mask_reap_165.strm \
+  ./presets/qwen4-gsq-iq3xxs-metal/run.sh start --mode t1
 ```
 
 > Note: `STRATA_METAL_MOE_OPT`, `XPREP_OPT`, `FLAT`, `DENSE_OPT`, and `CACHE` are ON by default in C++ (set `=0` to disable).
