@@ -32,6 +32,8 @@ Options:
   --config <FILE>     Explicit path to config.json (overrides --mode)
   --host <HOST>       Bind host (default: 127.0.0.1)
   --port <PORT>       Bind port (default: from config, or 10101)
+
+STRATA_METAL_* variables set in the environment override the config for start / fg.
 EOF
 }
 
@@ -63,6 +65,31 @@ MODEL_ID="$(read_cfg_field model_name Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS)"
 ENGINE_LOG="$(read_cfg_field log "$DATA_DIR/logs/gsq-iq3xxs-${MODE}.log")"
 SRV_LOG="${DATA_DIR}/logs/server-${MODE}-stdout.log"
 READY_FILE="${DATA_DIR}/logs/ready-${MODE}.json"
+
+# The server applies the config's "env" block on top of its own environment, so a STRATA_METAL_* value set by
+# the caller is lost when the config has the same key. Write those values to a derived config and use that one.
+apply_env_overrides() {
+  local derived changed
+  derived="${DATA_DIR}/logs/$(basename "$CONFIG" .json)-env.json"
+  changed="$(python3 -c '
+import json, os, sys
+src, dst = sys.argv[1:]
+with open(src) as f:
+    cfg = json.load(f)
+env = cfg.get("env") or {}
+new = {k: os.environ[k] for k in sorted(env)
+       if k.startswith("STRATA_METAL_") and os.environ.get(k, "") not in ("", str(env[k]))}
+if new:
+    cfg["env"] = {**env, **new}
+    with open(dst, "w") as f:
+        json.dump(cfg, f, indent=2)
+    print(", ".join(f"{k}={v} (config: {env[k]})" for k, v in new.items()))
+' "$CONFIG" "$derived")"
+  if [[ -n "$changed" ]]; then
+    echo "Environment overrides: $changed"
+    CONFIG="$derived"
+  fi
+}
 
 stop_server() {
   pkill -TERM -f "serve\.server.*--port.*${PORT}" >/dev/null 2>&1 || true
@@ -108,7 +135,8 @@ case "$ACTION" in
   fg)
     [[ -x "$VENV_PY" ]] || { echo "Missing virtualenv at $VENV_PY. Run setup.sh first." >&2; exit 1; }
     [[ -f "$CONFIG" ]]  || { echo "Missing config at $CONFIG. Run setup.sh first." >&2; exit 1; }
-    mkdir -p "$(dirname "$ENGINE_LOG")"
+    mkdir -p "$(dirname "$ENGINE_LOG")" "$DATA_DIR/logs"
+    apply_env_overrides
     stop_server
     exec env PYTHONPATH="$REPO_ROOT/terminal" \
       "$VENV_PY" -m serve.server --engine strata --config "$CONFIG" \
@@ -118,6 +146,7 @@ case "$ACTION" in
     [[ -x "$VENV_PY" ]] || { echo "Missing virtualenv at $VENV_PY. Run setup.sh first." >&2; exit 1; }
     [[ -f "$CONFIG" ]]  || { echo "Missing config at $CONFIG. Run setup.sh first." >&2; exit 1; }
     mkdir -p "$(dirname "$ENGINE_LOG")" "$(dirname "$SRV_LOG")"
+    apply_env_overrides
     stop_server
     rm -f "$READY_FILE"
     echo "Starting Strata Metal (${MODEL_ID}) on http://${HOST}:${PORT}/v1 ..."
