@@ -2823,11 +2823,30 @@ bool Window::run(int Tn, const int32_t* tokens, int64_t pos0, bool head, int32_t
         static const int st_cfg = std::getenv("STRATA_METAL_STEPPROF") ? std::atoi(std::getenv("STRATA_METAL_STEPPROF")) : 0;
         static int seen2 = 0;
         static const int st_at = std::getenv("STRATA_METAL_STEPPROF_AT") ? std::atoi(std::getenv("STRATA_METAL_STEPPROF_AT")) : 20;
-        const bool do_stepprof = (st_cfg == Tn && head && seen2 + 1 == st_at);
-        std::vector<float> r_save;
-        if (do_stepprof) {
-            r_save.resize((size_t) Tn * HC * N);
+        if (st_cfg == Tn && head && ++seen2 == st_at) {
+            // Profile before the real window dispatch so GDN state/history remain untouched (commit=0 in stepprof)
+            // and the real run_ds(c) overwrites lm_/apv_/api_/tokout_ and [pos0..pos0+Tn) KV cells with exact results.
+            std::vector<float> r_save((size_t) Tn * HC * N);
             std::memcpy(r_save.data(), R_.ptr, r_save.size() * sizeof(float));
+            std::vector<std::vector<uint8_t>> tail_save(tail_.size()), dead_save(dead_.size());
+            for (size_t j = 0; j < tail_.size(); ++j) {
+                if (tail_[j].ptr && tail_[j].bytes > 0) {
+                    tail_save[j].resize(tail_[j].bytes);
+                    std::memcpy(tail_save[j].data(), tail_[j].ptr, tail_[j].bytes);
+                }
+            }
+            for (size_t j = 0; j < dead_.size(); ++j) {
+                if (dead_[j].ptr && dead_[j].bytes > 0) {
+                    dead_save[j].resize(dead_[j].bytes);
+                    std::memcpy(dead_save[j].data(), dead_[j].ptr, dead_[j].bytes);
+                }
+            }
+            stepprof(c.ds, Tn, stream_ ? &c : nullptr);
+            std::memcpy(R_.ptr, r_save.data(), r_save.size() * sizeof(float));
+            for (size_t j = 0; j < tail_save.size(); ++j)
+                if (!tail_save[j].empty()) std::memcpy(tail_[j].ptr, tail_save[j].data(), tail_save[j].size());
+            for (size_t j = 0; j < dead_save.size(); ++j)
+                if (!dead_save[j].empty()) std::memcpy(dead_[j].ptr, dead_save[j].data(), dead_save[j].size());
         }
         const double r0 = now_ms();
         last_gpu_ms_ = 1000.0 * run_ds(c);
@@ -2835,17 +2854,6 @@ bool Window::run(int Tn, const int32_t* tokens, int64_t pos0, bool head, int32_t
             static const int kt = std::getenv("STRATA_METAL_KPROF") ? std::atoi(std::getenv("STRATA_METAL_KPROF")) : 0;
             static int seen = 0;
             if (kt == Tn && head && ++seen == 20 && !stream_) kprof(c.ds, Tn);
-            if (st_cfg == Tn && head && ++seen2 == st_at) {
-                if (!r_save.empty()) {
-                    std::vector<float> r_after((size_t) Tn * HC * N);
-                    std::memcpy(r_after.data(), R_.ptr, r_after.size() * sizeof(float));
-                    std::memcpy(R_.ptr, r_save.data(), r_save.size() * sizeof(float));
-                    stepprof(c.ds, Tn, stream_ ? &c : nullptr);
-                    std::memcpy(R_.ptr, r_after.data(), r_after.size() * sizeof(float));
-                } else {
-                    stepprof(c.ds, Tn, stream_ ? &c : nullptr);
-                }
-            }
 #ifdef STRATA_METAL_DEV_TOOLS
             static const int ns = std::getenv("STRATA_METAL_NANSCAN") ? std::atoi(std::getenv("STRATA_METAL_NANSCAN")) : 0;
             static int seen3 = 0;
@@ -3314,31 +3322,32 @@ void Window::stepprof(const std::vector<mtl::Dispatch>& ds_in, int Tn, Cached* s
     std::vector<float> r_init((size_t) Tn * HC * N);
     std::memcpy(r_init.data(), R_.ptr, r_init.size() * sizeof(float));
     auto reset_r = [&]() { std::memcpy(R_.ptr, r_init.data(), r_init.size() * sizeof(float)); };
-    std::vector<mtl::Dispatch> ds_buf;
-    double seg_wall_med = 0.0, seg_gpu_med = 0.0;
-    if (stream_ && seg != nullptr) {
-        ds_buf = ds_in;
-        // Keep recurrent GDN state invariant across replays (both T=1 self-commit and any leading fold() dispatches).
-        for (auto& d : ds_buf) {
-            const std::string c = pname.count(d.p) ? pname[d.p] : "";
-            if (c.rfind("gdn_step", 0) == 0) {
-                for (auto& g : d.args) {
-                    if (g.bytes.size() == sizeof(GdnArgs)) {
-                        GdnArgs ga;
-                        std::memcpy(&ga, g.bytes.data(), sizeof ga);
-                        ga.commit = 0u;
-                        std::memcpy(g.bytes.data(), &ga, sizeof ga);
-                    }
+    std::vector<mtl::Dispatch> ds_buf = ds_in;
+    // Keep recurrent GDN state invariant across replays (both T=1 self-commit and any leading fold() dispatches).
+    for (auto& d : ds_buf) {
+        const std::string c = pname.count(d.p) ? pname[d.p] : "";
+        if (c.rfind("gdn_step", 0) == 0) {
+            for (auto& g : d.args) {
+                if (g.bytes.size() == sizeof(GdnArgs)) {
+                    GdnArgs ga;
+                    std::memcpy(&ga, g.bytes.data(), sizeof ga);
+                    ga.commit = 0u;
+                    std::memcpy(g.bytes.data(), &ga, sizeof ga);
                 }
             }
         }
+    }
+    double seg_wall_med = 0.0, seg_gpu_med = 0.0;
+    if (stream_ && seg != nullptr) {
         Cached c_prof = *seg;
         c_prof.ds = ds_buf;
         // 1 warm pass ensures all routed experts for this window are loaded into the arena, then 5 timed segmented runs.
         reset_r();
+        strata::core::progress_beat();
         run_ds(c_prof);
         std::vector<double> sw, sg;
         for (int i = 0; i < 5; ++i) {
+            strata::core::progress_beat();
             reset_r();
             const double w0 = now_ms();
             const double gm = 1000.0 * run_ds(c_prof);
@@ -3356,7 +3365,7 @@ void Window::stepprof(const std::vector<mtl::Dispatch>& ds_in, int Tn, Cached* s
             pb[P_IDN + 1] = 0;
         }
     }
-    const std::vector<mtl::Dispatch>& ds = (stream_ && seg != nullptr) ? ds_buf : ds_in;
+    const std::vector<mtl::Dispatch>& ds = ds_buf;
     std::map<uint64_t, const gguf::Tensor*> wt;       // W_ offset -> tensor
     for (const auto& [k, v] : f_.tensors) wt[v.offset] = &v;
     std::map<size_t, const gguf::Tensor*> qt;         // Q8_ offset -> tensor (the load-time Q8_0 copies)
@@ -3446,6 +3455,7 @@ void Window::stepprof(const std::vector<mtl::Dispatch>& ds_in, int Tn, Cached* s
     }
     double expert_total = 0;
     for (size_t li = 0; li < routes.size(); ++li) {
+        strata::core::progress_beat();
         reset_r();
         cx_->run_graph(ds, routes[li] + 1);
         const int phys_l = (li < route_phys.size()) ? route_phys[li] : (int) li;
@@ -3462,17 +3472,17 @@ void Window::stepprof(const std::vector<mtl::Dispatch>& ds_in, int Tn, Cached* s
         }
         distinct.push_back((int) u.size());
     }
-    for (int i = 0; i < 15; ++i) { reset_r(); cx_->run_graph(ds); }   // clocks up
-    const double full = [&] { std::vector<double> t; for (int i = 0; i < 15; ++i) { reset_r(); t.push_back(1000.0 * cx_->run_graph(ds)); } std::sort(t.begin(), t.end()); return t[7]; }();
+    for (int i = 0; i < 15; ++i) { strata::core::progress_beat(); reset_r(); cx_->run_graph(ds); }   // clocks up
+    const double full = [&] { std::vector<double> t; for (int i = 0; i < 15; ++i) { strata::core::progress_beat(); reset_r(); t.push_back(1000.0 * cx_->run_graph(ds)); } std::sort(t.begin(), t.end()); return t[7]; }();
     std::vector<std::vector<double>> tp(m + 1);
     // the GPU heats up during the hundreds of runs: every pass is scaled by (the cool whole-window time / the whole window run at the start of that pass)
     for (int r = 0; r < reps; ++r) {
         double fr = 0;
-        { std::vector<double> q; for (int i = 0; i < 5; ++i) { reset_r(); q.push_back(1000.0 * cx_->run_graph(ds)); } std::sort(q.begin(), q.end()); fr = q[2]; }
+        { std::vector<double> q; for (int i = 0; i < 5; ++i) { strata::core::progress_beat(); reset_r(); q.push_back(1000.0 * cx_->run_graph(ds)); } std::sort(q.begin(), q.end()); fr = q[2]; }
         const double sc = full / fr;
         reset_r();
         tp[0].push_back(sc * 1000.0 * cx_->run_graph(ds, 0));
-        for (size_t j = 1; j <= m; ++j) { reset_r(); tp[j].push_back(sc * 1000.0 * cx_->run_graph(ds, gs[j])); }
+        for (size_t j = 1; j <= m; ++j) { strata::core::progress_beat(); reset_r(); tp[j].push_back(sc * 1000.0 * cx_->run_graph(ds, gs[j])); }
         std::fprintf(stderr, "strata metal stepprof: pass %d: whole window %.3f ms (cool %.3f, scale %.3f)\n", r, fr, full, sc);
     }
     std::vector<double> t(m + 1);
@@ -3524,8 +3534,44 @@ void Window::stepprof(const std::vector<mtl::Dispatch>& ds_in, int Tn, Cached* s
     {
         const double gb_win = sumb / 1e9;
         const double bw_eff = full > 0 ? gb_win / (full / 1000.0) : 0.0;
-        std::fprintf(stderr, "strata metal stepprof: bandwidth budget (T%d): %.3f GB/window (%.3f GB/tok), achieved %.1f GB/s (%.1f%% of 273 GB/s M4 Pro)\n",
-                     Tn, gb_win, gb_win / (double) Tn, bw_eff, 100.0 * bw_eff / 273.0);
+        double peak_gbs = 0.0;
+        std::string peak_lbl = cx_->device_name();
+        if (const char* env = std::getenv("STRATA_METAL_PEAK_BW_GBS")) {
+            const double v = std::atof(env);
+            if (v > 0.0) { peak_gbs = v; peak_lbl = "STRATA_METAL_PEAK_BW_GBS"; }
+        }
+        if (peak_gbs <= 0.0) {
+            // Exact unambiguous Apple Silicon specs (Max variants omitted because bus width varies by core count).
+            static const struct { const char* name; double gbs; } kPeakBw[] = {
+                {"Apple M4 Pro",   273.0},
+                {"Apple M4",       120.0},
+                {"Apple M3 Pro",   150.0},
+                {"Apple M3",       100.0},
+                {"Apple M2 Ultra", 800.0},
+                {"Apple M2 Max",   400.0},
+                {"Apple M2 Pro",   200.0},
+                {"Apple M2",       100.0},
+                {"Apple M1 Ultra", 800.0},
+                {"Apple M1 Max",   400.0},
+                {"Apple M1 Pro",   200.0},
+                {"Apple M1",        68.25},
+            };
+            for (const auto& e : kPeakBw) {
+                if (peak_lbl == e.name) { peak_gbs = e.gbs; break; }
+            }
+        }
+        if (peak_gbs > 0.0) {
+            const bool frac = std::fabs(peak_gbs - std::round(peak_gbs)) > 1e-3;
+            if (frac)
+                std::fprintf(stderr, "strata metal stepprof: bandwidth budget (T%d): %.3f GB/window (%.3f GB/tok), achieved %.1f GB/s (%.1f%% of %.2f GB/s %s)\n",
+                             Tn, gb_win, gb_win / (double) Tn, bw_eff, 100.0 * bw_eff / peak_gbs, peak_gbs, peak_lbl.c_str());
+            else
+                std::fprintf(stderr, "strata metal stepprof: bandwidth budget (T%d): %.3f GB/window (%.3f GB/tok), achieved %.1f GB/s (%.1f%% of %.0f GB/s %s)\n",
+                             Tn, gb_win, gb_win / (double) Tn, bw_eff, 100.0 * bw_eff / peak_gbs, peak_gbs, peak_lbl.c_str());
+        } else {
+            std::fprintf(stderr, "strata metal stepprof: bandwidth budget (T%d): %.3f GB/window (%.3f GB/tok), achieved %.1f GB/s (%s; set STRATA_METAL_PEAK_BW_GBS for %%)\n",
+                         Tn, gb_win, gb_win / (double) Tn, bw_eff, peak_lbl.c_str());
+        }
     }
     std::vector<std::pair<double, std::string>> rows;
     for (auto& [k, r] : by) rows.push_back({r.ms, k});
