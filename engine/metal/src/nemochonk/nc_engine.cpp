@@ -61,7 +61,8 @@ inline int xprep_plane(int t) {
 
 inline int dq_unit(int t) {
     return (t == ref::Q2_0 || t == ref::NVFP4 || t == ref::IQ3_S || t == ref::BF16 || t == ref::F32 ||
-            t == ref::IQ3_XXS || t == ref::IQ2_XXS || t == ref::IQ2_XS || t == ref::IQ2_S || t == ref::IQ1_M)
+            t == ref::IQ3_XXS || t == ref::IQ2_XXS || t == ref::IQ2_XS || t == ref::IQ2_S ||
+            t == ref::IQ1_M || t == ref::IQ1_S)
         ? 16 : 32;
 }
 
@@ -74,6 +75,13 @@ const char* type_sfx_mv(int t) {
         case ref::Q5_K:   return "q5k";
         case ref::Q6_K:   return "q6k";
         case ref::IQ4_XS: return "iq4xs";
+        case ref::IQ1_S:  return "iq1s";
+        case ref::IQ1_M:  return "iq1m";
+        case ref::IQ2_XXS: return "iq2xxs";
+        case ref::IQ2_XS:  return "iq2xs";
+        case ref::IQ2_S:   return "iq2s";
+        case ref::IQ3_XXS: return "iq3xxs";
+        case ref::IQ3_S:   return "iq3s";
         default: return nullptr;
     }
 }
@@ -110,8 +118,11 @@ const char* type_sfx_emb(int t) {
 }
 
 inline int x16_kind(int t) {
+    // Data-driven M4 Pro (Apple9) dispatch from nc_kbench2:
+    // - Q8_0 (240 GB/s, prescaled 2^-7 in Dec16), IQ1_M (70 GB/s vs 58), IQ4_XS, Q2_0, Q2_K..Q6_K win on gemv16.
+    // - IQ3_S/XXS, IQ2_S/XXS/XS, and BF16 are 16-24% faster on FP32 gemv (avoids Dec16 half4 unpack overhead).
     switch (t) {
-        case ref::IQ4_XS: case ref::Q8_0: case ref::BF16: return 0;
+        case ref::IQ4_XS: case ref::Q8_0: case ref::IQ1_M: return 0;
         case ref::Q2_0: return 1;
         case ref::Q2_K: case ref::Q3_K: case ref::Q4_K: case ref::Q5_K: case ref::Q6_K: return 2;
         default: return -1;
@@ -364,11 +375,26 @@ bool Engine::init(const EngineOpts& opts, std::string& err) {
     stream_.set_ahead_before_wait(true);
 
     // Build list of routed expert tensor names to skip from dense_ buffer
+    // Also keep uncompressed BF16/F32 token_embd.weight in the GGUF mmap (1.50 GiB saved in GPU RAM on ISTA).
     std::vector<std::string> skip;
-    skip.reserve(cfg_.moe_prefixes.size() * 2);
+    skip.reserve(cfg_.moe_prefixes.size() * 2 + 1);
     for (const auto& p : cfg_.moe_prefixes) {
         skip.push_back(p + "ffn_up_exps.weight");
         skip.push_back(p + "ffn_down_exps.weight");
+    }
+    tok_embd_mmap_ = false;
+    tok_embd_file_off_ = 0;
+    const bool mmap_emb_env = [] {
+        const char* e = std::getenv("STRATA_METAL_MMAP_EMBD");
+        return !(e && *e && std::atoi(e) == 0);
+    }();
+    if (mmap_emb_env && gguf_.map != nullptr) {
+        if (const auto* te = gguf_.find("token_embd.weight");
+            te && (te->type == ref::BF16 || te->type == ref::F32)) {
+            tok_embd_mmap_ = true;
+            tok_embd_file_off_ = te->offset;
+            skip.push_back("token_embd.weight");
+        }
     }
 
     // Record expert tensor quant types BEFORE load_dense rewrites offsets
@@ -518,7 +544,8 @@ bool Engine::init(const EngineOpts& opts, std::string& err) {
         m.available = strata::metal_engine::sys_avail(m.phys * 0.4);
         m.keep_gb = 7.0;
         const double cap = std::min(m.working_set - m.allocated - 2.0e9, m.phys - m.allocated - 7.5e9);
-        budget = (uint64_t)std::max(1.5e9, std::min(cap, 11.0e9));
+        const double max_auto = tok_embd_mmap_ ? 12.5e9 : 11.0e9;
+        budget = (uint64_t)std::max(1.5e9, std::min(cap, max_auto));
     }
     const int min_slots = std::max(64, (int)std::min<uint32_t>(576, cfg_.n_expert));
     const double ta = now_ms();
@@ -567,14 +594,19 @@ bool Engine::init(const EngineOpts& opts, std::string& err) {
         (void)mv_pipe(w.type);
         if (f16_decode_ && x16_kind(w.type) >= 0) {
             if (w.cols >= 6144u) (void)gemv16_pipe(w.type, 32, 1, 8, 2);
-            else if (w.rows < 128u) (void)gemv16_pipe(w.type, 32, 1, 4, 1);
+            else if (w.rows < 128u || w.type == ref::Q8_0 || w.type == ref::IQ1_M) (void)gemv16_pipe(w.type, 32, 1, 4, 1);
             else (void)gemv16_pipe(w.type, gemv16_wide_lpr_, 2, 4, 1);
         } else {
             (void)gemv_pipe(w.type, w.rows >= 128);
         }
         if (w.rows >= 32) (void)dq_f16_pipe(w.type);
     };
-    (void)emb_pipe(w_tok_embd_.type);
+    if (tok_embd_mmap_) {
+        std::fprintf(stderr, "strata-nemochonk: token_embd.weight kept in GGUF mmap (saved %.2f GiB GPU RAM)\n",
+                     (double)w_tok_embd_.rows * (double)w_tok_embd_.row_bytes / (1024.0 * 1024.0 * 1024.0));
+    } else {
+        (void)emb_pipe(w_tok_embd_.type);
+    }
     if (f16_decode_ && x16_kind(w_output_.type) >= 0) (void)gemv16_pipe(w_output_.type, gemv16_wide_lpr_, 2, 4, 1);
     else (void)gemv_pipe(w_output_.type, true);
     for (const auto& l : cfg_.layers) {
@@ -807,7 +839,7 @@ void Engine::run_forward_chunk(const int32_t* tokens, uint32_t T, uint32_t pos0,
             if (k16 >= 0) {
                 int lpr = 8, nr = (T == 1u ? 2 : 1), sg = 4, ks = 1;
                 if (K >= 6144u) { lpr = 32; nr = 1; sg = 8; ks = 2; }
-                else if (M < 128u) { lpr = 32; nr = 1; sg = 4; ks = 1; }
+                else if (M < 128u || w.type == ref::Q8_0 || w.type == ref::IQ1_M) { lpr = 32; nr = 1; sg = 4; ks = 1; }
                 else { lpr = gemv16_wide_lpr_; nr = (T == 1u ? 2 : 1); sg = 4; ks = 1; }
                 const uint32_t rpt = (uint32_t)((sg / ks) * (32 / lpr) * nr);
                 const uint64_t xh_off = (4u * plane + plane / 16u) * 4u + (uint64_t)k16 * plane * 2u;
@@ -878,7 +910,38 @@ void Engine::run_forward_chunk(const int32_t* tokens, uint32_t T, uint32_t pos0,
     };
 
     // 1. Embedding lookup -> 3-stream Wide Residual
-    {
+    if (tok_embd_mmap_) {
+        const uint8_t* base = static_cast<const uint8_t*>(gguf_.map) + tok_embd_file_off_;
+        float* dst = b_streams_.as<float>();
+        const uint32_t S = cfg_.hc_mult;
+        const uint64_t rb = (uint64_t)w_tok_embd_.row_bytes;
+        if (w_tok_embd_.type == ref::BF16) {
+            for (uint32_t t = 0; t < T; ++t) {
+                const uint32_t tok = std::min<uint32_t>((uint32_t)std::max(0, tokens[t]), w_tok_embd_.rows - 1u);
+                const uint16_t* row = reinterpret_cast<const uint16_t*>(base + (uint64_t)tok * rb);
+                float* s0 = dst + (size_t)t * S * D;
+                float* s1 = s0 + D;
+                float* s2 = s1 + D;
+                for (uint32_t d = 0; d < D; ++d) {
+                    const uint32_t bits = (uint32_t)row[d] << 16;
+                    float val;
+                    std::memcpy(&val, &bits, 4);
+                    s0[d] = val;
+                    s1[d] = val;
+                    s2[d] = val;
+                }
+            }
+        } else {
+            for (uint32_t t = 0; t < T; ++t) {
+                const uint32_t tok = std::min<uint32_t>((uint32_t)std::max(0, tokens[t]), w_tok_embd_.rows - 1u);
+                const float* row = reinterpret_cast<const float*>(base + (uint64_t)tok * rb);
+                float* s0 = dst + (size_t)t * S * D;
+                std::memcpy(s0, row, (size_t)D * 4);
+                std::memcpy(s0 + D, row, (size_t)D * 4);
+                std::memcpy(s0 + 2u * D, row, (size_t)D * 4);
+            }
+        }
+    } else {
         mtl::Dispatch d;
         d.p = &emb_pipe(w_tok_embd_.type);
         d.grid[0] = (D + 255u) / 256u;
@@ -916,7 +979,7 @@ void Engine::run_forward_chunk(const int32_t* tokens, uint32_t T, uint32_t pos0,
                 if (prep_buf == &b_routed_) prep_buf = nullptr;
             }
             add_mv(w.ffn_gate_inp, b_routed_, 0, b_router_logits_, 0);
-            const bool do_pred = (T == 1u && l.moe_ord + 1 < cfg_.n_moe_layers());
+            const bool do_pred = (T == 1u && stream_.ahead1() > 0 && l.moe_ord + 1 < cfg_.n_moe_layers());
             if (do_pred) {
                 const auto& nw = lw_[moe_ord_to_layer_[l.moe_ord + 1]];
                 add_mv(nw.ffn_gate_inp, b_routed_, 0, b_pred_logits_, 0, 0, false);

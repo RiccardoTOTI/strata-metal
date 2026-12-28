@@ -1628,6 +1628,13 @@ INST_MV(q4k, T_Q4_K);
 INST_MV(q5k, T_Q5_K);
 INST_MV(q6k, T_Q6_K);
 INST_MV(iq4xs, T_IQ4_XS);
+INST_MV(iq1s, T_IQ1_S);
+INST_MV(iq1m, T_IQ1_M);
+INST_MV(iq2xxs, T_IQ2_XXS);
+INST_MV(iq2xs, T_IQ2_XS);
+INST_MV(iq2s, T_IQ2_S);
+INST_MV(iq3xxs, T_IQ3_XXS);
+INST_MV(iq3s, T_IQ3_S);
 #undef INST_MV
 
 // ---- 15. Phase 2 Fast Kernels: Router Pred, Tiled DSA Indexer, Fast Decode MoE, Grouped Prefill MoE ----

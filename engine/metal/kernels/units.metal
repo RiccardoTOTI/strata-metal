@@ -584,16 +584,18 @@ template <> struct X16<T_Q2_K> {
         X16<T_Q3_K>::load(xp, s16, u, xs, xsum);
     }
 };
+// Prescale signed int8 weights by 2^-7 (exact in FP16) and multiply the float block scale by 128.0f so |q| <= 1,
+// giving 128x more FP16 accumulation headroom (prevents half overflow on large activations in gemv16/mma/moe).
 template <> struct Dec16<T_Q8_0> {
     static inline void run(device const uchar* row, int u, thread half* q, thread float4& sc, threadgroup const uint*) {
         device const uchar* b = row + u * 34;
         device const ushort* p = (device const ushort*)(b + 2);
         for (int j = 0; j < 16; ++j) {
             const ushort v = p[j];
-            q[2 * j] = half(as_type<char>(uchar(v & 255)));
-            q[2 * j + 1] = half(as_type<char>(uchar(v >> 8)));
+            q[2 * j] = half(as_type<char>(uchar(v & 255))) * 0.0078125h;
+            q[2 * j + 1] = half(as_type<char>(uchar(v >> 8))) * 0.0078125h;
         }
-        const float d = rdh(b);
+        const float d = rdh(b) * 128.0f;
         sc = float4(d, d, 0.0f, 0.0f);
     }
 };

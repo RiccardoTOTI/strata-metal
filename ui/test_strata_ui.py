@@ -468,8 +468,29 @@ class StrataUiTests(unittest.TestCase):
             self.assertEqual(pathlib.Path(assets["muse"]["model"]["path"]).name, ista_model.name)
             self.assertEqual(pathlib.Path(assets["muse"]["draft"]["path"]).name, ista_draft.name)
 
+    def test_nemochonk_discovery_prefers_ista_gsq_rco(self) -> None:
+        with tempfile.TemporaryDirectory() as td, mock.patch.object(pathlib.Path, "home", return_value=pathlib.Path(td)):
+            root = pathlib.Path(td)
+            (root / "bin").mkdir()
+            nc_bin = root / "bin" / "strata-nemochonk"
+            nc_bin.write_text("#!/bin/sh\n")
+            os.chmod(nc_bin, 0o755)
+
+            unsloth_dir = root / "models" / "nemochonk-unsloth"
+            ista_dir = root / "models" / "nemochonk-nano-95b-gsq-rco-iq2xxs"
+            unsloth_dir.mkdir(parents=True)
+            ista_dir.mkdir(parents=True)
+
+            (unsloth_dir / "NemoChonk-Nano-95B-A7B-Preview-UD-IQ2_XXS.gguf").write_bytes(b"u")
+            ista_model = ista_dir / "NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ2_XXS.gguf"
+            ista_model.write_bytes(b"i")
+
+            assets = strata_ui.discover_assets(root)
+            self.assertTrue(assets["nemochonk"]["ready"])
+            self.assertEqual(pathlib.Path(assets["nemochonk"]["model"]["path"]).name, ista_model.name)
+
     def test_build_launch_command_all_engines(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
+        with tempfile.TemporaryDirectory() as td, mock.patch.object(pathlib.Path, "home", return_value=pathlib.Path(td)):
             root = pathlib.Path(td)
             (root / "bin").mkdir()
             for name in ("strata", "strata-muse", "strata-nemochonk"):
