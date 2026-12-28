@@ -17,6 +17,7 @@
   <img alt="Apple Silicon arm64" src="https://img.shields.io/badge/Apple_Silicon-arm64-111111?logo=apple&logoColor=white" />
   <img alt="macOS 26+ Metal 4" src="https://img.shields.io/badge/macOS-26%2B_%C2%B7_Metal_4-0071E3?logo=apple&logoColor=white" />
   <a href="#desktop-app-dmg--built-in-web-ui"><img alt="Built-in Web UI" src="https://img.shields.io/badge/macOS_DMG_%26_Web_UI-strata--ui-38BDF8" /></a>
+  <a href="#terminal-coding-agent-strata-agent"><img alt="Terminal Agent" src="https://img.shields.io/badge/Terminal_Agent-strata--agent-22D3EE" /></a>
 </p>
 
 <p align="center">
@@ -31,7 +32,11 @@
 
 ## At a Glance
 
-Three standalone Metal 4 binaries inside one release — optimized to run large MoE and hybrid models locally on **Apple Silicon (`arm64`)**, **macOS 26+ (Metal 4)**, **24 GB+ Unified Memory**. Prefer a GUI? Download the **`Strata-Metal.app` `.dmg`** or launch the built-in **[Web UI](#desktop-app-dmg--built-in-web-ui)** (`./scripts/strata-ui`).
+Three standalone Metal 4 binaries inside one release, optimized to run large MoE and hybrid models locally on **Apple Silicon (`arm64`)**, **macOS 26+ (Metal 4)**, and **24 GB+ Unified Memory**. Pick whichever workflow fits you:
+
+- **[Desktop App (`.dmg`) & Web UI](#desktop-app-dmg--built-in-web-ui)** for one-click engine switching, downloads, chat, and live Metal telemetry (`./scripts/strata-ui`).
+- **[Terminal Coding Agent (`strata-agent`)](#terminal-coding-agent-strata-agent)** for local repo editing, shell commands, MCP, and `SKILL.md` skills straight from your terminal.
+- **[OpenAI-Compatible Server](#quick-start)** to plug `bin/strata`, `bin/strata-nemochonk`, or `bin/strata-muse` into any existing client.
 
 | Model | Binary | Max Context | Decode (M4 Pro 24 GB) | Prefill | RAM Footprint |
 |:---|:---|:---:|:---|:---|:---:|
@@ -63,6 +68,38 @@ Every release publishes a native macOS `.dmg` installer (`Strata-Metal-<version>
 - **One-click engine switching:** start, stop, and configure `Qwen4-35B` (`T=1` / `T=3`), `NemoChonk-Nano-95B`, and `Muse-Glimmer-1.5-30B` (options persist in `~/.config/strata-metal/ui.json`).
 - **Real-time SSE telemetry:** live decode/prefill `tok/s`, DFlash acceptance & `tok/step`, KV context usage, rolling 2-minute throughput, real macOS Metal physical memory footprint (`proc_pid_rusage`), and swap charts.
 - **Built-in updater & tooling:** one-click **Check / Update Engine** (SHA-256 verified, preserves `models/` and `.venv/`), streaming **Quick Test** chat (with collapsible reasoning), live **Logs**, and resumable curated downloads (**ISTA-DASLab → Unsloth**).
+
+---
+
+## Terminal Coding Agent (`strata-agent`)
+
+<p align="center">
+  <img src="docs/images/strata-agent-ui.png" alt="strata-agent MinimalUI rendered terminal preview showing thinking block, inline diff, markdown response, code fence, and sticky bottom status bar" width="100%" />
+</p>
+<p align="center"><sub><em>Rendered preview of <code>MinimalUI</code> ANSI output (streaming markdown, diff preview, and sticky status bar on a 96×26 terminal).</em></sub></p>
+
+`strata-agent` is a dependency-free terminal coding harness living right alongside the Metal engines (`terminal/strata_agent/`), so engine and agent improvements can be tested together against any running Strata server (`Qwen4-35B`, `NemoChonk-Nano-95B`, or `Muse-Glimmer-1.5-30B`).
+
+```bash
+# Start a Strata server first (see Quick Start below), then run the agent in your repo:
+python3 terminal/strata.py agent --url http://127.0.0.1:10101 --cwd /path/to/your/repo
+```
+
+Useful flags:
+
+| Flag | Purpose |
+|:---|:---|
+| `--approve ask\|auto\|read-only` | Approval gate for file edits, shell commands, and MCP calls (default: `ask`) |
+| `--think on\|off\|low\|medium\|high` | Control reasoning effort per session (also changeable live with `/think`) |
+| `--loop-passes 1..3` | Set Looped v4 passes per request (also `/loop`) |
+| `--mcp-config <file>` / `--run-config <file>` | Attach external MCP servers (stdio or Streamable HTTP) |
+| `--no-sticky-bar` / `--no-color` | Keep plain scrollback output (automatic on `NO_COLOR`, `TERM=dumb`, or pipes) |
+| `--prompt "..." --json` / `--non-interactive` | Single-shot scripting or line-by-line QA mode |
+
+- **Minimal interactive UI:** braille spinner while waiting for the first token, incremental markdown rendering (headings, bold/italic, inline code, links, lists, blockquotes, fenced code blocks), colorized unified diffs, and a sticky bottom status bar showing model, KV context, `tok/s`, active modes, and live state.
+- **Coding tools & safety:** `read` / `more`, `list`, `search`, `write`, `edit` (with diff preview), and `bash` (sync/async/cancel) with workspace guards and interactive `[y]es / [n]o / [a]lways` confirmation.
+- **Context, sessions & extensibility:** tool-pair-safe `/compact`, saved sessions with optional KV slot checkpoints (`/save`, `/list`, `/switch`, `/strip`, `/history`), on-demand `SKILL.md` skills (`/skills`), automatic `AGENTS.md` loading, and MCP integration (`/mcp`).
+- **Real-task agentic QA:** includes a multi-turn grading suite adapted from [`antirez/ds4`](https://github.com/antirez/ds4) ([`terminal/strata_agent/qa/README.md`](terminal/strata_agent/qa/README.md)). On `Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS` (`32K` context, direct mode), the 4-turn `ledger` trial passed **`33/33`** on `grade.py`, **`9/9`** on `recheck_ledger.py`, retained the recall phrase across 3 automatic compactions, and finished in `517.7 s` with `0` engine/agent errors.
 
 ---
 
@@ -434,7 +471,7 @@ All new Metal kernels are verified against **double-precision (`fp64`) CPU refer
 # Full verification suite (build, moe_tile_grid_test, runtime_hello, cvec_parity, Python tests, presets, hygiene):
 ./scripts/verify_metal.sh
 
-# NemoChonk-Nano-95B kernel parity (107 tests against fp64 references):
+# NemoChonk-Nano-95B kernel parity (124 tests against fp64 references):
 ./build-q4-metal/nc_parity
 
 # Muse-Glimmer-1.5-30B + DFlash-2 kernel & ATEM parity (41 tests):
@@ -451,7 +488,7 @@ done
 
 ### CI & Automated Releases (GitHub Actions on `macos-26`)
 - [`.github/workflows/metal-ci.yml`](.github/workflows/metal-ci.yml) — path-filtered CI on `main` & PRs with `metal-cpp` + `ccache` caching, compiling `q4_lite` `strata` + parity targets and running host C++/Python/preset/packaging checks.
-- [`.github/workflows/metal-release.yml`](.github/workflows/metal-release.yml) — builds and publishes standalone `macos-arm64-metal4` tarballs + Python wheels + SHA-256 automatically when pushing a version tag (`git tag v0.3.13-metal.1 && git push origin v0.3.13-metal.1`) or via manual `workflow_dispatch`.
+- [`.github/workflows/metal-release.yml`](.github/workflows/metal-release.yml) — builds and publishes standalone `macos-arm64-metal4` tarballs + Python wheels + SHA-256 automatically when pushing a version tag (`git tag vX.Y.Z-metal.1 && git push origin vX.Y.Z-metal.1`) or via manual `workflow_dispatch`.
 
 </details>
 
@@ -461,3 +498,4 @@ done
 
 Licensed under the **MIT License** — see [LICENSE](LICENSE) and [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
 Forked from **[qoder3/Strata](https://github.com/qoder3/Strata)**, built on **[Niko1221/Strata](https://github.com/Niko1221/Strata)** (`v0.2.28`, [README.upstream.md](README.upstream.md)).
+Agentic QA fixtures in `terminal/strata_agent/qa/` are adapted from **[antirez/ds4](https://github.com/antirez/ds4)** under the MIT License ([LICENSE-ds4](terminal/strata_agent/qa/LICENSE-ds4)).

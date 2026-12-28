@@ -216,6 +216,8 @@ def parser() -> argparse.ArgumentParser:
     split_cmd.add_parser(sp)
     from strata_cli import topo_cmd
     topo_cmd.add_parser(sp)
+    from strata_agent import cli as agent_cmd
+    agent_cmd.add_parser(sp)
     engine = sp.add_parser("engine", help="engine tuning and component actions")
     engine_sp = engine.add_subparsers(dest="engine_command", required=True)
     calibrate = engine_sp.add_parser("calibrate", help="measure, review and apply engine tuning")
@@ -2284,6 +2286,9 @@ def _run(a: argparse.Namespace) -> int:
     try:
         if a.command == "serve":
             return _serve(a)
+        if a.command == "agent":
+            from strata_agent import cli as agent_cmd
+            return agent_cmd.run_args(a)
         if a.command == "install":
             return _install(a)
         if a.command == "repair-access":
@@ -2430,13 +2435,13 @@ def main(argv: list[str] | None = None) -> int:
             print("strata: " + launch_cmd.unknown_option_message(a.command, extras, ap), file=sys.stderr)
             return 2
         ap.error("unrecognized arguments: " + " ".join(extras))
-    if getattr(a, "json", False) and a.command not in ("status", "monitor", "logs", "connection", "config"):
+    if getattr(a, "json", False) and a.command not in ("status", "monitor", "logs", "connection", "config", "agent"):
         if a.output == "jsonl":
             return _serve_error(a, "--json is one-shot only; use --output jsonl for foreground events")
         a.output = "json"
     if not getattr(a, "quiet", False) or getattr(a, "output", "human") in ("json", "jsonl"):
         return _run(a)
-    if a.command in ("status", "monitor", "logs", "connection", "config") or \
+    if a.command in ("status", "monitor", "logs", "connection", "config", "agent") or \
             (a.command == "serve" and not a.plan):
         return _run(a)
     captured = _QuietCapture()
