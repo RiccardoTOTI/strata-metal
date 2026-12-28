@@ -485,6 +485,9 @@ int main() {
         const struct { int t; const char* sfx; } mv_types[] = {
             {ref::F32, "f32"}, {ref::BF16, "bf16"}, {ref::Q8_0, "q80"},
             {ref::Q4_K, "q4k"}, {ref::Q5_K, "q5k"}, {ref::Q6_K, "q6k"}, {ref::IQ4_XS, "iq4xs"},
+            {ref::IQ1_S, "iq1s"}, {ref::IQ1_M, "iq1m"},
+            {ref::IQ2_XXS, "iq2xxs"}, {ref::IQ2_XS, "iq2xs"}, {ref::IQ2_S, "iq2s"},
+            {ref::IQ3_XXS, "iq3xxs"}, {ref::IQ3_S, "iq3s"},
         };
         const uint32_t M = 16, K = 512, T = 2;
         auto bx = cx.alloc(T * K * 4), by = cx.alloc(T * M * 4);
@@ -984,6 +987,8 @@ int main() {
             struct GemvArgs { uint32_t n_in, n_out, n_tok, row_bytes, x_stride, y_stride; };
             const struct { int t; int k16; const char* sfx; } g16[] = {
                 {ref::BF16, 0, "bf16"}, {ref::Q8_0, 0, "q80"}, {ref::IQ4_XS, 0, "iq4xs"},
+                {ref::IQ3_XXS, 0, "iq3xxs"}, {ref::IQ3_S, 0, "iq3s"},
+                {ref::IQ1_M, 0, "iq1m"},
                 {ref::Q4_K, 2, "q4k"}, {ref::Q5_K, 2, "q5k"}, {ref::Q6_K, 2, "q6k"},
             };
             const uint32_t M = 64, K = 512;
@@ -1013,6 +1018,40 @@ int main() {
                     r1[r] = s;
                 }
                 all_ok &= check_rel((std::string("reuse_gemv16_") + dt.sfx).c_str(), {by.as<float>(), by.as<float>() + M}, r1, 2e-3);
+            }
+            // Stress test: Q8_0 large-activation FP16 overflow check (|x| ~ 200, int8 weights up to +-127)
+            {
+                const uint32_t rb = (uint32_t)ref::row_bytes(ref::Q8_0, K);
+                auto bx_big = cx.alloc(K * 4), bxp_big = cx.alloc((4 * K + K / 16 + (3 * K + 1) / 2) * 4);
+                auto bw_big = cx.alloc(M * rb), by_big = cx.alloc(M * 4);
+                for (uint32_t i = 0; i < K; ++i) bx_big.as<float>()[i] = 200.0f;
+                for (uint32_t r = 0; r < M; ++r) {
+                    for (uint32_t b = 0; b < K / 32; ++b) {
+                        uint8_t* blk = bw_big.as<uint8_t>() + r * rb + b * 34;
+                        const uint16_t d_h = 0x2E66u; // ~0.05 in fp16
+                        std::memcpy(blk, &d_h, 2);
+                        for (int j = 0; j < 32; ++j) blk[2 + j] = (uint8_t)(int8_t)((j & 1) ? 127 : 120);
+                    }
+                }
+                mtl::Dispatch dxp2; dxp2.p = &pxp; dxp2.grid[0] = (K / 16 + 63) / 64; dxp2.tg[0] = 64;
+                dxp2.args = {mtl::Arg::B(bx_big), mtl::Arg::B(bxp_big), mtl::Arg::V(K), mtl::Arg::V(one)};
+                cx.run({dxp2});
+                auto pg = cx.pipeline(lib16, "gemv16_" + std::to_string(ref::Q8_0) + "_8_2_4_1", mtl::Constants().i(0, 1).b(23, true));
+                const uint64_t xh_off = (uint64_t)(4 * K + K / 16) * 4;
+                GemvArgs ga{K, M, 1u, rb, K, M};
+                mtl::Dispatch dg2; dg2.p = &pg; dg2.grid[0] = (M + 31) / 32; dg2.tg[0] = 128;
+                dg2.args = {mtl::Arg::B(bw_big), mtl::Arg::B(bxp_big, xh_off), mtl::Arg::B(bxp_big, (uint64_t)4 * K * 4),
+                            mtl::Arg::B(by_big), mtl::Arg::V(ga)};
+                cx.run({dg2});
+                std::vector<double> rref(M, 0.0);
+                std::vector<float> wf(K);
+                for (uint32_t r = 0; r < M; ++r) {
+                    ref::dequant(ref::Q8_0, bw_big.as<uint8_t>() + r * rb, wf.data(), K);
+                    double s = 0.0;
+                    for (uint32_t j = 0; j < K; ++j) s += (double)wf[j] * bx_big.as<float>()[j];
+                    rref[r] = s;
+                }
+                all_ok &= check_rel("reuse_gemv16_q80_large_act", {by_big.as<float>(), by_big.as<float>() + M}, rref, 2e-3);
             }
         }
     }
@@ -1112,6 +1151,8 @@ int main() {
             struct GemvArgs { uint32_t n_in, n_out, n_tok, row_bytes, x_stride, y_stride; };
             const struct { int t; int k16; const char* sfx; } g16[] = {
                 {ref::BF16, 0, "bf16"}, {ref::Q8_0, 0, "q80"}, {ref::IQ4_XS, 0, "iq4xs"},
+                {ref::IQ3_XXS, 0, "iq3xxs"}, {ref::IQ3_S, 0, "iq3s"},
+                {ref::IQ1_M, 0, "iq1m"},
                 {ref::Q4_K, 2, "q4k"}, {ref::Q5_K, 2, "q5k"}, {ref::Q6_K, 2, "q6k"},
             };
             const uint32_t M = 64, K = 512;

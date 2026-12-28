@@ -223,6 +223,8 @@ private:
     std::map<int, mtl::Pipeline> p_moe_up_, p_moe_dn_, p_moe_up_d1_, p_moe_dn_part_, p_moe_up_grp_, p_moe_dn_grp_, p_moe_up_mm_, p_moe_dn_mm_, p_emb_;
 
     WeightRef w_tok_embd_, w_output_, w_output_norm_, w_hc_head_read_;
+    bool tok_embd_mmap_ = false;
+    uint64_t tok_embd_file_off_ = 0;
     std::vector<LayerWeights> lw_;
     std::vector<int> moe_ord_to_layer_; // 28 MoE ordinals -> block index 0..39
 

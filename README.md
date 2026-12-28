@@ -21,7 +21,7 @@
 
 <p align="center">
   <a href="#at-a-glance"><img alt="Qwen4 135-163 tok/s" src="https://img.shields.io/badge/Qwen4_35B-135--163_tok%2Fs-0EA5E9" /></a>
-  <a href="#at-a-glance"><img alt="NemoChonk 95B 285 prefill 23 decode" src="https://img.shields.io/badge/NemoChonk_95B_128K-285_prefill_%C2%B7_23_decode-9333EA" /></a>
+  <a href="#at-a-glance"><img alt="NemoChonk 95B 281-315 prefill 24-29 decode" src="https://img.shields.io/badge/NemoChonk_95B_128K-281--315_prefill_%C2%B7_24--29_decode-9333EA" /></a>
   <a href="#at-a-glance"><img alt="Muse-Glimmer 30B 43.1 tok/s" src="https://img.shields.io/badge/Muse--Glimmer_30B_128K-43.1_tok%2Fs_%C2%B7_DFlash--2-F97316" /></a>
   <a href="#technical-details--benchmarks"><img alt="Context 512K MFlashKV" src="https://img.shields.io/badge/context-512K_%2F_128K-14B8A6" /></a>
   <a href="#technical-details--benchmarks"><img alt="Zero-Cut Flat Dispatch" src="https://img.shields.io/badge/M4_Pro_24GB_%26_M2_Pro_32GB-verified-10B981?logo=apple&logoColor=white" /></a>
@@ -36,7 +36,7 @@ Three standalone Metal 4 binaries inside one release — optimized to run large 
 | Model | Binary | Max Context | Decode (M4 Pro 24 GB) | Prefill | RAM Footprint |
 |:---|:---|:---:|:---|:---|:---:|
 | **`Qwen4-35B-A3B`** (`GSQ-RCO-IQ3_XXS`) | `bin/strata` | `512K` | **`135–163 tok/s`** *(lossless, `0` cuts)* | `~400 tok/s` *(M2 Pro 32 GB)* | `14.5–16.5 GB` |
-| **`NemoChonk-Nano-95B-A7B`** (`UD-IQ2_XXS`) | `bin/strata-nemochonk` | `128K` | **`27.3 tok/s`** *(0K)* · **`22–23 tok/s`** *(128K)* | **`284.8 tok/s`** *(@ 128K, SSD streaming)* | `~10.2 GB` |
+| **`NemoChonk-Nano-95B-A7B`** (`GSQ-RCO-IQ2_XXS`) | `bin/strata-nemochonk` | `128K` | **`28.1 tok/s`** *(0K, `29.1` math)* · **`23.5–25.3 tok/s`** *(32K)* | **`281–315 tok/s`** *(4K–128K)* | `~10.1–12.3 GB` *(RSS)* / `15.9–16.1 GB` *(fp)* |
 | **`Muse-Glimmer-1.5-30B`** (`GSQ-RCO-IQ3_S + DFlash-2`) | `bin/strata-muse` | `128K` | **`43.1 tok/s`** *(0K, `--spec 7`)* · **`26.0 tok/s`** *(4K)* · **`20.2 tok/s`** *(32K)* | **`119.1 tok/s`** *(4K)* · **`111.0 tok/s`** *(32K)* | `~1.7 GB` dirty + `~14.3 GB` mmap |
 
 > Verified on **Apple M4 Pro 24 GB (`273 GB/s`)** and **Apple M2 Pro 32 GB (`200 GB/s`)**.
@@ -98,7 +98,8 @@ STRATA_METAL_ARENA_GB=12.7 STRATA_METAL_SEG_FILL=off STRATA_METAL_KV_HOT_NOCUT=1
 ### 3. Run `NemoChonk-Nano-95B-A7B` (`128K` Context via SSD Streaming)
 
 ```bash
-MODEL=<model_dir>/NemoChonk-Nano-95B-A7B-Preview-UD-IQ2_XXS.gguf
+# Recommended: ISTA-DASLab GSQ-RCO-IQ2_XXS (26.21 GiB / 28.14 GB; BF16 token embedding, 95.8% base recovery)
+MODEL=<model_dir>/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ2_XXS.gguf
 
 # One-time step: repack MoE experts into a contiguous STRX v1 file (auto-detected on startup)
 ./bin/strata-nemochonk --model "$MODEL" --pack-experts "${MODEL}.experts"
@@ -176,15 +177,21 @@ STRATA_METAL_EXPERT_MASK=<model_dir>/reap/mask_reap_165.strm \
 
 | Variable / Flag | Default | Purpose |
 |:---|:---:|:---|
-| `STRATA_METAL_ARENA_GB` / `--arena-gb` | `auto` | SSD-streaming expert arena cap (`11.0` recommended on 24 GB) |
+| `--context` / `-c` | `131072` | Max KV/Indexer context length |
+| `STRATA_METAL_ARENA_GB` / `--arena-gb` | `auto` | SSD-streaming expert arena cap (auto up to `12.5` GB with `mmap` embedding, `11.0` without) |
 | `STRATA_METAL_PROMPT_CHUNK` / `--prompt-chunk` | `1024` | Prefill chunk size |
 | `STRATA_METAL_MOE_MM` | `1` | Matrix-unit `simdgroup_matrix` grouped MoE prefill (`T >= 16`) |
-| `STRATA_METAL_F16` | `1` | FP16 `gemv16` decode kernels |
+| `STRATA_METAL_F16` | `1` | FP16 `gemv16` decode kernels (`Q8_0` prescaled `2^-7`, `IQ1_M`, `IQ4_XS`, `Q2..Q6_K`; `IQ3_*`/`IQ2_*`/`BF16` stay on faster FP32 `gemv`) |
+| `STRATA_METAL_MMAP_EMBD` | `1` | Keep uncompressed `BF16`/`F32` `token_embd.weight` in GGUF `mmap` (saves `1.50 GiB` GPU RAM on ISTA) |
 | `STRATA_METAL_CTAB` | `0` | Threadgroup `tab` vs constant lookup table |
 | `STRATA_METAL_SPLIT_MOE` | `1` | Split-MoE overlap for hit/miss expert execution |
 | `STRATA_METAL_GEMV16_WIDE` | `16` | Wide tile width for `gemv16` (`8` or `16`) |
-| `STRATA_METAL_SEG_FILL` | `cut` | GPU filler during segmented cuts |
+| `STRATA_METAL_SEG_FILL` | `cut` | GPU filler during segmented cuts (`off\|cut\|always`, via `mtl_rt`) |
 | `STRATA_METAL_SPEC` / `--spec` | `0` | Opt-in lossless suffix speculative draft length (`0..7`) |
+| `STRATA_METAL_NFCHECK` / `--nfcheck` | `0` | Abort on any NaN/Inf logit |
+| `--expert-profile` / `--dump-profile` | *(none)* | Load / save cumulative `STRP` expert routing profile |
+| `--pack-experts` | *(none)* | One-time repack of 28 MoE layers into contiguous `STRX` v1 file |
+| `STRATA_METAL_EXPERT_MASK` / `--expert-mask` | *(none)* | Optional REAP mask (`28 × 512` B; note: GPU router `use_mask_` is not wired yet) |
 | `--temp` / `--top-p` / `--min-p` | `1.0 / 1.0 / 0.005` | Mistral recommended sampling defaults (`--temp 0` for greedy) |
 
 ### `Muse-Glimmer-1.5-30B` CLI Flags & Defaults
@@ -301,6 +308,19 @@ Same-day measurements on **Apple M4 Pro 24 GB (`273 GB/s`, macOS 27.2.1)** with 
 > - Repetitive JSON edit (`repeat_edit`): `26.7 → 31.9 tok/s` (`kMinN=3`, `74.2%` acc, `5.45 tok/step`; `33.2 tok/s` with `kMinN=2`, `69.2%` acc, `5.15 tok/step`).
 > - Non-repetitive code (`code_0k`): `25.6 → 25.0 tok/s` (`kMinN=3`, `23.8%` acc, `2.43 tok/step`). Kept opt-in (`--spec 0` default).
 
+#### 1b. Apple M4 Pro 24 GB (`273 GB/s`) — ISTA-DASLab `GSQ-RCO-IQ2_XXS` vs Unsloth `UD-IQ2_XXS`
+
+Measured on **2026-12-28** on **Apple M4 Pro 24 GB (`273 GB/s`, macOS 27.3)** with `NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ2_XXS.gguf` (`26.21 GiB` + `22.54 GiB` `STRX` `.experts` pack; `dense trunk = 2.16 GiB` resident with `1.50 GiB` `BF16` `token_embd.weight` kept in GGUF `mmap`, vs `3.20 GiB` / `2.78 GiB` for Unsloth), `--context 131072 --prompt-chunk 1024 --nfcheck` (`auto` arena `12.5 GB` = `11.64 GiB` / `6,854` slots, `STRATA_METAL_MMAP_EMBD=1`, data-driven `x16_kind()` routing `Q8_0` prescaled `2^-7` and `IQ1_M` to `gemv16(32,1)` while keeping `IQ3_*`/`IQ2_*`/`BF16` on faster FP32 `gemv`, `dq_unit(IQ1_S)=16`, `pred` router skipped when `prefetch=0`; dense load **`0.71 s`**, cold fill **`4.37 GB/s`**):
+
+| Metric | Unsloth `UD-IQ2_XXS` *(R3, warm)* | ISTA `GSQ-RCO-IQ2_XXS` *(pre-opt, `11 GB`)* | **ISTA `GSQ-RCO-IQ2_XXS` *(opt, auto `12.5 GB`)*** | Notes |
+|:---|---:|---:|---:|:---|
+| **0K Decode Mean** | `27.3 tok/s` | `27.5 tok/s` *(warm)* | **`28.1 tok/s`** *(`28.1 / 29.1 / 27.0`)* | CLI 256-tok: `22.6 → 29.1 tok/s` (`+28.8%`); `2/3` pass (`direct_code_edit` truncated in `[THINK]` @ `384`) |
+| **4K Prefill / Decode** | `283.8 tok/s` · `21.8 / 23.8` | `265.5 tok/s` · `19.9 / 21.7` | **`281.3 tok/s`** · **`21.8 / 24.8`** | Warm TTFT **`0.84 s`** (`2.20×` vs Unsloth `1.85 s`); `11 GB` mmap: `23.6 / 25.3`, `fp=14.85 GB` |
+| **32K Prefill / Decode** | `275.5 tok/s` · `22.0 / 23.5` | `314.5 tok/s` · `22.9 / 22.8` | `282.1 tok/s` *(w/ concurrent parity)* · **`23.5 / 25.3`** | Warm TTFT **`0.77 s`** (`2.39×` vs Unsloth `1.84 s`) |
+| **128K Prefill / Decode** | `284.8 tok/s` · `22.1 / 23.3` | `280.9 tok/s` · `21.5 / 22.7` *(warm)* | *(not re-run after opt)* | Pre-opt warm TTFT `1.09 s` (vs `1.87 s`) |
+| **32K 3-Needle NIAH** *(`max_tokens=2000`)* | `3/3` | **`3/3`** *(`comp=154`, `94.2 s`)* | *(not re-run @ `2000`)* | `0/3` at default `160`-tok cap (`[THINK]`); `0` NaN/Inf (`--nfcheck`) |
+| **RSS / `phys_footprint`** | `9.63 → 10.20 GB` / — | `11.68 → 10.49 GB` / `16.24 → 16.39 GB` | **`10.09 → 12.34 GB` / `15.82 → 16.11 GB`** | `-0.28 GB` peak footprint vs pre-opt (and `14.85 GB` @ `11 GB` arena) |
+
 #### 2. Community Benchmarks — Apple M2 Pro 32 GB (`200 GB/s`)
 
 Measured on **2026-12-20** by **[@leoperleo](https://github.com/leoperleo)** on **Mac mini M2 Pro 32 GB (`200 GB/s`)** using the prebuilt **`v0.3.01-metal.1`** binary (`strata-nemochonk --context 131072 --arena-gb 11.0`), `NemoChonk-Nano-95B-A7B-Preview-UD-IQ2_XXS.gguf` (SHA-256 verified), and `bench/repro_metal.py` (`0K`, `32K`, `128K`):
@@ -370,9 +390,9 @@ Measured with `strata-muse` (all 14 GSQ-RCO quant formats + `Sb256<T_IQ4_XS>` + 
 ### `NemoChonk-Nano-95B-A7B` (`strata-nemochonk`)
 Standalone engine (`engine/metal/src/nemochonk/`, `engine/metal/kernels/nemochonk.metal`, zero regressions to Qwen4) running `mistralai/NemoChonk-Nano-95B-A7B-Preview` (`95.2B` total / `6.7B` active MoE, `40` layers = `32` GDP + `8` DSA MQA-16, `28` 2-matrix Latent Shortcut MoE layers, `512` experts / `top-10`) at **full `128K` context** on **24 GB Unified Memory**:
 
-- **Contiguous `STRX` v1 SSD Streaming (`F_NOCACHE`) + Profiled Arena:** `--pack-experts` repacks `up+down` expert pairs for 1 SSD read per expert (`4.16 GB/s` cold fill, `3.9–4.1 s` total startup at `--context 131072`). `--dump-profile` / `--expert-profile` saves and reloads `STRP` routing profiles (`95.5–95.7%` hit rate / `91.5–91.8%` arena hit rate).
+- **Contiguous `STRX` v1 SSD Streaming (`F_NOCACHE`) + Profiled Arena:** `--pack-experts` repacks `up+down` expert pairs for 1 SSD read per expert (`4.16–4.70 GB/s` cold fill, `3.4–4.1 s` total startup at `--context 131072`). `--dump-profile` / `--expert-profile` saves and reloads `STRP` routing profiles (`95.5–95.7%` hit rate / `91.5–91.8%` arena hit rate measured on Unsloth R3).
 - **Latent Shortcut `cuts`/`waits` Overlap + Split-MoE:** routes on the pre-mixer Wide Residual state, signals the host immediately (`begin_layer`), overlaps SSD reads with `ffn_latent_down` + the entire GDP/DSA mixer + shared expert + Pass 1 resident expert hits, and uses `seg_skip_next` when a layer has 0 misses (`-55%` `stream wait`).
-- **Fast Dense & MoE Kernels:** reuses `gemv16` (`STRATA_METAL_F16=1`, `XH16=true`, `16_2_4_1` wide tile, `ctab=0`; `NR=1` for `NTOK=2..8`), `dense_mm.metal` MPP `gemm_f16_64_64_4` (`T >= 16`), `float4`-vectorized `nc_moe_up_relu2_d1` / `nc_moe_down_part`, load-balanced **`simdgroup_matrix<half, 8, 8>` Matrix-Unit grouped MoE prefill** (`nc_moe_up_mm` / `nc_moe_down_mm` via Metal indirect dispatch from `nc_moe_plan`, FP32 accumulators, `T >= 16`, `+73.9%` on 4K prefill), grouped `BATCH=8` MoE (`2 <= T < 16`), and 4-way V-split `nc_gdp_step_v4` (`96` TGs, bit-exact to `nc_gdp_step`).
+- **Fast Dense & MoE Kernels:** reuses `gemv16` (`STRATA_METAL_F16=1`, `XH16=true`, `NR=1` for `NTOK=2..8`; `Q8_0` prescaled `2^-7` in `Dec16` and `IQ1_M` use `gemv16(32,1)` where microbenchmarks show they beat FP32, while `IQ3_*`, `IQ2_*`, and `BF16` stay on faster FP32 `gemv` with `dq_unit(IQ1_S)=16`), keeps uncompressed `BF16`/`F32` `token_embd.weight` in GGUF `mmap` (`STRATA_METAL_MMAP_EMBD=1`, freeing `1.50 GiB` GPU RAM on ISTA and lifting `auto` arena cap to `12.5 GB`), skips predictor router matmul when `prefetch=0`, and uses `dense_mm.metal` MPP `gemm_f16_64_64_4` (`T >= 16`), `float4`-vectorized `nc_moe_up_relu2_d1` / `nc_moe_down_part`, load-balanced **`simdgroup_matrix<half, 8, 8>` Matrix-Unit grouped MoE prefill** (`nc_moe_up_mm` / `nc_moe_down_mm` via Metal indirect dispatch from `nc_moe_plan`, FP32 accumulators, `T >= 16`, `+73.9%` on 4K prefill), grouped `BATCH=8` MoE (`2 <= T < 16`), and 4-way V-split `nc_gdp_step_v4` (`96` TGs, bit-exact to `nc_gdp_step`).
 - **Opt-in Lossless Speculative Verification (`--spec N`):** zero-weight `O(1)` `SuffixDrafter` (`nc_draft.h`, n-gram `5..3`, exact equality check) paired with `T=1..8` multi-token verify (`gemv16` `NR=1`, causal DSA, GDP `commit=0` + `fold_gdp(n_accept)` bit-exact prefix fold).
 - **Flat 128K DSA Attention:** 2-stage 12-bit Split Top-K across `32` threadgroups (`nc_dsa_topk_zero` / `hist12` / `find12` / `collect12` / `finish12` with deterministic tie-breaking), parallelized `nc_dsa_topk` for prefill, TG-staged `nc_dsa_indexer_score` (`tg=256`, tiled `BT=8` for `T >= 8`), and **Fused MQA-16** (`nc_dsa_mqa_attn_fused`).
 - **Self-Contained Serving:** built-in Tekken tokenizer (`tekken-num3`), Mistral v15 chat formatter, prefix-cache GDP snapshots, `--nfcheck`, `--expert-mask`, `--spec`, and OpenAI-compatible HTTP/SSE server (`/health`, `/v1/models`, `/v1/chat/completions`).
@@ -401,7 +421,7 @@ All new Metal kernels are verified against **double-precision (`fp64`) CPU refer
 | **Dense `simdgroup_matrix`** (`gemv_mma32` / `gemv_mma16`) | `mma32 rel L2 <= 9.6e-7`; `mma16 rel L2 <= 5.0e-4` (FP16 inputs, FP32 accum — higher precision than FP16-accum `gemv16`); **window == 1 token: bitwise** | `./build-q4-metal/mma_parity` & `--fast` (**ALL PASS**) |
 | **FP16 Routed IQ MoE** (`STRATA_METAL_MOE_F16=1`) | `h rel L2 ~6.2e-4`, `y rel L2 ~4.3e-4` across all 6 GSQ-RCO IQ formats (`IQ3_S`, `IQ3_XXS`, `IQ2_S`, `IQ2_XS`, `IQ2_XXS`, `IQ1_M`); $2^{-4}$ prescaling prevents FP16 SwiGLU overflow | `EXPERT_F16=1 QUANT_CTAB=1 ./build-q4-metal/expert_parity` (**ALL PASS**) |
 | **End-to-End Stability & Functional Quality** | Zero NaN/Inf (`STRATA_METAL_NFCHECK=1`) across all modes (`F16=0`, `DENSE_MMA=0`, `MOE_F16=0`, `HC_MMA=1`, `ARENA_GB=9.5` with cuts, corrupt-cache recovery); **240/240** exact greedy token parity between Phase 2 baseline and Sprint 1+2 default stack (`+4.67%` median A/B decode `128.56 → 134.57 tok/s`, `3/3` pairs won, `16.9 GB` footprint, `0 B` extra RAM); **3/3 PASS + `EXEC_OK`** on `LRUCache`, `merge_intervals`, and `(17^25) mod 100 = 57` (`111.93 → 127.64 tok/s`, `+14.0%` pre-EOS mean) | End-to-end suite + `./scripts/verify_metal.sh` (**5/5 PASS**) |
-| **NemoChonk-Nano-95B Kernels** (`strata-nemochonk`) | FP32 kernels `rel L2 = 0.0 .. 3.2e-7` vs `fp64`; `nc_dsa_topk_split_109k` & `all_ties`: **`2048/2048` exact indices**; `nc_gdp_step_v4` & `nc_gdp_fold_*`: **bit-exact (`0.0`)**; `nc_moe_d1_split_*`: **bit-exact**; `nc_moe_mm_*` (`T=32`, 6 types): `rel L2 <= 4.86e-4`; `gemv16_*` (`NTOK=1,4,7`): `rel L2 <= 1.14e-3` (tol `2e-3`); zero NaN/Inf (`--nfcheck`) across `0K → 128K`, **3/3 PASS** (`EXEC_OK`), **3/3 NIAH**, **100% greedy match** with `--spec 6` | `./build-q4-metal/nc_parity` (**107/107 ALL PASS**) |
+| **NemoChonk-Nano-95B Kernels** (`strata-nemochonk`) | FP32 kernels `rel L2 = 0.0 .. 3.2e-7` vs `fp64` (incl. `nc_matvec_f32_iq1s..iq3s`); `nc_dsa_topk_split_109k` & `all_ties`: **`2048/2048` exact indices**; `nc_gdp_step_v4` & `nc_gdp_fold_*`: **bit-exact (`0.0`)**; `nc_moe_d1_split_*`: **bit-exact**; `nc_moe_mm_*` (`T=32`, 6 types): `rel L2 <= 4.86e-4`; `gemv16_*` (`NTOK=1,4,7`, incl. `IQ1_M`, `IQ3_*`, and `Q8_0` large-activation overflow stress test `rel_l2=1.62e-4`): `rel L2 <= 1.14e-3` (tol `2e-3`); zero NaN/Inf (`--nfcheck`) across `0K → 32K`, **100% greedy match** with `--spec 6` | `./build-q4-metal/nc_parity` (**124/124 ALL PASS**) |
 | **Muse-Glimmer-1.5-30B Kernels** (`strata-muse`) | `attn_f16_prefill` `max_err=1.325e-05`, `global_attn_q4_1_prefill` `1.858e-04`, `global_attn_q4_1_splitk` `1.490e-07`, `dflash2_topk16` **`0.000e+00`**, `matvec_bf16_t8` `1.907e-06`, `mma_sb256` (`Q4_K`/`Q5_K`/`IQ4_XS`/`IQ3_S`/`IQ3_XXS`) + `mma_reg` across all 14 GSQ-RCO quant formats (`rel <= 4.63e-4`), ATEM schema-typed tool calls & repeated `tool_call_id` regression; **64/64 exact greedy match** (`--spec 0` vs `--spec 7`), **3/3 PASS** (`EXEC_OK`), **3/3 NIAH** (`4K`/`32K`) | `./build-q4-metal/muse_parity` (**41/41 ALL PASS**) |
 
 **Lossless vs. REAP 16.5% (`Qwen4-35B-A3B`):**

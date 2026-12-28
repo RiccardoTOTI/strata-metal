@@ -162,14 +162,14 @@ MODEL_CATALOG: dict[str, dict[str, Any]] = {
         ],
     },
     "nemochonk": {
-        "label": "NemoChonk-Nano-95B-A7B-Preview (Unsloth UD-IQ2_XXS)",
-        "target_subdir": "models/nemochonk-nano-95b-ud-iq2xxs",
+        "label": "NemoChonk-Nano-95B-A7B-Preview (ISTA-DASLab GSQ-RCO-IQ2_XXS)",
+        "target_subdir": "models/nemochonk-nano-95b-gsq-rco-iq2xxs",
         "files": [
             {
                 "role": "model",
-                "filename": "NemoChonk-Nano-95B-A7B-Preview-UD-IQ2_XXS.gguf",
-                "url": "https://huggingface.co/unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF/resolve/main/NemoChonk-Nano-95B-A7B-Preview-UD-IQ2_XXS.gguf",
-                "expected_bytes": 25_000_000_000,
+                "filename": "NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ2_XXS.gguf",
+                "url": "https://huggingface.co/ISTA-DASLab/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF/resolve/main/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ2_XXS.gguf",
+                "expected_bytes": 28_141_301_344,
             },
         ],
     },
@@ -477,7 +477,7 @@ def discover_assets(
     mmproj_candidates = _scan_ggufs([q4_dir, _qwen4_models_dir(strata_dir)], lambda n: n.startswith("mmproj"))
     mmproj = _pick_by_priority(mmproj_candidates, ("mmproj-f16.gguf", "mmproj"))
 
-    # NemoChonk model discovery
+    # NemoChonk model discovery (prioritize ISTA-DASLab GSQ-RCO over Unsloth)
     nc_model: pathlib.Path | None = None
     nc_custom = cfg["nemochonk"].get("custom_model") or os.environ.get("STRATA_NEMOCHONK_MODEL", "").strip()
     if nc_custom:
@@ -486,7 +486,7 @@ def discover_assets(
             nc_model = cand
     if nc_model is None:
         nc_all = _scan_ggufs(scan_roots, lambda n: "nemochonk" in n)
-        nc_model = _pick_by_priority(nc_all, ("ud-iq2_xxs", "iq2_xxs"))
+        nc_model = _pick_by_priority(nc_all, ("gsq-rco-iq2_xxs", "gsq-rco", "ud-iq2_xxs", "iq2_xxs"))
     nc_experts = pathlib.Path(str(nc_model) + ".experts") if nc_model else None
     nc_profile = (nc_model.parent / "nc_profile.bin") if nc_model else None
 
