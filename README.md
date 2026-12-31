@@ -43,6 +43,9 @@ Three standalone Metal 4 binaries inside one release, optimized to run large MoE
 | **`Qwen4-35B-A3B`** (`GSQ-RCO-IQ3_XXS`) | `bin/strata` | `512K` | **`135–163 tok/s`** *(lossless, `0` cuts)* | `~400 tok/s` *(M2 Pro 32 GB)* | `14.5–16.5 GB` |
 | **`NemoChonk-Nano-95B-A7B`** (`GSQ-RCO-IQ2_XXS`) | `bin/strata-nemochonk` | `128K` | **`28.1 tok/s`** *(0K, `29.1` math)* · **`23.5–25.3 tok/s`** *(32K)* | **`281–315 tok/s`** *(4K–128K)* | `~10.1–12.3 GB` *(RSS)* / `15.9–16.1 GB` *(fp)* |
 | **`Muse-Glimmer-1.5-30B`** (`GSQ-RCO-IQ3_S + DFlash-2`) | `bin/strata-muse` | `128K` | **`43.1 tok/s`** *(0K, `--spec 7`)* · **`26.0 tok/s`** *(4K)* · **`20.2 tok/s`** *(32K)* | **`119.1 tok/s`** *(4K)* · **`111.0 tok/s`** *(32K)* | `~1.7 GB` dirty + `~14.3 GB` mmap |
+| **`Dory2.0-4B`** (`Q8_0`, looped `k=1..4`) | `bin/strata-dory` | `256K` *(tested `32K`)* | **`55.9–56.0 tok/s`** *(`k=1`)* · **`38.9–39.3 tok/s`** *(`k=2`)* · **`23.8–24.3 tok/s`** *(`k=4`)* | **`414.5 tok/s`** *(`k=2`, 32K)* · **`568.5 tok/s`** *(1K)* | `~0.54 GB` *(RSS)* / `~2.0 GB` *(fp)* |
+
+> Standalone `strata-dory` architecture notes, benchmarks, observed model failure modes, anti-overthinking roadmap, and free fine-tuning guide: **[`engine/metal/src/dory/README.md`](engine/metal/src/dory/README.md)**.
 
 > Verified on **Apple M4 Pro 24 GB (`273 GB/s`)** and **Apple M2 Pro 32 GB (`200 GB/s`)**.
 
@@ -460,6 +463,7 @@ All new Metal kernels are verified against **double-precision (`fp64`) CPU refer
 | **End-to-End Stability & Functional Quality** | Zero NaN/Inf (`STRATA_METAL_NFCHECK=1`) across all modes (`F16=0`, `DENSE_MMA=0`, `MOE_F16=0`, `HC_MMA=1`, `ARENA_GB=9.5` with cuts, corrupt-cache recovery); **240/240** exact greedy token parity between Phase 2 baseline and Sprint 1+2 default stack (`+4.67%` median A/B decode `128.56 → 134.57 tok/s`, `3/3` pairs won, `16.9 GB` footprint, `0 B` extra RAM); **3/3 PASS + `EXEC_OK`** on `LRUCache`, `merge_intervals`, and `(17^25) mod 100 = 57` (`111.93 → 127.64 tok/s`, `+14.0%` pre-EOS mean) | End-to-end suite + `./scripts/verify_metal.sh` (**5/5 PASS**) |
 | **NemoChonk-Nano-95B Kernels** (`strata-nemochonk`) | FP32 kernels `rel L2 = 0.0 .. 3.2e-7` vs `fp64` (incl. `nc_matvec_f32_iq1s..iq3s`); `nc_dsa_topk_split_109k` & `all_ties`: **`2048/2048` exact indices**; `nc_gdp_step_v4` & `nc_gdp_fold_*`: **bit-exact (`0.0`)**; `nc_moe_d1_split_*`: **bit-exact**; `nc_moe_mm_*` (`T=32`, 6 types): `rel L2 <= 4.86e-4`; `gemv16_*` (`NTOK=1,4,7`, incl. `IQ1_M`, `IQ3_*`, and `Q8_0` large-activation overflow stress test `rel_l2=1.62e-4`): `rel L2 <= 1.14e-3` (tol `2e-3`); zero NaN/Inf (`--nfcheck`) across `0K → 32K`, **100% greedy match** with `--spec 6` | `./build-q4-metal/nc_parity` (**124/124 ALL PASS**) |
 | **Muse-Glimmer-1.5-30B Kernels** (`strata-muse`) | `attn_f16_prefill` `max_err=1.325e-05`, `global_attn_q4_1_prefill` `1.858e-04`, `global_attn_q4_1_splitk` `1.490e-07`, `dflash2_topk16` **`0.000e+00`**, `matvec_bf16_t8` `1.907e-06`, `mma_sb256` (`Q4_K`/`Q5_K`/`IQ4_XS`/`IQ3_S`/`IQ3_XXS`) + `mma_reg` across all 14 GSQ-RCO quant formats (`rel <= 4.63e-4`), ATEM schema-typed tool calls & repeated `tool_call_id` regression; **64/64 exact greedy match** (`--spec 0` vs `--spec 7`), **3/3 PASS** (`EXEC_OK`), **3/3 NIAH** (`4K`/`32K`) | `./build-q4-metal/muse_parity` (**41/41 ALL PASS**) |
+| **Dory2.0-4B Kernels** (`strata-dory`) | GDP conv/step chunk vs `T=1x8` **bit-exact (`0.000e+00`)**, `Q8_0 gemv16` `x=64` stress `4.844e-04`, `gemm_f16_64_64_4` `2.068e-04`, GQA-3 prefill/decode, fused boundary ops, `DoryStreamRouter`, XML tool calls, `turn1->turn2` trim & `medium_effort` prefix invariance; **7/7 bit-exact** cached vs `--no-prefix-cache` (`chunk=8`), **3/3 NIAH** (`32K`), zero NaN/Inf (`--nfcheck`) | `./build-q4-metal/dory_parity` (**27/27 ALL PASS**) |
 
 **Lossless vs. REAP 16.5% (`Qwen4-35B-A3B`):**
 - **Lossless (`12.7 GB` arena, `HC_MMA=2`)** keeps all `10,240/10,240` experts unpruned with FP32 HC tiles/accumulation (`~16.5 GB` footprint, `135.3 tok/s` suite mean / `102.6 tok/s` reasoning). Recommended default on 24 GB Macs.
@@ -476,6 +480,9 @@ All new Metal kernels are verified against **double-precision (`fp64`) CPU refer
 
 # Muse-Glimmer-1.5-30B + DFlash-2 kernel & ATEM parity (41 tests):
 ./build-q4-metal/muse_parity
+
+# Dory2.0-4B kernel, tokenizer & prefix-invariance parity (27 tests):
+./build-q4-metal/dory_parity
 
 # Qwen4 kernel parity against double-precision CPU references:
 GR_Q8=1 GR_MMA=4 ./build-q4-metal/gr_parity

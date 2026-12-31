@@ -232,3 +232,16 @@ if(STRATA_BUILD_MUSE_METAL)
     STRATA_METAL_KERNELS_DEFAULT="${CMAKE_CURRENT_SOURCE_DIR}/kernels")
   target_link_libraries(strata-muse PRIVATE mtl_rt)
 endif()
+
+# Standalone NVIDIA-Nemotron-Labs-Dory2.0-4B Metal engine (opt-in; never alters Qwen4, NemoChonk, or Muse targets)
+option(STRATA_BUILD_DORY_METAL "Build standalone Dory2.0-4B Metal engine (strata-dory)" ON)
+if(STRATA_BUILD_DORY_METAL)
+  add_executable(strata-dory
+    src/dory/dory_engine.cpp
+    src/dory/dory_main.cpp)
+  target_include_directories(strata-dory PRIVATE src src/dory ${STRATA_ROOT}/include)
+  target_compile_definitions(strata-dory PRIVATE
+    STRATA_GGML_COMMON_DEFAULT="${GGML_COMMON}"
+    STRATA_METAL_KERNELS_DEFAULT="${CMAKE_CURRENT_SOURCE_DIR}/kernels")
+  target_link_libraries(strata-dory PRIVATE mtl_rt)
+endif()
